@@ -1,0 +1,29 @@
+"""Pure-framework fp32-accumulating reference operators."""
+
+from __future__ import annotations
+
+from metal_ssm.reference.pure_ops import (
+    ref_causal_conv1d,
+    ref_causal_conv1d_update,
+    ref_gated_deltanet,
+    ref_gated_deltanet_quant_step,
+    ref_gated_deltanet_step,
+    ref_mamba2_quant_step,
+    ref_mamba2_ssd,
+    ref_mamba2_step,
+    ref_rmsnorm_gated,
+    ref_rwkv7,
+)
+
+__all__ = [
+    "ref_causal_conv1d",
+    "ref_causal_conv1d_update",
+    "ref_gated_deltanet",
+    "ref_gated_deltanet_quant_step",
+    "ref_gated_deltanet_step",
+    "ref_mamba2_quant_step",
+    "ref_mamba2_ssd",
+    "ref_mamba2_step",
+    "ref_rmsnorm_gated",
+    "ref_rwkv7",
+]

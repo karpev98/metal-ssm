@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Tool caches and reports
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# macOS
+.DS_Store
+
+# Design documents and review reports kept locally (not part of the repository)
+/comprehension_report.md
+/concepts_brief.md
+/consolidated_review_report.md
+/critic_report.md
+/design_draft.md
+/goldfish_review_report.md
+/implementation_readiness_report.md
+/intermediate_zoom_out_report.md
+/zoom_out_report.md
+/docs/designs/

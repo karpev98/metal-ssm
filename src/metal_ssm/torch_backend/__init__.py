@@ -1,0 +1,34 @@
+"""PyTorch MPS backend entry points (zero MLX dependency)."""
+
+from __future__ import annotations
+
+try:
+    import torch  # noqa: F401
+except ImportError as exc:
+    raise ImportError("Install PyTorch support via `pip install metal-ssm[torch]`") from exc
+
+from metal_ssm.torch_backend.dispatch import (
+    torch_causal_conv1d,
+    torch_causal_conv1d_update,
+    torch_gated_deltanet,
+    torch_gated_deltanet_quant_step,
+    torch_gated_deltanet_step,
+    torch_mamba2_quant_step,
+    torch_mamba2_ssd,
+    torch_mamba2_step,
+    torch_rmsnorm_gated,
+    torch_rwkv7,
+)
+
+__all__ = [
+    "torch_causal_conv1d",
+    "torch_causal_conv1d_update",
+    "torch_gated_deltanet",
+    "torch_gated_deltanet_quant_step",
+    "torch_gated_deltanet_step",
+    "torch_mamba2_quant_step",
+    "torch_mamba2_ssd",
+    "torch_mamba2_step",
+    "torch_rmsnorm_gated",
+    "torch_rwkv7",
+]

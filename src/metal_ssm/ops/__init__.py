@@ -1,0 +1,2218 @@
+"""Canonical functional operator API for ``metal_ssm``."""
+
+from __future__ import annotations
+
+import importlib
+import math
+from typing import Any, Literal
+
+from metal_ssm.config import CheckpointPolicy, get_config, is_op_disabled
+from metal_ssm.device import resolve_tier
+from metal_ssm.exceptions import (
+    InvalidInputLayoutError,
+    NumericalFaultError,
+    UnsupportedConfigurationError,
+)
+from metal_ssm.reference.pure_ops import (
+    ref_causal_conv1d,
+    ref_causal_conv1d_update,
+    ref_gated_deltanet,
+    ref_gated_deltanet_quant_step,
+    ref_gated_deltanet_step,
+    ref_mamba2_quant_step,
+    ref_mamba2_ssd,
+    ref_mamba2_step,
+    ref_rmsnorm_gated,
+    ref_rwkv7,
+)
+from metal_ssm.telemetry import record_dispatch
+
+ActivationMode = Literal["none", "silu", "swish"]
+
+
+def _detect_framework(x: Any, *, name: str = "x") -> Literal["torch", "mlx"]:
+    mod = type(x).__module__
+    if mod.startswith("torch"):
+        return "torch"
+    if mod.startswith("mlx"):
+        return "mlx"
+    raise InvalidInputLayoutError(
+        f"Argument {name!r} must be a torch.Tensor or mlx.core.array, got {type(x).__qualname__}.",
+        name=name,
+    )
+
+
+def _validate_io_tensor(
+    t: Any,
+    *,
+    name: str,
+    framework: Literal["torch", "mlx"],
+    op_name: str,
+    expected_dtype: Any | None = None,
+    allow_fp32_param: bool = False,
+) -> Any:
+    t_fw = _detect_framework(t, name=name)
+    if t_fw != framework:
+        raise InvalidInputLayoutError(
+            f"Framework mismatch for {name!r}: expected {framework!r}, got {t_fw!r}.",
+            name=name,
+        )
+
+    if framework == "torch":
+        import torch
+
+        if not isinstance(t, torch.Tensor):
+            raise InvalidInputLayoutError(f"{name!r} must be a torch.Tensor.", name=name)
+        if t.device.type != "mps":
+            raise InvalidInputLayoutError(
+                f"Tensor {name!r} must be on 'mps' device, got {str(t.device)!r}.",
+                name=name,
+                shape=tuple(int(d) for d in t.shape),
+                strides=tuple(int(s) for s in t.stride()),
+                dtype=str(t.dtype),
+                device=str(t.device),
+            )
+        if t.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise UnsupportedConfigurationError(
+                f"Unsupported dtype {t.dtype} for {name!r} in {op_name}; "
+                "expected float16, bfloat16, or float32.",
+                op=op_name,
+                framework="torch",
+                dtype=str(t.dtype),
+                reason="unsupported_dtype",
+            )
+        if (
+            expected_dtype is not None
+            and t.dtype != expected_dtype
+            and not (allow_fp32_param and t.dtype == torch.float32)
+        ):
+            raise InvalidInputLayoutError(
+                f"Dtype mismatch for {name!r}: expected {expected_dtype}, got {t.dtype}.",
+                name=name,
+                shape=tuple(int(d) for d in t.shape),
+                dtype=str(t.dtype),
+                device=str(t.device),
+            )
+        return t.dtype
+
+    import mlx.core as mx
+
+    if t.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        raise UnsupportedConfigurationError(
+            f"Unsupported dtype {t.dtype} for {name!r} in {op_name}; "
+            "expected float16, bfloat16, or float32.",
+            op=op_name,
+            framework="mlx",
+            dtype=str(t.dtype),
+            reason="unsupported_dtype",
+        )
+    if (
+        expected_dtype is not None
+        and t.dtype != expected_dtype
+        and not (allow_fp32_param and t.dtype == mx.float32)
+    ):
+        raise InvalidInputLayoutError(
+            f"Dtype mismatch for {name!r}: expected {expected_dtype}, got {t.dtype}.",
+            name=name,
+            shape=tuple(int(d) for d in t.shape),
+            dtype=str(t.dtype),
+        )
+    return t.dtype
+
+
+def _validate_index_tensor(
+    idx_t: Any,
+    *,
+    name: str,
+    framework: Literal["torch", "mlx"],
+) -> None:
+    t_fw = _detect_framework(idx_t, name=name)
+    if t_fw != framework:
+        raise InvalidInputLayoutError(
+            f"Framework mismatch for {name!r}: expected {framework!r}, got {t_fw!r}.",
+            name=name,
+        )
+    if framework == "torch":
+        import torch
+
+        if idx_t.device.type != "mps":
+            raise InvalidInputLayoutError(
+                f"Index tensor {name!r} must reside on 'mps' device, got {str(idx_t.device)!r}.",
+                name=name,
+                shape=tuple(int(d) for d in idx_t.shape),
+                dtype=str(idx_t.dtype),
+                device=str(idx_t.device),
+            )
+        if idx_t.dtype not in (torch.int32, torch.int64):
+            raise InvalidInputLayoutError(
+                f"Index tensor {name!r} must have int32 or int64 dtype, got {idx_t.dtype}.",
+                name=name,
+                shape=tuple(int(d) for d in idx_t.shape),
+                dtype=str(idx_t.dtype),
+                device=str(idx_t.device),
+            )
+        return
+
+    import mlx.core as mx
+
+    if idx_t.dtype not in (mx.int32, mx.int64):
+        raise InvalidInputLayoutError(
+            f"Index array {name!r} must have int32 or int64 dtype, got {idx_t.dtype}.",
+            name=name,
+            shape=tuple(int(d) for d in idx_t.shape),
+            dtype=str(idx_t.dtype),
+        )
+
+
+def _check_ref_faults(result: Any, *, framework: Literal["torch", "mlx"], op_name: str) -> None:
+    items = result if isinstance(result, tuple) else (result,)
+    if framework == "torch":
+        import torch
+
+        torch.mps.synchronize()
+        for t in items:
+            if t is not None and t.numel() > 0 and not bool(torch.isfinite(t).all().item()):
+                raise NumericalFaultError(
+                    op=op_name,
+                    detail="Non-finite values detected in reference output.",
+                )
+    else:
+        import mlx.core as mx
+
+        non_empty = [a for a in items if a is not None and int(a.size) > 0]
+        if non_empty:
+            mx.eval(*non_empty)
+            for a in non_empty:
+                if not bool(mx.all(mx.isfinite(a.astype(mx.float32))).item()):
+                    raise NumericalFaultError(
+                        op=op_name,
+                        detail="Non-finite values detected in reference output.",
+                    )
+
+
+def _validate_cu_seqlens_faults(
+    cu_seqlens: Any | None,
+    seq_len: int,
+    *,
+    framework: Literal["torch", "mlx"],
+    op_name: str,
+) -> None:
+    if cu_seqlens is None:
+        return
+    if framework == "torch":
+        import torch
+
+        torch.mps.synchronize()
+        cu_list = [int(v) for v in cu_seqlens.detach().cpu().tolist()]
+    else:
+        import mlx.core as mx
+
+        mx.eval(cu_seqlens)
+        cu_list = [int(v) for v in cu_seqlens.tolist()]
+    num_seqs = len(cu_list) - 1
+    valid = (
+        len(cu_list) >= 1
+        and cu_list[0] == 0
+        and cu_list[-1] <= seq_len
+        and all(cu_list[i + 1] >= cu_list[i] for i in range(num_seqs))
+    )
+    if not valid:
+        raise NumericalFaultError(
+            op=op_name,
+            detail="cu_seqlens failed monotonicity or total_tokens bounds check.",
+        )
+
+
+# =============================================================================
+# 1. causal_conv1d & causal_conv1d_update
+# =============================================================================
+
+
+def causal_conv1d(
+    x: Any,
+    weight: Any,
+    bias: Any | None = None,
+    *,
+    activation: ActivationMode = "silu",
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    cu_seqlens: Any | None = None,
+    seq_idx: Any | None = None,
+) -> Any:
+    """Depthwise causal 1D convolution over 3D ``(B, L, C)`` inputs with ``K <= 4``."""
+    fw = _detect_framework(x, name="x")
+    if activation not in ("none", "silu", "swish"):
+        raise UnsupportedConfigurationError(
+            f"Unsupported activation {activation!r} for causal_conv1d.",
+            op="causal_conv1d",
+            framework=fw,
+            reason="invalid_activation",
+        )
+
+    io_dt = _validate_io_tensor(x, name="x", framework=fw, op_name="causal_conv1d")
+    if int(x.ndim) != 3:
+        raise InvalidInputLayoutError(
+            f"causal_conv1d expects 3D x of shape (B, L, C), got {tuple(x.shape)}.",
+            name="x",
+            shape=tuple(int(d) for d in x.shape),
+        )
+    batch, seq_len, channels = (int(d) for d in x.shape)
+
+    _validate_io_tensor(
+        weight, name="weight", framework=fw, op_name="causal_conv1d", expected_dtype=io_dt
+    )
+    if int(weight.ndim) != 2 or int(weight.shape[0]) != channels:
+        raise InvalidInputLayoutError(
+            f"causal_conv1d expects weight of shape ({channels}, K), got {tuple(weight.shape)}.",
+            name="weight",
+            shape=tuple(int(d) for d in weight.shape),
+        )
+    conv_width = int(weight.shape[1])
+    if conv_width < 1 or conv_width > 4:
+        raise UnsupportedConfigurationError(
+            f"causal_conv1d supports conv_width in 1..4, got {conv_width}.",
+            op="causal_conv1d",
+            framework=fw,
+            reason="unsupported_conv_width",
+        )
+
+    if bias is not None:
+        _validate_io_tensor(
+            bias, name="bias", framework=fw, op_name="causal_conv1d", expected_dtype=io_dt
+        )
+        if int(bias.ndim) != 1 or int(bias.shape[0]) != channels:
+            raise InvalidInputLayoutError(
+                f"causal_conv1d expects 1D bias of shape ({channels},), got {tuple(bias.shape)}.",
+                name="bias",
+                shape=tuple(int(d) for d in bias.shape),
+            )
+
+    if cu_seqlens is not None and seq_idx is not None:
+        raise InvalidInputLayoutError(
+            "cu_seqlens and seq_idx cannot both be specified in causal_conv1d.",
+            name="cu_seqlens",
+        )
+
+    if cu_seqlens is not None:
+        _validate_index_tensor(cu_seqlens, name="cu_seqlens", framework=fw)
+        if int(cu_seqlens.ndim) != 1 or int(cu_seqlens.shape[0]) < 1:
+            raise InvalidInputLayoutError(
+                f"cu_seqlens must be 1D with length >= 1, got shape {tuple(cu_seqlens.shape)}.",
+                name="cu_seqlens",
+                shape=tuple(int(d) for d in cu_seqlens.shape),
+            )
+        if batch != 1:
+            raise InvalidInputLayoutError(
+                f"cu_seqlens requires x batch size == 1, got {batch}.",
+                name="x",
+                shape=(batch, seq_len, channels),
+            )
+
+    if seq_idx is not None:
+        _validate_index_tensor(seq_idx, name="seq_idx", framework=fw)
+        if int(seq_idx.ndim) != 2 or tuple(int(d) for d in seq_idx.shape) != (
+            batch,
+            seq_len,
+        ):
+            raise InvalidInputLayoutError(
+                f"seq_idx must have shape ({batch}, {seq_len}), got {tuple(seq_idx.shape)}.",
+                name="seq_idx",
+                shape=tuple(int(d) for d in seq_idx.shape),
+            )
+
+    state_len = max(conv_width - 1, 0)
+    if initial_state is not None:
+        _validate_io_tensor(
+            initial_state,
+            name="initial_state",
+            framework=fw,
+            op_name="causal_conv1d",
+            expected_dtype=io_dt,
+        )
+        if (
+            int(initial_state.ndim) != 3
+            or int(initial_state.shape[1]) != channels
+            or int(initial_state.shape[2]) != state_len
+        ):
+            raise InvalidInputLayoutError(
+                f"initial_state must have shape (B_or_N, {channels}, {state_len}), "
+                f"got {tuple(initial_state.shape)}.",
+                name="initial_state",
+                shape=tuple(int(d) for d in initial_state.shape),
+            )
+        if cu_seqlens is not None:
+            expected_n = int(cu_seqlens.shape[0]) - 1
+            if int(initial_state.shape[0]) != expected_n:
+                raise InvalidInputLayoutError(
+                    f"initial_state batch dim ({int(initial_state.shape[0])}) must match "
+                    f"num_seqs ({expected_n}) from cu_seqlens.",
+                    name="initial_state",
+                    shape=tuple(int(d) for d in initial_state.shape),
+                )
+        elif seq_idx is None and int(initial_state.shape[0]) != batch:
+            init_b = int(initial_state.shape[0])
+            raise InvalidInputLayoutError(
+                f"initial_state batch dim ({init_b}) must match x batch ({batch}).",
+                name="initial_state",
+                shape=tuple(int(d) for d in initial_state.shape),
+            )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("causal_conv1d", cfg):
+        record_dispatch(
+            op_name="causal_conv1d",
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        if cfg.check_faults:
+            _validate_cu_seqlens_faults(cu_seqlens, seq_len, framework=fw, op_name="causal_conv1d")
+        res = ref_causal_conv1d(
+            x,
+            weight,
+            bias,
+            activation=activation,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+            cu_seqlens=cu_seqlens,
+            seq_idx=seq_idx,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="causal_conv1d")
+        return res
+
+    if fw == "mlx":
+        mlx_mod = importlib.import_module("metal_ssm.mlx_backend")
+        return mlx_mod.mlx_causal_conv1d(
+            x,
+            weight,
+            bias,
+            activation=activation,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+            cu_seqlens=cu_seqlens,
+            seq_idx=seq_idx,
+        )
+
+    torch_mod = importlib.import_module("metal_ssm.torch_backend")
+    return torch_mod.torch_causal_conv1d(
+        x,
+        weight,
+        bias,
+        activation=activation,
+        initial_state=initial_state,
+        return_final_state=return_final_state,
+        cu_seqlens=cu_seqlens,
+        seq_idx=seq_idx,
+    )
+
+
+def causal_conv1d_update(
+    x: Any,
+    conv_state: Any,
+    weight: Any,
+    bias: Any | None = None,
+    *,
+    activation: ActivationMode = "silu",
+) -> tuple[Any, Any]:
+    """Single-step ``L = 1`` causal 1D convolution rolling state update."""
+    fw = _detect_framework(x, name="x")
+    if activation not in ("none", "silu", "swish"):
+        raise UnsupportedConfigurationError(
+            f"Unsupported activation {activation!r} for causal_conv1d_update.",
+            op="causal_conv1d_update",
+            framework=fw,
+            reason="invalid_activation",
+        )
+
+    io_dt = _validate_io_tensor(x, name="x", framework=fw, op_name="causal_conv1d_update")
+    if int(x.ndim) == 2:
+        batch, channels = int(x.shape[0]), int(x.shape[1])
+    elif int(x.ndim) == 3 and int(x.shape[1]) == 1:
+        batch, channels = int(x.shape[0]), int(x.shape[2])
+    else:
+        raise InvalidInputLayoutError(
+            f"causal_conv1d_update expects x of shape (B, C) or (B, 1, C), got {tuple(x.shape)}.",
+            name="x",
+            shape=tuple(int(d) for d in x.shape),
+        )
+
+    _validate_io_tensor(
+        weight,
+        name="weight",
+        framework=fw,
+        op_name="causal_conv1d_update",
+        expected_dtype=io_dt,
+    )
+    if int(weight.ndim) != 2 or int(weight.shape[0]) != channels:
+        w_shape = tuple(weight.shape)
+        raise InvalidInputLayoutError(
+            f"causal_conv1d_update expects weight of shape ({channels}, K), got {w_shape}.",
+            name="weight",
+            shape=tuple(int(d) for d in weight.shape),
+        )
+    conv_width = int(weight.shape[1])
+    if conv_width < 1 or conv_width > 4:
+        raise UnsupportedConfigurationError(
+            f"causal_conv1d_update supports conv_width in 1..4, got {conv_width}.",
+            op="causal_conv1d_update",
+            framework=fw,
+            reason="unsupported_conv_width",
+        )
+
+    state_len = max(conv_width - 1, 0)
+    _validate_io_tensor(
+        conv_state,
+        name="conv_state",
+        framework=fw,
+        op_name="causal_conv1d_update",
+        expected_dtype=io_dt,
+    )
+    if tuple(int(d) for d in conv_state.shape) != (batch, channels, state_len):
+        raise InvalidInputLayoutError(
+            f"conv_state must have shape ({batch}, {channels}, {state_len}), "
+            f"got {tuple(conv_state.shape)}.",
+            name="conv_state",
+            shape=tuple(int(d) for d in conv_state.shape),
+        )
+
+    if bias is not None:
+        _validate_io_tensor(
+            bias,
+            name="bias",
+            framework=fw,
+            op_name="causal_conv1d_update",
+            expected_dtype=io_dt,
+        )
+        if int(bias.ndim) != 1 or int(bias.shape[0]) != channels:
+            raise InvalidInputLayoutError(
+                f"bias must have shape ({channels},), got {tuple(bias.shape)}.",
+                name="bias",
+                shape=tuple(int(d) for d in bias.shape),
+            )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("causal_conv1d_update", cfg):
+        record_dispatch(
+            op_name="causal_conv1d_update",
+            pass_kind="step",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_causal_conv1d_update(x, conv_state, weight, bias, activation=activation)
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="causal_conv1d_update")
+        return res
+
+    if fw == "mlx":
+        mlx_mod = importlib.import_module("metal_ssm.mlx_backend")
+        out, next_st = mlx_mod.mlx_causal_conv1d_update(
+            x, conv_state, weight, bias, activation=activation
+        )
+        return out, next_st
+
+    torch_mod = importlib.import_module("metal_ssm.torch_backend")
+    out, next_st = torch_mod.torch_causal_conv1d_update(
+        x, conv_state, weight, bias, activation=activation
+    )
+    return out, next_st
+
+
+# =============================================================================
+# 2. rmsnorm_gated
+# =============================================================================
+
+
+def rmsnorm_gated(
+    x: Any,
+    z: Any | None = None,
+    weight: Any | None = None,
+    *,
+    eps: float = 1e-5,
+    group_size: int | None = None,
+    norm_before_gate: bool = True,
+) -> Any:
+    """Fused Group-RMSNorm with optional SiLU gating over ``(..., D)`` inputs."""
+    fw = _detect_framework(x, name="x")
+    io_dt = _validate_io_tensor(x, name="x", framework=fw, op_name="rmsnorm_gated")
+    if int(x.ndim) < 1 or int(x.shape[-1]) < 1:
+        raise InvalidInputLayoutError(
+            f"rmsnorm_gated expects x with rank >= 1 and last dim >= 1, got {tuple(x.shape)}.",
+            name="x",
+            shape=tuple(int(d) for d in x.shape),
+        )
+    if not math.isfinite(eps) or eps < 0.0:
+        raise InvalidInputLayoutError(f"eps must be finite and >= 0, got {eps!r}.")
+
+    cols = int(x.shape[-1])
+    eff_group_size = cols if group_size is None else int(group_size)
+    if eff_group_size <= 0 or cols % eff_group_size != 0:
+        raise InvalidInputLayoutError(
+            f"group_size ({eff_group_size}) must be > 0 and divide last dim D={cols}.",
+            name="x",
+            shape=tuple(int(d) for d in x.shape),
+        )
+
+    if z is not None:
+        _validate_io_tensor(
+            z, name="z", framework=fw, op_name="rmsnorm_gated", expected_dtype=io_dt
+        )
+        if tuple(int(d) for d in z.shape) != tuple(int(d) for d in x.shape):
+            raise InvalidInputLayoutError(
+                f"z shape {tuple(z.shape)} must match x shape {tuple(x.shape)}.",
+                name="z",
+                shape=tuple(int(d) for d in z.shape),
+            )
+
+    if weight is not None:
+        _validate_io_tensor(
+            weight,
+            name="weight",
+            framework=fw,
+            op_name="rmsnorm_gated",
+            expected_dtype=io_dt,
+        )
+        if int(weight.ndim) != 1 or int(weight.shape[0]) != cols:
+            raise InvalidInputLayoutError(
+                f"weight must have shape ({cols},), got {tuple(weight.shape)}.",
+                name="weight",
+                shape=tuple(int(d) for d in weight.shape),
+            )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("rmsnorm_gated", cfg):
+        record_dispatch(
+            op_name="rmsnorm_gated",
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_rmsnorm_gated(
+            x,
+            z,
+            weight,
+            eps=eps,
+            group_size=eff_group_size,
+            norm_before_gate=norm_before_gate,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="rmsnorm_gated")
+        return res
+
+    if fw == "mlx":
+        mlx_mod = importlib.import_module("metal_ssm.mlx_backend")
+        return mlx_mod.mlx_rmsnorm_gated(
+            x,
+            z,
+            weight,
+            eps=eps,
+            group_size=eff_group_size,
+            norm_before_gate=norm_before_gate,
+        )
+
+    torch_mod = importlib.import_module("metal_ssm.torch_backend")
+    return torch_mod.torch_rmsnorm_gated(
+        x,
+        z,
+        weight,
+        eps=eps,
+        group_size=eff_group_size,
+        norm_before_gate=norm_before_gate,
+    )
+
+
+# =============================================================================
+# 3. mamba2_ssd & mamba2_step
+# =============================================================================
+
+
+def mamba2_ssd(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    D: Any | None = None,
+    z: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = False,
+    dt_limit: tuple[float, float] = (0.0, math.inf),
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    chunk_size: int = 64,
+    cu_seqlens: Any | None = None,
+    seq_idx: Any | None = None,
+    checkpoint_policy: CheckpointPolicy | None = None,
+) -> Any:
+    """Mamba-2 Chunked Structured State Space Duality over 4D ``(B, L, H, P)`` inputs."""
+    if x is None:
+        raise UnsupportedConfigurationError(
+            "mamba2_ssd requires valid tensor arguments.",
+            op="mamba2_ssd",
+            reason="none_input",
+        )
+    fw = _detect_framework(x, name="x")
+    if chunk_size < 64 or chunk_size % 64 != 0:
+        raise UnsupportedConfigurationError(
+            f"mamba2_ssd requires chunk_size to be a positive multiple of 64, got {chunk_size}.",
+            op="mamba2_ssd",
+            framework=fw,
+            reason="invalid_chunk_size",
+        )
+
+    io_dt = _validate_io_tensor(x, name="x", framework=fw, op_name="mamba2_ssd")
+    if int(x.ndim) != 4:
+        raise InvalidInputLayoutError(
+            f"mamba2_ssd expects 4D x of shape (B, L, H, P), got {tuple(x.shape)}.",
+            name="x",
+            shape=tuple(int(d) for d in x.shape),
+        )
+    batch, seq_len, nheads, head_dim = (int(d) for d in x.shape)
+    if nheads < 1 or head_dim < 1:
+        raise InvalidInputLayoutError(
+            f"mamba2_ssd requires nheads >= 1 and head_dim >= 1, got {tuple(x.shape)}.",
+            name="x",
+            shape=tuple(int(d) for d in x.shape),
+        )
+
+    _validate_io_tensor(dt, name="dt", framework=fw, op_name="mamba2_ssd", expected_dtype=io_dt)
+    if int(dt.ndim) != 3 or tuple(int(d) for d in dt.shape) != (batch, seq_len, nheads):
+        raise InvalidInputLayoutError(
+            f"dt must have shape ({batch}, {seq_len}, {nheads}), got {tuple(dt.shape)}.",
+            name="dt",
+            shape=tuple(int(d) for d in dt.shape),
+        )
+
+    _validate_io_tensor(
+        A,
+        name="A",
+        framework=fw,
+        op_name="mamba2_ssd",
+        expected_dtype=io_dt,
+        allow_fp32_param=True,
+    )
+    if int(A.ndim) != 1 or int(A.shape[0]) != nheads:
+        raise InvalidInputLayoutError(
+            f"A must have shape ({nheads},), got {tuple(A.shape)}.",
+            name="A",
+            shape=tuple(int(d) for d in A.shape),
+        )
+
+    _validate_io_tensor(B, name="B", framework=fw, op_name="mamba2_ssd", expected_dtype=io_dt)
+    _validate_io_tensor(C, name="C", framework=fw, op_name="mamba2_ssd", expected_dtype=io_dt)
+    if int(B.ndim) != 4 or int(B.shape[0]) != batch or int(B.shape[1]) != seq_len:
+        raise InvalidInputLayoutError(
+            f"B must have shape ({batch}, {seq_len}, G, N), got {tuple(B.shape)}.",
+            name="B",
+            shape=tuple(int(d) for d in B.shape),
+        )
+    ngroups, d_state = int(B.shape[2]), int(B.shape[3])
+    if ngroups < 1 or d_state < 1 or nheads % ngroups != 0:
+        raise InvalidInputLayoutError(
+            f"nheads ({nheads}) must be divisible by ngroups ({ngroups}) and d_state >= 1.",
+            name="B",
+            shape=tuple(int(d) for d in B.shape),
+        )
+    if d_state > 512:
+        raise UnsupportedConfigurationError(
+            f"mamba2_ssd supports d_state <= 512 within 32 KB threadgroup SRAM, got d_state={d_state}.",
+            op="mamba2_ssd",
+            framework=fw,
+            reason="d_state_exceeds_sram_limit",
+        )
+    if tuple(int(d) for d in C.shape) != (batch, seq_len, ngroups, d_state):
+        raise InvalidInputLayoutError(
+            f"C shape {tuple(C.shape)} must match B shape {tuple(B.shape)}.",
+            name="C",
+            shape=tuple(int(d) for d in C.shape),
+        )
+
+    if D is not None:
+        _validate_io_tensor(
+            D,
+            name="D",
+            framework=fw,
+            op_name="mamba2_ssd",
+            expected_dtype=io_dt,
+            allow_fp32_param=True,
+        )
+        d_shape = tuple(int(d) for d in D.shape)
+        if d_shape not in ((nheads,), (nheads, head_dim)):
+            raise InvalidInputLayoutError(
+                f"D must have shape ({nheads},) or ({nheads}, {head_dim}), got {d_shape}.",
+                name="D",
+                shape=d_shape,
+            )
+
+    if z is not None:
+        _validate_io_tensor(z, name="z", framework=fw, op_name="mamba2_ssd", expected_dtype=io_dt)
+        if tuple(int(d) for d in z.shape) != (batch, seq_len, nheads, head_dim):
+            raise InvalidInputLayoutError(
+                f"z shape {tuple(z.shape)} must match x shape {tuple(x.shape)}.",
+                name="z",
+                shape=tuple(int(d) for d in z.shape),
+            )
+
+    if dt_bias is not None:
+        _validate_io_tensor(
+            dt_bias,
+            name="dt_bias",
+            framework=fw,
+            op_name="mamba2_ssd",
+            expected_dtype=io_dt,
+            allow_fp32_param=True,
+        )
+        if tuple(int(d) for d in dt_bias.shape) != (nheads,):
+            raise InvalidInputLayoutError(
+                f"dt_bias must have shape ({nheads},), got {tuple(dt_bias.shape)}.",
+                name="dt_bias",
+                shape=tuple(int(d) for d in dt_bias.shape),
+            )
+
+    if cu_seqlens is not None and seq_idx is not None:
+        raise InvalidInputLayoutError(
+            "cu_seqlens and seq_idx cannot both be specified in mamba2_ssd.",
+            name="cu_seqlens",
+        )
+    if cu_seqlens is not None:
+        _validate_index_tensor(cu_seqlens, name="cu_seqlens", framework=fw)
+        if int(cu_seqlens.ndim) != 1 or int(cu_seqlens.shape[0]) < 1:
+            raise InvalidInputLayoutError(
+                f"cu_seqlens must be 1D with length >= 1, got {tuple(cu_seqlens.shape)}.",
+                name="cu_seqlens",
+                shape=tuple(int(d) for d in cu_seqlens.shape),
+            )
+        if batch != 1:
+            raise InvalidInputLayoutError(
+                f"cu_seqlens requires batch == 1, got {batch}.",
+                name="x",
+                shape=tuple(int(d) for d in x.shape),
+            )
+    if seq_idx is not None:
+        _validate_index_tensor(seq_idx, name="seq_idx", framework=fw)
+        if tuple(int(d) for d in seq_idx.shape) != (batch, seq_len):
+            raise InvalidInputLayoutError(
+                f"seq_idx must have shape ({batch}, {seq_len}), got {tuple(seq_idx.shape)}.",
+                name="seq_idx",
+                shape=tuple(int(d) for d in seq_idx.shape),
+            )
+
+    if initial_state is not None:
+        _validate_io_tensor(
+            initial_state,
+            name="initial_state",
+            framework=fw,
+            op_name="mamba2_ssd",
+            expected_dtype=io_dt,
+        )
+        if int(initial_state.ndim) != 4 or tuple(int(d) for d in initial_state.shape[1:]) != (
+            nheads,
+            head_dim,
+            d_state,
+        ):
+            raise InvalidInputLayoutError(
+                f"initial_state must have shape (B_or_N, {nheads}, {head_dim}, {d_state}), "
+                f"got {tuple(initial_state.shape)}.",
+                name="initial_state",
+                shape=tuple(int(d) for d in initial_state.shape),
+            )
+        if cu_seqlens is not None:
+            expected_n = int(cu_seqlens.shape[0]) - 1
+            if int(initial_state.shape[0]) != expected_n:
+                raise InvalidInputLayoutError(
+                    f"initial_state batch ({int(initial_state.shape[0])}) must match "
+                    f"num_seqs ({expected_n}).",
+                    name="initial_state",
+                    shape=tuple(int(d) for d in initial_state.shape),
+                )
+        elif seq_idx is None and int(initial_state.shape[0]) != batch:
+            raise InvalidInputLayoutError(
+                f"initial_state batch ({int(initial_state.shape[0])}) must match batch ({batch}).",
+                name="initial_state",
+                shape=tuple(int(d) for d in initial_state.shape),
+            )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("mamba2_ssd", cfg):
+        record_dispatch(
+            op_name="mamba2_ssd",
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        if cfg.check_faults:
+            _validate_cu_seqlens_faults(cu_seqlens, seq_len, framework=fw, op_name="mamba2_ssd")
+        res = ref_mamba2_ssd(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+            chunk_size=chunk_size,
+            cu_seqlens=cu_seqlens,
+            seq_idx=seq_idx,
+            checkpoint_policy=checkpoint_policy,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="mamba2_ssd")
+        return res
+
+    # Subdivide chunk_size multiples (64, 128, 256) transparently into hw_chunk_size = 64
+    hw_chunk_size = 64
+    if fw == "mlx":
+        mlx_mod = importlib.import_module("metal_ssm.mlx_backend")
+        return mlx_mod.mlx_mamba2_ssd(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+            chunk_size=hw_chunk_size,
+            cu_seqlens=cu_seqlens,
+            seq_idx=seq_idx,
+            checkpoint_policy=checkpoint_policy,
+        )
+
+    torch_mod = importlib.import_module("metal_ssm.torch_backend")
+    return torch_mod.torch_mamba2_ssd(
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        z,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+        initial_state=initial_state,
+        return_final_state=return_final_state,
+        chunk_size=hw_chunk_size,
+        cu_seqlens=cu_seqlens,
+        seq_idx=seq_idx,
+        checkpoint_policy=checkpoint_policy,
+    )
+
+
+def mamba2_step(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    state: Any,
+    D: Any | None = None,
+    z: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = False,
+    dt_limit: tuple[float, float] = (0.0, math.inf),
+) -> tuple[Any, Any]:
+    """Single-step ``L = 1`` Mamba-2 recurrent decode update."""
+    if x is None:
+        raise UnsupportedConfigurationError(
+            "mamba2_step requires valid tensor arguments.",
+            op="mamba2_step",
+            reason="none_input",
+        )
+    fw = _detect_framework(x, name="x")
+    io_dt = _validate_io_tensor(x, name="x", framework=fw, op_name="mamba2_step")
+
+    if int(x.ndim) == 3:
+        batch, nheads, head_dim = (int(d) for d in x.shape)
+    elif int(x.ndim) == 4 and int(x.shape[1]) == 1:
+        batch, nheads, head_dim = int(x.shape[0]), int(x.shape[2]), int(x.shape[3])
+    else:
+        raise InvalidInputLayoutError(
+            f"mamba2_step expects x of shape (B, H, P) or (B, 1, H, P), got {tuple(x.shape)}.",
+            name="x",
+            shape=tuple(int(d) for d in x.shape),
+        )
+
+    _validate_io_tensor(dt, name="dt", framework=fw, op_name="mamba2_step", expected_dtype=io_dt)
+    dt_shape = tuple(int(d) for d in dt.shape)
+    if dt_shape not in ((batch, nheads), (batch, 1, nheads)):
+        raise InvalidInputLayoutError(
+            f"dt must have shape ({batch}, {nheads}) or ({batch}, 1, {nheads}), got {dt_shape}.",
+            name="dt",
+            shape=dt_shape,
+        )
+
+    _validate_io_tensor(
+        A,
+        name="A",
+        framework=fw,
+        op_name="mamba2_step",
+        expected_dtype=io_dt,
+        allow_fp32_param=True,
+    )
+    if tuple(int(d) for d in A.shape) != (nheads,):
+        raise InvalidInputLayoutError(
+            f"A must have shape ({nheads},), got {tuple(A.shape)}.",
+            name="A",
+            shape=tuple(int(d) for d in A.shape),
+        )
+
+    _validate_io_tensor(B, name="B", framework=fw, op_name="mamba2_step", expected_dtype=io_dt)
+    _validate_io_tensor(C, name="C", framework=fw, op_name="mamba2_step", expected_dtype=io_dt)
+    if int(B.ndim) == 3:
+        b_bsz, ngroups, d_state = (int(d) for d in B.shape)
+    elif int(B.ndim) == 4 and int(B.shape[1]) == 1:
+        b_bsz, ngroups, d_state = int(B.shape[0]), int(B.shape[2]), int(B.shape[3])
+    else:
+        raise InvalidInputLayoutError(
+            f"B must have shape (B, G, N) or (B, 1, G, N), got {tuple(B.shape)}.",
+            name="B",
+            shape=tuple(int(d) for d in B.shape),
+        )
+    if b_bsz != batch or ngroups < 1 or nheads % ngroups != 0:
+        raise InvalidInputLayoutError(
+            f"Incompatible B shape {tuple(B.shape)} for batch={batch}, nheads={nheads}.",
+            name="B",
+            shape=tuple(int(d) for d in B.shape),
+        )
+    if tuple(int(d) for d in C.shape) != tuple(int(d) for d in B.shape):
+        raise InvalidInputLayoutError(
+            f"C shape {tuple(C.shape)} must match B shape {tuple(B.shape)}.",
+            name="C",
+            shape=tuple(int(d) for d in C.shape),
+        )
+
+    _validate_io_tensor(
+        state, name="state", framework=fw, op_name="mamba2_step", expected_dtype=io_dt
+    )
+    if tuple(int(d) for d in state.shape) != (batch, nheads, head_dim, d_state):
+        raise InvalidInputLayoutError(
+            f"state must have shape ({batch}, {nheads}, {head_dim}, {d_state}), "
+            f"got {tuple(state.shape)}.",
+            name="state",
+            shape=tuple(int(d) for d in state.shape),
+        )
+
+    if D is not None:
+        _validate_io_tensor(
+            D,
+            name="D",
+            framework=fw,
+            op_name="mamba2_step",
+            expected_dtype=io_dt,
+            allow_fp32_param=True,
+        )
+        if tuple(int(d) for d in D.shape) not in ((nheads,), (nheads, head_dim)):
+            raise InvalidInputLayoutError(
+                f"D must have shape ({nheads},) or ({nheads}, {head_dim}), got {tuple(D.shape)}.",
+                name="D",
+                shape=tuple(int(d) for d in D.shape),
+            )
+
+    if z is not None:
+        _validate_io_tensor(z, name="z", framework=fw, op_name="mamba2_step", expected_dtype=io_dt)
+        if tuple(int(d) for d in z.shape) not in (
+            (batch, nheads, head_dim),
+            (batch, 1, nheads, head_dim),
+        ):
+            raise InvalidInputLayoutError(
+                f"z shape {tuple(z.shape)} incompatible with x shape {tuple(x.shape)}.",
+                name="z",
+                shape=tuple(int(d) for d in z.shape),
+            )
+
+    if dt_bias is not None:
+        _validate_io_tensor(
+            dt_bias,
+            name="dt_bias",
+            framework=fw,
+            op_name="mamba2_step",
+            expected_dtype=io_dt,
+            allow_fp32_param=True,
+        )
+        if tuple(int(d) for d in dt_bias.shape) != (nheads,):
+            raise InvalidInputLayoutError(
+                f"dt_bias must have shape ({nheads},), got {tuple(dt_bias.shape)}.",
+                name="dt_bias",
+                shape=tuple(int(d) for d in dt_bias.shape),
+            )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("mamba2_step", cfg):
+        record_dispatch(
+            op_name="mamba2_step",
+            pass_kind="step",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_mamba2_step(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            state,
+            D,
+            z,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="mamba2_step")
+        return res
+
+    if fw == "mlx":
+        mlx_mod = importlib.import_module("metal_ssm.mlx_backend")
+        out_m, next_m = mlx_mod.mlx_mamba2_step(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            state,
+            D,
+            z,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+        )
+        return out_m, next_m
+
+    torch_mod = importlib.import_module("metal_ssm.torch_backend")
+    out_t, next_t = torch_mod.torch_mamba2_step(
+        x,
+        dt,
+        A,
+        B,
+        C,
+        state,
+        D,
+        z,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+    return out_t, next_t
+
+
+# =============================================================================
+# 4. gated_deltanet & gated_deltanet_step
+# =============================================================================
+
+
+def gated_deltanet(
+    q: Any,
+    k: Any,
+    v: Any,
+    g: Any,
+    beta: Any,
+    *,
+    scale: float | None = None,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    chunk_size: int = 64,
+    cu_seqlens: Any | None = None,
+    checkpoint_policy: CheckpointPolicy | None = None,
+) -> Any:
+    """Chunked Gated DeltaNet with fp32 WY Householder solve over 4D head-last inputs."""
+    if q is None:
+        raise UnsupportedConfigurationError(
+            "gated_deltanet requires valid tensor arguments.",
+            op="gated_deltanet",
+            reason="none_input",
+        )
+    fw = _detect_framework(q, name="q")
+    if chunk_size < 64 or chunk_size % 64 != 0:
+        raise UnsupportedConfigurationError(
+            f"gated_deltanet requires chunk_size multiple of 64 (>= 64), got {chunk_size}.",
+            op="gated_deltanet",
+            framework=fw,
+            reason="invalid_chunk_size",
+        )
+
+    io_dt = _validate_io_tensor(q, name="q", framework=fw, op_name="gated_deltanet")
+    if int(q.ndim) != 4:
+        raise InvalidInputLayoutError(
+            f"gated_deltanet expects 4D q of shape (B, L, H_k, K), got {tuple(q.shape)}.",
+            name="q",
+            shape=tuple(int(d) for d in q.shape),
+        )
+    batch, seq_len, h_k, k_dim = (int(d) for d in q.shape)
+    if h_k < 1 or k_dim < 1:
+        raise InvalidInputLayoutError(
+            f"gated_deltanet requires H_k >= 1 and K >= 1, got {tuple(q.shape)}.",
+            name="q",
+            shape=tuple(int(d) for d in q.shape),
+        )
+    if k_dim > 512:
+        raise UnsupportedConfigurationError(
+            f"gated_deltanet supports head_k_dim <= 512 within 32 KB threadgroup SRAM, got K={k_dim}.",
+            op="gated_deltanet",
+            framework=fw,
+            reason="k_dim_exceeds_sram_limit",
+        )
+
+    _validate_io_tensor(k, name="k", framework=fw, op_name="gated_deltanet", expected_dtype=io_dt)
+    if tuple(int(d) for d in k.shape) != (batch, seq_len, h_k, k_dim):
+        raise InvalidInputLayoutError(
+            f"k shape {tuple(k.shape)} must match q shape {tuple(q.shape)}.",
+            name="k",
+            shape=tuple(int(d) for d in k.shape),
+        )
+
+    _validate_io_tensor(v, name="v", framework=fw, op_name="gated_deltanet", expected_dtype=io_dt)
+    if int(v.ndim) != 4 or int(v.shape[0]) != batch or int(v.shape[1]) != seq_len:
+        raise InvalidInputLayoutError(
+            f"v must have shape ({batch}, {seq_len}, H_v, V), got {tuple(v.shape)}.",
+            name="v",
+            shape=tuple(int(d) for d in v.shape),
+        )
+    h_v, v_dim = int(v.shape[2]), int(v.shape[3])
+    if h_v < 1 or v_dim < 1 or h_v % h_k != 0:
+        raise InvalidInputLayoutError(
+            f"H_v ({h_v}) must be divisible by H_k ({h_k}) and V ({v_dim}) >= 1.",
+            name="v",
+            shape=tuple(int(d) for d in v.shape),
+        )
+
+    _validate_io_tensor(
+        g,
+        name="g",
+        framework=fw,
+        op_name="gated_deltanet",
+        expected_dtype=io_dt,
+        allow_fp32_param=True,
+    )
+    if tuple(int(d) for d in g.shape) != (batch, seq_len, h_v):
+        raise InvalidInputLayoutError(
+            f"g must have shape ({batch}, {seq_len}, {h_v}), got {tuple(g.shape)}.",
+            name="g",
+            shape=tuple(int(d) for d in g.shape),
+        )
+
+    _validate_io_tensor(
+        beta,
+        name="beta",
+        framework=fw,
+        op_name="gated_deltanet",
+        expected_dtype=io_dt,
+        allow_fp32_param=True,
+    )
+    if tuple(int(d) for d in beta.shape) != (batch, seq_len, h_v):
+        raise InvalidInputLayoutError(
+            f"beta must have shape ({batch}, {seq_len}, {h_v}), got {tuple(beta.shape)}.",
+            name="beta",
+            shape=tuple(int(d) for d in beta.shape),
+        )
+
+    if cu_seqlens is not None:
+        _validate_index_tensor(cu_seqlens, name="cu_seqlens", framework=fw)
+        if int(cu_seqlens.ndim) != 1 or int(cu_seqlens.shape[0]) < 1:
+            raise InvalidInputLayoutError(
+                f"cu_seqlens must be 1D with length >= 1, got {tuple(cu_seqlens.shape)}.",
+                name="cu_seqlens",
+                shape=tuple(int(d) for d in cu_seqlens.shape),
+            )
+        if batch != 1:
+            raise InvalidInputLayoutError(
+                f"cu_seqlens requires batch == 1, got {batch}.",
+                name="q",
+                shape=tuple(int(d) for d in q.shape),
+            )
+
+    if initial_state is not None:
+        _validate_io_tensor(
+            initial_state,
+            name="initial_state",
+            framework=fw,
+            op_name="gated_deltanet",
+            expected_dtype=io_dt,
+        )
+        if int(initial_state.ndim) != 4 or tuple(int(d) for d in initial_state.shape[1:]) != (
+            h_v,
+            k_dim,
+            v_dim,
+        ):
+            raise InvalidInputLayoutError(
+                f"initial_state must have shape (B_or_N, {h_v}, {k_dim}, {v_dim}), "
+                f"got {tuple(initial_state.shape)}.",
+                name="initial_state",
+                shape=tuple(int(d) for d in initial_state.shape),
+            )
+        expected_b = int(cu_seqlens.shape[0]) - 1 if cu_seqlens is not None else batch
+        if int(initial_state.shape[0]) != expected_b:
+            raise InvalidInputLayoutError(
+                f"initial_state batch ({int(initial_state.shape[0])}) must match ({expected_b}).",
+                name="initial_state",
+                shape=tuple(int(d) for d in initial_state.shape),
+            )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("gated_deltanet", cfg):
+        record_dispatch(
+            op_name="gated_deltanet",
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        if cfg.check_faults:
+            _validate_cu_seqlens_faults(cu_seqlens, seq_len, framework=fw, op_name="gated_deltanet")
+        res = ref_gated_deltanet(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=scale,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            chunk_size=chunk_size,
+            cu_seqlens=cu_seqlens,
+            checkpoint_policy=checkpoint_policy,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="gated_deltanet")
+        return res
+
+    hw_chunk_size = 64
+    if fw == "mlx":
+        mlx_mod = importlib.import_module("metal_ssm.mlx_backend")
+        return mlx_mod.mlx_gated_deltanet(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=scale,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            chunk_size=hw_chunk_size,
+            cu_seqlens=cu_seqlens,
+            checkpoint_policy=checkpoint_policy,
+        )
+
+    torch_mod = importlib.import_module("metal_ssm.torch_backend")
+    return torch_mod.torch_gated_deltanet(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=scale,
+        initial_state=initial_state,
+        return_final_state=return_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        chunk_size=hw_chunk_size,
+        cu_seqlens=cu_seqlens,
+        checkpoint_policy=checkpoint_policy,
+    )
+
+
+def gated_deltanet_step(
+    q: Any,
+    k: Any,
+    v: Any,
+    g: Any,
+    beta: Any,
+    state: Any,
+    *,
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> tuple[Any, Any]:
+    """Single-step ``L = 1`` Gated DeltaNet recurrent decode update."""
+    if q is None:
+        raise UnsupportedConfigurationError(
+            "gated_deltanet_step requires valid tensor arguments.",
+            op="gated_deltanet_step",
+            reason="none_input",
+        )
+    fw = _detect_framework(q, name="q")
+    io_dt = _validate_io_tensor(q, name="q", framework=fw, op_name="gated_deltanet_step")
+    if int(q.ndim) == 3:
+        batch, h_k, k_dim = (int(d) for d in q.shape)
+    elif int(q.ndim) == 4 and int(q.shape[1]) == 1:
+        batch, h_k, k_dim = int(q.shape[0]), int(q.shape[2]), int(q.shape[3])
+    else:
+        raise InvalidInputLayoutError(
+            f"gated_deltanet_step expects q of shape (B, H_k, K) or (B, 1, H_k, K), "
+            f"got {tuple(q.shape)}.",
+            name="q",
+            shape=tuple(int(d) for d in q.shape),
+        )
+
+    _validate_io_tensor(
+        k, name="k", framework=fw, op_name="gated_deltanet_step", expected_dtype=io_dt
+    )
+    if tuple(int(d) for d in k.shape) != tuple(int(d) for d in q.shape):
+        raise InvalidInputLayoutError(
+            f"k shape {tuple(k.shape)} must match q shape {tuple(q.shape)}.",
+            name="k",
+            shape=tuple(int(d) for d in k.shape),
+        )
+
+    _validate_io_tensor(
+        v, name="v", framework=fw, op_name="gated_deltanet_step", expected_dtype=io_dt
+    )
+    if int(v.ndim) == 3:
+        v_b, h_v, v_dim = (int(d) for d in v.shape)
+    elif int(v.ndim) == 4 and int(v.shape[1]) == 1:
+        v_b, h_v, v_dim = int(v.shape[0]), int(v.shape[2]), int(v.shape[3])
+    else:
+        raise InvalidInputLayoutError(
+            f"v must have shape (B, H_v, V) or (B, 1, H_v, V), got {tuple(v.shape)}.",
+            name="v",
+            shape=tuple(int(d) for d in v.shape),
+        )
+    if v_b != batch or h_k < 1 or h_v < 1 or h_v % h_k != 0:
+        raise InvalidInputLayoutError(
+            f"Incompatible v shape {tuple(v.shape)} for batch={batch}, H_k={h_k}.",
+            name="v",
+            shape=tuple(int(d) for d in v.shape),
+        )
+
+    _validate_io_tensor(
+        g,
+        name="g",
+        framework=fw,
+        op_name="gated_deltanet_step",
+        expected_dtype=io_dt,
+        allow_fp32_param=True,
+    )
+    if tuple(int(d) for d in g.shape) not in ((batch, h_v), (batch, 1, h_v)):
+        raise InvalidInputLayoutError(
+            f"g must have shape ({batch}, {h_v}) or ({batch}, 1, {h_v}), got {tuple(g.shape)}.",
+            name="g",
+            shape=tuple(int(d) for d in g.shape),
+        )
+
+    _validate_io_tensor(
+        beta,
+        name="beta",
+        framework=fw,
+        op_name="gated_deltanet_step",
+        expected_dtype=io_dt,
+        allow_fp32_param=True,
+    )
+    if tuple(int(d) for d in beta.shape) not in ((batch, h_v), (batch, 1, h_v)):
+        b_sh = tuple(beta.shape)
+        raise InvalidInputLayoutError(
+            f"beta must have shape ({batch}, {h_v}) or ({batch}, 1, {h_v}), got {b_sh}.",
+            name="beta",
+            shape=tuple(int(d) for d in beta.shape),
+        )
+
+    _validate_io_tensor(
+        state,
+        name="state",
+        framework=fw,
+        op_name="gated_deltanet_step",
+        expected_dtype=io_dt,
+    )
+    if tuple(int(d) for d in state.shape) != (batch, h_v, k_dim, v_dim):
+        raise InvalidInputLayoutError(
+            f"state must have shape ({batch}, {h_v}, {k_dim}, {v_dim}), got {tuple(state.shape)}.",
+            name="state",
+            shape=tuple(int(d) for d in state.shape),
+        )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("gated_deltanet_step", cfg):
+        record_dispatch(
+            op_name="gated_deltanet_step",
+            pass_kind="step",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_gated_deltanet_step(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="gated_deltanet_step")
+        return res
+
+    if fw == "mlx":
+        mlx_mod = importlib.import_module("metal_ssm.mlx_backend")
+        out_m, next_m = mlx_mod.mlx_gated_deltanet_step(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        return out_m, next_m
+
+    torch_mod = importlib.import_module("metal_ssm.torch_backend")
+    out_t, next_t = torch_mod.torch_gated_deltanet_step(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state,
+        scale=scale,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+    return out_t, next_t
+
+
+def _validate_quant_gemv_inputs(
+    u_in: Any,
+    qweight: Any,
+    w_scales: Any,
+    w_zeros: Any,
+    *,
+    min_out_rows: int,
+    framework: Literal["torch", "mlx"],
+    op_name: str,
+) -> tuple[int, int]:
+    if int(u_in.ndim) != 2:
+        raise InvalidInputLayoutError(
+            f"u_in must be 2D (B, d_in), got {tuple(u_in.shape)}.",
+            name="u_in",
+            shape=tuple(int(d) for d in u_in.shape),
+        )
+    batch, d_in = int(u_in.shape[0]), int(u_in.shape[1])
+    if d_in < 64 or d_in % 64 != 0:
+        raise UnsupportedConfigurationError(
+            f"{op_name} requires d_in to be a positive multiple of 64, got {d_in}.",
+            op=op_name,
+            framework=framework,
+            reason="invalid_quant_group_dim",
+        )
+
+    for name, t in (("qweight", qweight), ("w_scales", w_scales), ("w_zeros", w_zeros)):
+        if _detect_framework(t, name=name) != framework:
+            raise InvalidInputLayoutError(
+                f"Framework mismatch for {name!r}: expected {framework!r}.",
+                name=name,
+            )
+        if framework == "torch" and t.device.type != "mps":
+            raise InvalidInputLayoutError(
+                f"Tensor {name!r} must reside on 'mps' device, got {str(t.device)!r}.",
+                name=name,
+                device=str(t.device),
+            )
+        if int(t.ndim) != 2:
+            raise InvalidInputLayoutError(
+                f"{name!r} must be 2D, got {tuple(t.shape)}.",
+                name=name,
+                shape=tuple(int(d) for d in t.shape),
+            )
+
+    out_rows = int(qweight.shape[0])
+    if out_rows < min_out_rows:
+        raise InvalidInputLayoutError(
+            f"qweight has {out_rows} rows, expected at least {min_out_rows}.",
+            name="qweight",
+            shape=tuple(int(d) for d in qweight.shape),
+        )
+
+    if framework == "torch":
+        import torch
+
+        elem_bytes = int(qweight.element_size())
+        if qweight.dtype not in (torch.uint8, torch.int32, torch.uint32):
+            raise UnsupportedConfigurationError(
+                f"Unsupported qweight dtype {qweight.dtype} for {op_name}.",
+                op=op_name,
+                framework="torch",
+                dtype=str(qweight.dtype),
+                reason="unsupported_quant_dtype",
+            )
+    else:
+        import mlx.core as mx
+
+        if qweight.dtype == mx.uint8:
+            elem_bytes = 1
+        elif qweight.dtype in (mx.uint32, mx.int32):
+            elem_bytes = 4
+        else:
+            raise UnsupportedConfigurationError(
+                f"Unsupported qweight dtype {qweight.dtype} for {op_name}.",
+                op=op_name,
+                framework="mlx",
+                dtype=str(qweight.dtype),
+                reason="unsupported_quant_dtype",
+            )
+
+    packed_bytes = int(qweight.shape[1]) * elem_bytes
+    if packed_bytes != d_in // 2:
+        raise InvalidInputLayoutError(
+            f"qweight packed row width ({packed_bytes} bytes) must equal d_in // 2 ({d_in // 2}).",
+            name="qweight",
+            shape=tuple(int(d) for d in qweight.shape),
+        )
+
+    groups_in = d_in // 64
+    for name, t in (("w_scales", w_scales), ("w_zeros", w_zeros)):
+        _validate_io_tensor(t, name=name, framework=framework, op_name=op_name)
+        if tuple(int(d) for d in t.shape) != (out_rows, groups_in):
+            raise InvalidInputLayoutError(
+                f"{name!r} must have shape ({out_rows}, {groups_in}), got {tuple(t.shape)}.",
+                name=name,
+                shape=tuple(int(d) for d in t.shape),
+            )
+
+    return batch, d_in
+
+
+def mamba2_quant_step(
+    u_in: Any,
+    qweight: Any,
+    w_scales: Any,
+    w_zeros: Any,
+    A: Any,
+    state: Any,
+    *,
+    dt: Any | None = None,
+    B: Any | None = None,
+    C: Any | None = None,
+    D: Any | None = None,
+    z: Any | None = None,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = False,
+    dt_limit: tuple[float, float] = (0.0, math.inf),
+    ngroups: int = 8,
+) -> tuple[Any, Any]:
+    """Stage 3 opt-in fused group-64 uint4_asym_g64 GEMV + Mamba-2 L=1 decode step."""
+    if u_in is None:
+        raise UnsupportedConfigurationError(
+            "mamba2_quant_step requires valid tensor arguments.",
+            op="mamba2_quant_step",
+            reason="none_input",
+        )
+    fw = _detect_framework(u_in, name="u_in")
+    io_dt = _validate_io_tensor(u_in, name="u_in", framework=fw, op_name="mamba2_quant_step")
+    _validate_io_tensor(
+        state,
+        name="state",
+        framework=fw,
+        op_name="mamba2_quant_step",
+        expected_dtype=io_dt,
+    )
+    if int(state.ndim) != 4:
+        raise InvalidInputLayoutError(
+            f"state must be 4D (B, H, P, N), got {tuple(state.shape)}.",
+            name="state",
+            shape=tuple(int(d) for d in state.shape),
+        )
+    st_b, nheads, head_dim, d_state = (int(d) for d in state.shape)
+    if nheads < 1 or head_dim < 1 or d_state < 1:
+        raise InvalidInputLayoutError(
+            f"state dimensions (H, P, N) must be >= 1, got {tuple(state.shape)}.",
+            name="state",
+            shape=tuple(int(d) for d in state.shape),
+        )
+    if d_state > 512:
+        raise UnsupportedConfigurationError(
+            f"mamba2_quant_step supports d_state <= 512, got {d_state}.",
+            op="mamba2_quant_step",
+            framework=fw,
+            reason="d_state_exceeds_sram_limit",
+        )
+
+    has_any_dbc = dt is not None or B is not None or C is not None
+    has_all_dbc = dt is not None and B is not None and C is not None
+    if has_any_dbc and not has_all_dbc:
+        raise InvalidInputLayoutError(
+            "dt, B, and C must either all be provided or all be omitted for fused projection.",
+            name="dt",
+        )
+
+    if not has_all_dbc:
+        if ngroups < 1 or nheads % ngroups != 0:
+            raise InvalidInputLayoutError(
+                f"nheads ({nheads}) must be divisible by ngroups ({ngroups}).",
+                name="state",
+                shape=tuple(int(d) for d in state.shape),
+            )
+        min_rows = nheads * head_dim + 2 * ngroups * d_state + nheads
+    else:
+        assert dt is not None and B is not None and C is not None
+        _validate_io_tensor(
+            dt, name="dt", framework=fw, op_name="mamba2_quant_step", expected_dtype=io_dt
+        )
+        _validate_io_tensor(
+            B, name="B", framework=fw, op_name="mamba2_quant_step", expected_dtype=io_dt
+        )
+        _validate_io_tensor(
+            C, name="C", framework=fw, op_name="mamba2_quant_step", expected_dtype=io_dt
+        )
+        if tuple(int(d) for d in dt.shape) != (st_b, nheads):
+            raise InvalidInputLayoutError(
+                f"dt must have shape ({st_b}, {nheads}), got {tuple(dt.shape)}.",
+                name="dt",
+                shape=tuple(int(d) for d in dt.shape),
+            )
+        if int(B.ndim) != 3 or int(B.shape[0]) != st_b or int(B.shape[2]) != d_state:
+            raise InvalidInputLayoutError(
+                f"B must have shape ({st_b}, G, {d_state}), got {tuple(B.shape)}.",
+                name="B",
+                shape=tuple(int(d) for d in B.shape),
+            )
+        ngroups = int(B.shape[1])
+        if ngroups < 1 or nheads % ngroups != 0:
+            raise InvalidInputLayoutError(
+                f"nheads ({nheads}) must be divisible by ngroups ({ngroups}).",
+                name="B",
+                shape=tuple(int(d) for d in B.shape),
+            )
+        if tuple(int(d) for d in C.shape) != (st_b, ngroups, d_state):
+            raise InvalidInputLayoutError(
+                f"C must have shape ({st_b}, {ngroups}, {d_state}), got {tuple(C.shape)}.",
+                name="C",
+                shape=tuple(int(d) for d in C.shape),
+            )
+        min_rows = nheads * head_dim
+
+    batch, _d_in = _validate_quant_gemv_inputs(
+        u_in,
+        qweight,
+        w_scales,
+        w_zeros,
+        min_out_rows=min_rows,
+        framework=fw,
+        op_name="mamba2_quant_step",
+    )
+    if batch != st_b:
+        raise InvalidInputLayoutError(
+            f"u_in batch ({batch}) must match state batch ({st_b}).",
+            name="u_in",
+            shape=tuple(int(d) for d in u_in.shape),
+        )
+
+    _validate_io_tensor(
+        A,
+        name="A",
+        framework=fw,
+        op_name="mamba2_quant_step",
+        expected_dtype=io_dt,
+        allow_fp32_param=True,
+    )
+    if tuple(int(d) for d in A.shape) != (nheads,):
+        raise InvalidInputLayoutError(
+            f"A must have shape ({nheads},), got {tuple(A.shape)}.",
+            name="A",
+            shape=tuple(int(d) for d in A.shape),
+        )
+
+    if D is not None:
+        _validate_io_tensor(
+            D,
+            name="D",
+            framework=fw,
+            op_name="mamba2_quant_step",
+            expected_dtype=io_dt,
+            allow_fp32_param=True,
+        )
+        if tuple(int(d) for d in D.shape) not in ((nheads,), (nheads, head_dim)):
+            raise InvalidInputLayoutError(
+                f"D must have shape ({nheads},) or ({nheads}, {head_dim}), got {tuple(D.shape)}.",
+                name="D",
+                shape=tuple(int(d) for d in D.shape),
+            )
+
+    if z is not None:
+        _validate_io_tensor(
+            z, name="z", framework=fw, op_name="mamba2_quant_step", expected_dtype=io_dt
+        )
+        if tuple(int(d) for d in z.shape) != (batch, nheads, head_dim):
+            raise InvalidInputLayoutError(
+                f"z must have shape ({batch}, {nheads}, {head_dim}), got {tuple(z.shape)}.",
+                name="z",
+                shape=tuple(int(d) for d in z.shape),
+            )
+
+    if dt_bias is not None:
+        _validate_io_tensor(
+            dt_bias,
+            name="dt_bias",
+            framework=fw,
+            op_name="mamba2_quant_step",
+            expected_dtype=io_dt,
+            allow_fp32_param=True,
+        )
+        if tuple(int(d) for d in dt_bias.shape) != (nheads,):
+            raise InvalidInputLayoutError(
+                f"dt_bias must have shape ({nheads},), got {tuple(dt_bias.shape)}.",
+                name="dt_bias",
+                shape=tuple(int(d) for d in dt_bias.shape),
+            )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("mamba2_quant_step", cfg):
+        record_dispatch(
+            op_name="mamba2_quant_step",
+            pass_kind="quant_step",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_mamba2_quant_step(
+            u_in,
+            qweight,
+            w_scales,
+            w_zeros,
+            A,
+            state,
+            dt=dt,
+            B=B,
+            C=C,
+            D=D,
+            z=z,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            ngroups=ngroups,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="mamba2_quant_step")
+        return res
+
+    if fw == "mlx":
+        mlx_mod = importlib.import_module("metal_ssm.mlx_backend")
+        out_m, next_m = mlx_mod.mlx_mamba2_quant_step(
+            u_in,
+            qweight,
+            w_scales,
+            w_zeros,
+            A,
+            state,
+            dt=dt,
+            B=B,
+            C=C,
+            D=D,
+            z=z,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            ngroups=ngroups,
+        )
+        return out_m, next_m
+
+    torch_mod = importlib.import_module("metal_ssm.torch_backend")
+    out_t, next_t = torch_mod.torch_mamba2_quant_step(
+        u_in,
+        qweight,
+        w_scales,
+        w_zeros,
+        A,
+        state,
+        dt=dt,
+        B=B,
+        C=C,
+        D=D,
+        z=z,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+        ngroups=ngroups,
+    )
+    return out_t, next_t
+
+
+def gated_deltanet_quant_step(
+    u_in: Any,
+    qweight: Any,
+    w_scales: Any,
+    w_zeros: Any,
+    q: Any,
+    k: Any,
+    g: Any,
+    beta: Any,
+    state: Any,
+    *,
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> tuple[Any, Any]:
+    """Stage 3 opt-in fused group-64 uint4_asym_g64 GEMV (u_in -> v) + Gated DeltaNet L=1 step."""
+    if u_in is None:
+        raise UnsupportedConfigurationError(
+            "gated_deltanet_quant_step requires valid tensor arguments.",
+            op="gated_deltanet_quant_step",
+            reason="none_input",
+        )
+    fw = _detect_framework(u_in, name="u_in")
+    io_dt = _validate_io_tensor(
+        u_in, name="u_in", framework=fw, op_name="gated_deltanet_quant_step"
+    )
+    _validate_io_tensor(
+        state,
+        name="state",
+        framework=fw,
+        op_name="gated_deltanet_quant_step",
+        expected_dtype=io_dt,
+    )
+    if int(state.ndim) != 4:
+        raise InvalidInputLayoutError(
+            f"state must be 4D (B, H_v, K, V), got {tuple(state.shape)}.",
+            name="state",
+            shape=tuple(int(d) for d in state.shape),
+        )
+    st_b, h_v, k_dim, v_dim = (int(d) for d in state.shape)
+    if h_v < 1 or k_dim < 1 or v_dim < 1:
+        raise InvalidInputLayoutError(
+            f"state dimensions (H_v, K, V) must be >= 1, got {tuple(state.shape)}.",
+            name="state",
+            shape=tuple(int(d) for d in state.shape),
+        )
+
+    batch, _d_in = _validate_quant_gemv_inputs(
+        u_in,
+        qweight,
+        w_scales,
+        w_zeros,
+        min_out_rows=h_v * v_dim,
+        framework=fw,
+        op_name="gated_deltanet_quant_step",
+    )
+    if batch != st_b:
+        raise InvalidInputLayoutError(
+            f"u_in batch ({batch}) must match state batch ({st_b}).",
+            name="u_in",
+            shape=tuple(int(d) for d in u_in.shape),
+        )
+
+    _validate_io_tensor(
+        q, name="q", framework=fw, op_name="gated_deltanet_quant_step", expected_dtype=io_dt
+    )
+    _validate_io_tensor(
+        k, name="k", framework=fw, op_name="gated_deltanet_quant_step", expected_dtype=io_dt
+    )
+    if int(q.ndim) != 3 or int(q.shape[0]) != batch or int(q.shape[2]) != k_dim:
+        raise InvalidInputLayoutError(
+            f"q must have shape ({batch}, H_k, {k_dim}), got {tuple(q.shape)}.",
+            name="q",
+            shape=tuple(int(d) for d in q.shape),
+        )
+    h_k = int(q.shape[1])
+    if h_k < 1 or h_v % h_k != 0:
+        raise InvalidInputLayoutError(
+            f"H_v ({h_v}) must be divisible by H_k ({h_k}).",
+            name="q",
+            shape=tuple(int(d) for d in q.shape),
+        )
+    if tuple(int(d) for d in k.shape) != (batch, h_k, k_dim):
+        raise InvalidInputLayoutError(
+            f"k must have shape ({batch}, {h_k}, {k_dim}), got {tuple(k.shape)}.",
+            name="k",
+            shape=tuple(int(d) for d in k.shape),
+        )
+
+    _validate_io_tensor(
+        g,
+        name="g",
+        framework=fw,
+        op_name="gated_deltanet_quant_step",
+        expected_dtype=io_dt,
+        allow_fp32_param=True,
+    )
+    _validate_io_tensor(
+        beta,
+        name="beta",
+        framework=fw,
+        op_name="gated_deltanet_quant_step",
+        expected_dtype=io_dt,
+        allow_fp32_param=True,
+    )
+    if tuple(int(d) for d in g.shape) != (batch, h_v):
+        raise InvalidInputLayoutError(
+            f"g must have shape ({batch}, {h_v}), got {tuple(g.shape)}.",
+            name="g",
+            shape=tuple(int(d) for d in g.shape),
+        )
+    if tuple(int(d) for d in beta.shape) != (batch, h_v):
+        raise InvalidInputLayoutError(
+            f"beta must have shape ({batch}, {h_v}), got {tuple(beta.shape)}.",
+            name="beta",
+            shape=tuple(int(d) for d in beta.shape),
+        )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("gated_deltanet_quant_step", cfg):
+        record_dispatch(
+            op_name="gated_deltanet_quant_step",
+            pass_kind="quant_step",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_gated_deltanet_quant_step(
+            u_in,
+            qweight,
+            w_scales,
+            w_zeros,
+            q,
+            k,
+            g,
+            beta,
+            state,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="gated_deltanet_quant_step")
+        return res
+
+    if fw == "mlx":
+        mlx_mod = importlib.import_module("metal_ssm.mlx_backend")
+        out_m, next_m = mlx_mod.mlx_gated_deltanet_quant_step(
+            u_in,
+            qweight,
+            w_scales,
+            w_zeros,
+            q,
+            k,
+            g,
+            beta,
+            state,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        return out_m, next_m
+
+    torch_mod = importlib.import_module("metal_ssm.torch_backend")
+    out_t, next_t = torch_mod.torch_gated_deltanet_quant_step(
+        u_in,
+        qweight,
+        w_scales,
+        w_zeros,
+        q,
+        k,
+        g,
+        beta,
+        state,
+        scale=scale,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+    return out_t, next_t
+
+
+# =============================================================================
+# RWKV-7 generalized delta rule
+# =============================================================================
+
+_RWKV7_HEAD_DIMS = (32, 64, 128)
+
+
+def rwkv7(
+    r: Any,
+    w: Any,
+    k: Any,
+    v: Any,
+    a: Any,
+    b: Any,
+    *,
+    scale: float = 1.0,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    cu_seqlens: Any | None = None,
+) -> Any:
+    """RWKV-7 generalized delta-rule recurrence over 4D head-last inputs.
+
+    Per head, with an fp32 state ``S`` of shape ``(K, V)``::
+
+        S_t = diag(exp(w_t)) S_{t-1} + b_t (a_t^T S_{t-1}) + k_t v_t^T
+        y_t = scale * r_t^T S_t
+
+    ``r, w, k, a, b`` are ``(B, T, H, K)`` and ``v`` is ``(B, T, H, V)``, all of
+    one dtype; ``w`` is the log decay (``<= 0``).  In the RWKV-7 model ``a = -kk``
+    and ``b = kk * a_lr`` (the FLA ``chunk_rwkv7`` convention).
+    ``initial_state`` is ``(B or N, H, K, V)`` in any float dtype; the returned
+    final state is fp32.  ``cu_seqlens`` packs ``N`` sequences into ``B == 1``.
+    """
+    if r is None:
+        raise UnsupportedConfigurationError(
+            "rwkv7 requires valid tensor arguments.", op="rwkv7", reason="none_input"
+        )
+    fw = _detect_framework(r, name="r")
+    io_dt = _validate_io_tensor(r, name="r", framework=fw, op_name="rwkv7")
+    if int(r.ndim) != 4:
+        raise InvalidInputLayoutError(
+            f"rwkv7 expects 4D r of shape (B, T, H, K), got {tuple(r.shape)}.",
+            name="r",
+            shape=tuple(int(d) for d in r.shape),
+        )
+    batch, seq_len, heads, k_dim = (int(d) for d in r.shape)
+    if heads < 1 or k_dim < 1:
+        raise InvalidInputLayoutError(
+            f"rwkv7 requires H >= 1 and K >= 1, got {tuple(r.shape)}.",
+            name="r",
+            shape=tuple(int(d) for d in r.shape),
+        )
+    for name, t in (("w", w), ("k", k), ("a", a), ("b", b)):
+        _validate_io_tensor(t, name=name, framework=fw, op_name="rwkv7", expected_dtype=io_dt)
+        if tuple(int(d) for d in t.shape) != (batch, seq_len, heads, k_dim):
+            raise InvalidInputLayoutError(
+                f"{name} shape {tuple(t.shape)} must match r shape {tuple(r.shape)}.",
+                name=name,
+                shape=tuple(int(d) for d in t.shape),
+            )
+    _validate_io_tensor(v, name="v", framework=fw, op_name="rwkv7", expected_dtype=io_dt)
+    if int(v.ndim) != 4 or tuple(int(d) for d in v.shape[:3]) != (batch, seq_len, heads):
+        raise InvalidInputLayoutError(
+            f"v must have shape ({batch}, {seq_len}, {heads}, V), got {tuple(v.shape)}.",
+            name="v",
+            shape=tuple(int(d) for d in v.shape),
+        )
+    v_dim = int(v.shape[3])
+    if v_dim < 1:
+        raise InvalidInputLayoutError(
+            f"rwkv7 requires V >= 1, got {tuple(v.shape)}.",
+            name="v",
+            shape=tuple(int(d) for d in v.shape),
+        )
+
+    if cu_seqlens is not None:
+        _validate_index_tensor(cu_seqlens, name="cu_seqlens", framework=fw)
+        if int(cu_seqlens.ndim) != 1 or int(cu_seqlens.shape[0]) < 1:
+            raise InvalidInputLayoutError(
+                f"cu_seqlens must be 1D with length >= 1, got {tuple(cu_seqlens.shape)}.",
+                name="cu_seqlens",
+                shape=tuple(int(d) for d in cu_seqlens.shape),
+            )
+        if batch != 1:
+            raise InvalidInputLayoutError(
+                f"cu_seqlens requires batch == 1, got {batch}.",
+                name="r",
+                shape=tuple(int(d) for d in r.shape),
+            )
+    num_states = int(cu_seqlens.shape[0]) - 1 if cu_seqlens is not None else batch
+
+    if initial_state is not None:
+        _validate_io_tensor(
+            initial_state,
+            name="initial_state",
+            framework=fw,
+            op_name="rwkv7",
+            expected_dtype=io_dt,
+            allow_fp32_param=True,
+        )
+        if tuple(int(d) for d in initial_state.shape) != (num_states, heads, k_dim, v_dim):
+            raise InvalidInputLayoutError(
+                f"initial_state must have shape ({num_states}, {heads}, {k_dim}, {v_dim}), "
+                f"got {tuple(initial_state.shape)}.",
+                name="initial_state",
+                shape=tuple(int(d) for d in initial_state.shape),
+            )
+
+    cfg = get_config()
+    if cfg.check_faults:
+        _validate_cu_seqlens_faults(cu_seqlens, seq_len, framework=fw, op_name="rwkv7")
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("rwkv7", cfg) or k_dim not in _RWKV7_HEAD_DIMS:
+        record_dispatch(
+            op_name="rwkv7",
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_rwkv7(
+            r,
+            w,
+            k,
+            v,
+            a,
+            b,
+            scale=scale,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+            cu_seqlens=cu_seqlens,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="rwkv7")
+        return res
+
+    backend = importlib.import_module(
+        "metal_ssm.mlx_backend" if fw == "mlx" else "metal_ssm.torch_backend"
+    )
+    impl = backend.mlx_rwkv7 if fw == "mlx" else backend.torch_rwkv7
+    return impl(
+        r,
+        w,
+        k,
+        v,
+        a,
+        b,
+        scale=float(scale),
+        initial_state=initial_state,
+        return_final_state=return_final_state,
+        cu_seqlens=cu_seqlens,
+    )
+
+
+__all__ = [
+    "ActivationMode",
+    "causal_conv1d",
+    "causal_conv1d_update",
+    "gated_deltanet",
+    "gated_deltanet_quant_step",
+    "gated_deltanet_step",
+    "mamba2_quant_step",
+    "mamba2_ssd",
+    "mamba2_step",
+    "rmsnorm_gated",
+    "rwkv7",
+]

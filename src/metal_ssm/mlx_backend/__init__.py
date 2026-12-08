@@ -1,0 +1,34 @@
+"""MLX backend entry points (zero PyTorch dependency)."""
+
+from __future__ import annotations
+
+try:
+    import mlx.core as mx  # noqa: F401
+except ImportError as exc:
+    raise ImportError("Install MLX support via `pip install metal-ssm[mlx]`") from exc
+
+from metal_ssm.mlx_backend.dispatch import (
+    mlx_causal_conv1d,
+    mlx_causal_conv1d_update,
+    mlx_gated_deltanet,
+    mlx_gated_deltanet_quant_step,
+    mlx_gated_deltanet_step,
+    mlx_mamba2_quant_step,
+    mlx_mamba2_ssd,
+    mlx_mamba2_step,
+    mlx_rmsnorm_gated,
+    mlx_rwkv7,
+)
+
+__all__ = [
+    "mlx_causal_conv1d",
+    "mlx_causal_conv1d_update",
+    "mlx_gated_deltanet",
+    "mlx_gated_deltanet_quant_step",
+    "mlx_gated_deltanet_step",
+    "mlx_mamba2_quant_step",
+    "mlx_mamba2_ssd",
+    "mlx_mamba2_step",
+    "mlx_rmsnorm_gated",
+    "mlx_rwkv7",
+]
