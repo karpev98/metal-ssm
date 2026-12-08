@@ -132,10 +132,14 @@ class TestShimSignaturesAndModuleInstallation:
             "head_first",
         ]
 
-    def test_legacy_mamba1_selective_scan_raises_non_goal_error(self) -> None:
+    def test_mamba1_selective_scan_rejects_constant_bc(self) -> None:
+        import torch
+
+        u = torch.ones((1, 4, 8))
+        a = -torch.ones((4, 2))
         with pytest.raises(UnsupportedConfigurationError) as exc_info:
-            shim_mamba.selective_scan_fn(None, None)
-        assert "Mamba-1" in str(exc_info.value) or exc_info.value.op == "selective_scan_fn"
+            shim_mamba.selective_scan_fn(u, u, a, a, a)
+        assert exc_info.value.op == "selective_scan_fn"
 
     def test_install_and_uninstall_import_shims(self) -> None:
         try:

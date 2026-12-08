@@ -956,8 +956,10 @@ class TestShaderCacheInvarianceAndFreeze:
                 w_t,
             )
 
-        with pytest.raises(UnsupportedConfigurationError):
-            selective_scan_fn()
+        with pytest.raises(UnsupportedConfigurationError):  # constant (D, N) B / C
+            u3 = torch.ones((1, 4, 8), device="mps")
+            a2 = -torch.ones((4, 2), device="mps")
+            selective_scan_fn(u3, u3, a2, a2, a2)
 
         xm = torch.ones((1, 16, 2, 64), device="mps", dtype=torch.float32) * 0.1
         dtm = torch.ones((1, 16, 2), device="mps", dtype=torch.float32) * 0.1

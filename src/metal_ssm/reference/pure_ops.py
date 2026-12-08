@@ -2479,3 +2479,149 @@ def ref_rwkv7(
         return y_cat
     fin_cat = _cat(fins, 0) if fins else _zeros_state(0)
     return y_cat, fin_cat
+
+
+def _selective_scan_prep(
+    fw: Literal["torch", "mlx"],
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    dt_bias: Any | None,
+    dt_softplus: bool,
+) -> tuple[Any, Any, Any, Any, Any]:
+    """fp32 (x, delta, A, B, C) with B, C expanded to (Bt, T, Dm, N)."""
+    d_inner = int(x.shape[-1])
+    groups = int(B.shape[-2])
+    rep = d_inner // groups
+    if fw == "torch":
+        import torch
+        import torch.nn.functional as F
+
+        f32 = torch.float32
+        delta = dt.to(f32) + (dt_bias.to(f32) if dt_bias is not None else 0.0)
+        if dt_softplus:
+            delta = F.softplus(delta)
+        Bx = B.to(f32).repeat_interleave(rep, dim=-2)
+        Cx = C.to(f32).repeat_interleave(rep, dim=-2)
+        return x.to(f32), delta, A.to(f32), Bx, Cx
+
+    import mlx.core as mx
+
+    f32m = mx.float32
+    delta_mx = dt.astype(f32m) + (dt_bias.astype(f32m) if dt_bias is not None else 0.0)
+    if dt_softplus:
+        delta_mx = _mlx_softplus(delta_mx)
+    Bm = mx.repeat(B.astype(f32m), rep, axis=-2)
+    Cm = mx.repeat(C.astype(f32m), rep, axis=-2)
+    return x.astype(f32m), delta_mx, A.astype(f32m), Bm, Cm
+
+
+def ref_selective_scan(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    D: Any | None = None,
+    z: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = False,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Reference Mamba-1 selective scan in fp32 (sequential over time; differentiable).
+
+    ``x, dt, z``: ``(Bt, T, Dm)``; ``A``: ``(Dm, N)``; ``B, C``: ``(Bt, T, G, N)`` or
+    ``(Bt, T, N)``; ``h_t = exp(delta_t A) h_{t-1} + delta_t B_t x_t``,
+    ``y_t = C_t . h_t + D x_t`` (times ``silu(z_t)``).  The final state is fp32
+    ``(Bt, Dm, N)``.
+    """
+    fw = _detect_framework(x)
+    if int(B.ndim) == 3:
+        B = B[:, :, None, :]
+        C = C[:, :, None, :]
+    xs, delta, Af, Bx, Cx = _selective_scan_prep(fw, x, dt, A, B, C, dt_bias, dt_softplus)
+    batch, seq_len, d_inner = (int(v) for v in x.shape)
+    d_state = int(A.shape[-1])
+    if fw == "torch":
+        import torch
+        import torch.nn.functional as F
+
+        f32 = torch.float32
+        h = (
+            initial_state.to(f32)
+            if initial_state is not None
+            else torch.zeros((batch, d_inner, d_state), dtype=f32, device=x.device)
+        )
+        ys = []
+        for t in range(seq_len):
+            dlt = delta[:, t, :, None]
+            decay = torch.exp(torch.clamp(dlt * Af, min=-88.0, max=0.0))
+            h = decay * h + dlt * Bx[:, t] * xs[:, t, :, None]
+            ys.append((h * Cx[:, t]).sum(-1))
+        y = torch.stack(ys, dim=1) if ys else torch.zeros_like(xs)
+        if D is not None:
+            y = y + D.to(f32) * xs
+        if z is not None:
+            y = y * F.silu(z.to(f32))
+        y = y.to(x.dtype)
+        return (y, h) if return_final_state else y
+
+    import mlx.core as mx
+
+    f32m = mx.float32
+    hm = (
+        initial_state.astype(f32m)
+        if initial_state is not None
+        else mx.zeros((batch, d_inner, d_state), dtype=f32m)
+    )
+    ys_mx = []
+    for t in range(seq_len):
+        dlt_m = delta[:, t, :, None]
+        decay_m = mx.exp(mx.clip(dlt_m * Af, -88.0, 0.0))
+        hm = decay_m * hm + dlt_m * Bx[:, t] * xs[:, t, :, None]
+        ys_mx.append(mx.sum(hm * Cx[:, t], axis=-1))
+    y_mx = mx.stack(ys_mx, axis=1) if ys_mx else mx.zeros_like(xs)
+    if D is not None:
+        y_mx = y_mx + D.astype(f32m) * xs
+    if z is not None:
+        y_mx = y_mx * _mlx_silu(z.astype(f32m))
+    y_mx = y_mx.astype(x.dtype)
+    return (y_mx, hm) if return_final_state else y_mx
+
+
+def ref_selective_scan_step(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    state: Any,
+    D: Any | None = None,
+    z: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = False,
+) -> tuple[Any, Any]:
+    """Reference single decode step: ``x, dt, z`` ``(Bt, Dm)``; ``B, C`` ``(Bt, G, N)``
+    or ``(Bt, N)``; returns ``(y, new_state fp32)``."""
+    if int(B.ndim) == 2:
+        B = B[:, None, :]
+        C = C[:, None, :]
+    y, new_state = ref_selective_scan(
+        x[:, None],
+        dt[:, None],
+        A,
+        B[:, None],
+        C[:, None],
+        D,
+        z[:, None] if z is not None else None,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
+        initial_state=state,
+        return_final_state=True,
+    )
+    return y[:, 0], new_state

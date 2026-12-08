@@ -18,6 +18,8 @@ from metal_ssm.torch_backend.dispatch import (
     torch_mamba2_step,
     torch_rmsnorm_gated,
     torch_rwkv7,
+    torch_selective_scan,
+    torch_selective_scan_step,
 )
 
 __all__ = [
@@ -31,4 +33,6 @@ __all__ = [
     "torch_mamba2_step",
     "torch_rmsnorm_gated",
     "torch_rwkv7",
+    "torch_selective_scan",
+    "torch_selective_scan_step",
 ]

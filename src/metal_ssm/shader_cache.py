@@ -60,6 +60,7 @@ _DEFAULT_SHADER_FILES: dict[str, str] = {
     "gated_deltanet_quant_step": "gated_deltanet.metal",
     "varlen_tile_map": "varlen_tile_map.metal",
     "rwkv7": "rwkv7.metal",
+    "selective_scan": "selective_scan.metal",
 }
 
 _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
@@ -104,6 +105,9 @@ _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
     ("varlen_tile_map", "fwd"): "build_varlen_tile_map",
     ("rwkv7", "fwd"): "rwkv7_fwd",
     ("rwkv7", "bwd"): "rwkv7_bwd",
+    ("selective_scan", "fwd"): "selective_scan_fwd",
+    ("selective_scan", "bwd"): "selective_scan_bwd",
+    ("selective_scan", "step"): "selective_scan_step",
 }
 
 _LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"\s*$')

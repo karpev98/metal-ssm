@@ -33,6 +33,37 @@ _SSM = {
 _ATTN = {"num_attention_heads": 4, "num_key_value_heads": 2}
 
 
+def _mamba() -> Any:
+    cfg = transformers.MambaConfig(
+        vocab_size=512, hidden_size=256, state_size=16, num_hidden_layers=2, expand=2
+    )
+    return transformers.MambaForCausalLM(cfg)
+
+
+def _falcon_mamba() -> Any:
+    cfg = transformers.FalconMambaConfig(
+        vocab_size=512, hidden_size=256, state_size=16, num_hidden_layers=2, expand=2
+    )
+    return transformers.FalconMambaForCausalLM(cfg)
+
+
+def _jamba() -> Any:
+    cfg = transformers.JambaConfig(
+        **_BASE,
+        **_ATTN,
+        num_hidden_layers=2,
+        attn_layer_period=2,
+        attn_layer_offset=1,
+        num_experts=2,
+        expert_layer_period=2,
+        expert_layer_offset=1,
+        mamba_d_state=16,
+        mamba_expand=2,
+        use_mamba_kernels=False,  # unpatched reference runs on MPS
+    )
+    return transformers.JambaForCausalLM(cfg)
+
+
 def _mamba2() -> Any:
     cfg = transformers.Mamba2Config(
         vocab_size=512,
@@ -117,12 +148,16 @@ def _qwen3_next() -> Any:
 
 
 # name -> (builder, prefill ops, decode ops)
+_MAMBA1_OPS = ({"causal_conv1d", "selective_scan"}, {"causal_conv1d_update", "selective_scan"})
 _MAMBA2_OPS = ({"causal_conv1d", "mamba2_ssd"}, {"causal_conv1d_update", "mamba2_step"})
 _DELTANET_OPS = (
     {"causal_conv1d", "gated_deltanet"},
     {"causal_conv1d_update", "gated_deltanet_step"},
 )
 _MODELS: dict[str, tuple[Callable[[], Any], tuple[set[str], set[str]]]] = {
+    "mamba": (_mamba, _MAMBA1_OPS),
+    "falcon_mamba": (_falcon_mamba, _MAMBA1_OPS),
+    "jamba": (_jamba, _MAMBA1_OPS),
     "mamba2": (_mamba2, _MAMBA2_OPS),
     "falcon_h1": (_falcon_h1, _MAMBA2_OPS),
     "bamba": (_bamba, _MAMBA2_OPS),

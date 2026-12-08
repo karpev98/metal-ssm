@@ -6185,6 +6185,436 @@ def mlx_rwkv7(
     return (y, final_state) if return_final_state else y
 
 
+# -----------------------------------------------------------------------------
+# Mamba-1 selective scan (selective_scan.metal)
+# -----------------------------------------------------------------------------
+
+# Keep in sync with SS_CHUNK / SS_MAX_SGS in selective_scan.metal.
+_SS_CHUNK = 128
+_SS_MAX_SGS = 8
+# dB / dC partial buffers: up to this many bytes, so few channels share an atomic target.
+_SS_SLOT_BUDGET_BYTES = 32 << 20
+_SS_STEP_THREADS = 128
+_SS_MAX_D_STATE = 16
+
+_SS_HAS_D = 1
+_SS_HAS_Z = 2
+_SS_HAS_BIAS = 4
+_SS_SOFTPLUS = 8
+_SS_HAS_STATE = 16
+_SS_SAVE_CKPT = 32
+
+_MLX_SS_FWD_BODY = """
+threadgroup float _ma_sB[SS_STAGE];
+threadgroup float _ma_sC[SS_STAGE];
+selective_scan_fwd_impl(
+    MA_IO_CONST_PTR(x), MA_IO_CONST_PTR(dt), MA_IO_CONST_PTR(Bm), MA_IO_CONST_PTR(Cm),
+    MA_IO_CONST_PTR(z), MA_CONST_PTR(float, A), MA_CONST_PTR(float, Dv),
+    MA_CONST_PTR(float, dt_bias), MA_CONST_PTR(float, init_state), MA_CONST_PTR(uint, params),
+    MA_IO_PTR(y), (device float*)(final_state), (device float*)(ckpt),
+    threadgroup_position_in_grid.xy, thread_index_in_simdgroup,
+    simdgroup_index_in_threadgroup, threads_per_threadgroup.x / 32u, _ma_sB, _ma_sC);
+"""
+
+_MLX_SS_BWD_BODY = """
+threadgroup float _ma_sB[SS_STAGE];
+threadgroup float _ma_sC[SS_STAGE];
+threadgroup float _ma_red[2u * SS_MAX_SGS * SS_CHUNK];
+selective_scan_bwd_impl(
+    MA_IO_CONST_PTR(x), MA_IO_CONST_PTR(dt), MA_IO_CONST_PTR(Bm), MA_IO_CONST_PTR(Cm),
+    MA_IO_CONST_PTR(z), MA_IO_CONST_PTR(dy), MA_CONST_PTR(float, A), MA_CONST_PTR(float, Dv),
+    MA_CONST_PTR(float, dt_bias), MA_CONST_PTR(float, dfinal), MA_CONST_PTR(float, ckpt),
+    MA_CONST_PTR(uint, params),
+    (device float*)(dx), (device float*)(ddt), (device float*)(dz), (device float*)(dB),
+    (device float*)(dC), (device float*)(dA_part), (device float*)(dD_part),
+    (device float*)(dbias_part), (device float*)(dinit),
+    threadgroup_position_in_grid.xy, thread_index_in_simdgroup,
+    simdgroup_index_in_threadgroup, threads_per_threadgroup.x / 32u, _ma_sB, _ma_sC, _ma_red);
+"""
+
+_MLX_SS_STEP_BODY = """
+selective_scan_step_impl(
+    MA_IO_CONST_PTR(x), MA_IO_CONST_PTR(dt), MA_IO_CONST_PTR(Bm), MA_IO_CONST_PTR(Cm),
+    MA_IO_CONST_PTR(z), MA_CONST_PTR(float, A), MA_CONST_PTR(float, Dv),
+    MA_CONST_PTR(float, dt_bias), MA_CONST_PTR(float, state_in), MA_CONST_PTR(uint, params),
+    MA_IO_PTR(y), (device float*)(state_out), thread_position_in_grid.x);
+"""
+
+_MLX_SS_IO = {
+    "fwd": (
+        ["x", "dt", "Bm", "Cm", "z", "A", "Dv", "dt_bias", "init_state", "params"],
+        ["y", "final_state", "ckpt"],
+        _MLX_SS_FWD_BODY,
+    ),
+    "bwd": (
+        ["x", "dt", "Bm", "Cm", "z", "dy", "A", "Dv", "dt_bias", "dfinal", "ckpt", "params"],
+        ["dx", "ddt", "dz", "dB", "dC", "dA_part", "dD_part", "dbias_part", "dinit"],
+        _MLX_SS_BWD_BODY,
+    ),
+    "step": (
+        ["x", "dt", "Bm", "Cm", "z", "A", "Dv", "dt_bias", "state_in", "params"],
+        ["y", "state_out"],
+        _MLX_SS_STEP_BODY,
+    ),
+}
+
+
+def _ss_sgs(d_inner: int, groups: int) -> int:
+    """Channels (simdgroups) per threadgroup: all of one group, dividing Dm / G."""
+    per_group = d_inner // groups
+    for nsg in (_SS_MAX_SGS, 4, 2, 1):
+        if per_group % nsg == 0:
+            return nsg
+    return 1
+
+
+def _ss_slots(batch: int, seq_len: int, groups: int, d_state: int, n_tgs: int) -> int:
+    per_slot = max(1, batch * seq_len * groups * d_state * 4)
+    return max(1, min(n_tgs, _SS_SLOT_BUDGET_BYTES // per_slot))
+
+
+def _ss_flags(
+    *, has_d: bool, has_z: bool, has_bias: bool, softplus: bool, has_state: bool, save_ckpt: bool
+) -> int:
+    return (
+        (_SS_HAS_D if has_d else 0)
+        | (_SS_HAS_Z if has_z else 0)
+        | (_SS_HAS_BIAS if has_bias else 0)
+        | (_SS_SOFTPLUS if softplus else 0)
+        | (_SS_HAS_STATE if has_state else 0)
+        | (_SS_SAVE_CKPT if save_ckpt else 0)
+    )
+
+
+def _get_mlx_ss_kernel(
+    pass_kind: Literal["fwd", "bwd", "step"],
+    effective_tier: str,
+    io_dtype: IODtypeName,
+    d_state: int,
+) -> tuple[Any, bool]:
+    key = SpecializationKey(
+        framework="mlx",
+        op_name="selective_scan",
+        pass_kind=pass_kind,
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+        d_state=d_state,
+    )
+    inputs, outputs, body = _MLX_SS_IO[pass_kind]
+
+    def _compile(header_src: str, body_src: str) -> Any:
+        kname = f"ma_selective_scan_{pass_kind}_{effective_tier.lower()}_{io_dtype}_n{d_state}"
+        return mx.fast.metal_kernel(
+            name=kname,
+            input_names=inputs,
+            output_names=outputs,
+            source=body_src,
+            header=header_src,
+            ensure_row_contiguous=True,
+        )
+
+    return get_or_compile_shader(
+        key,
+        shader_file="selective_scan.metal",
+        entry_name=f"selective_scan_{pass_kind}",
+        compiler_fn=_compile,
+        mlx_body=body,
+    )
+
+
+def _mlx_ss_setup(
+    x: Any, pass_kind: Literal["fwd", "bwd", "step"], d_state: int
+) -> tuple[Any, bool, Any]:
+    cfg = get_config()
+    io_dtype = _mlx_dtype_to_io_name(x.dtype, "selective_scan")
+    requested_tier, effective_tier = resolve_tier("mlx", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+    kernel, cache_hit = _get_mlx_ss_kernel(pass_kind, effective_tier, io_dtype, d_state)
+    record_dispatch(
+        op_name="selective_scan",
+        pass_kind=pass_kind,
+        framework="mlx",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="metal",
+        cache_hit=cache_hit,
+    )
+    return kernel, bitcast_bf16, mx.uint16 if bitcast_bf16 else x.dtype
+
+
+def _mlx_f32_or_dummy(t: Any | None) -> Any:
+    # ``mx.fast.metal_kernel`` binds inputs of fewer than 8 elements in ``constant`` address
+    # space, which the templated kernel bodies (``device`` pointers) cannot take: pad them.
+    out = (
+        mx.zeros((0,), dtype=mx.float32)
+        if t is None
+        else mx.contiguous(t.astype(mx.float32)).reshape(-1)
+    )
+    if out.size < 8:
+        out = mx.concatenate([out, mx.zeros((8 - out.size,), dtype=mx.float32)])
+    return out
+
+
+def _run_mlx_ss_fwd(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    D: Any | None,
+    z: Any | None,
+    dt_bias: Any | None,
+    initial_state: Any | None,
+    *,
+    dt_softplus: bool,
+    save_ckpt: bool,
+) -> tuple[Any, Any, Any]:
+    batch, seq_len, d_inner = (int(v) for v in x.shape)
+    groups, d_state = int(B.shape[2]), int(B.shape[3])
+    n_chunks = _ceil_div(seq_len, _SS_CHUNK)
+    kernel, bitcast_bf16, kernel_dtype = _mlx_ss_setup(x, "fwd", d_state)
+    io = [
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        for t in (x, dt, B, C, z if z is not None else x)
+    ]
+    flags = _ss_flags(
+        has_d=D is not None,
+        has_z=z is not None,
+        has_bias=dt_bias is not None,
+        softplus=dt_softplus,
+        has_state=initial_state is not None,
+        save_ckpt=save_ckpt,
+    )
+    params = mx.array([batch, seq_len, d_inner, groups, flags, n_chunks, 1], dtype=mx.uint32)
+    ckpt_shape = (batch, n_chunks, d_inner, d_state) if save_ckpt else (1,)
+    if batch == 0 or d_inner == 0:
+        return (
+            mx.zeros(x.shape, dtype=x.dtype),
+            mx.zeros((batch, d_inner, d_state), dtype=mx.float32),
+            mx.zeros(ckpt_shape, dtype=mx.float32),
+        )
+    raw_y, final_state, ckpt = kernel(
+        inputs=[
+            *io,
+            mx.contiguous(A.astype(mx.float32)),
+            _mlx_f32_or_dummy(D),
+            _mlx_f32_or_dummy(dt_bias),
+            _mlx_f32_or_dummy(initial_state),
+            params,
+        ],
+        grid=(d_inner * 32, batch, 1),
+        threadgroup=(_ss_sgs(d_inner, groups) * 32, 1, 1),
+        output_shapes=[(batch, seq_len, d_inner), (batch, d_inner, d_state), ckpt_shape],
+        output_dtypes=[kernel_dtype, mx.float32, mx.float32],
+    )
+    y = _from_kernel_io(raw_y, orig_dtype=x.dtype, bitcast_bf16=bitcast_bf16)
+    return y, final_state, ckpt
+
+
+def _run_mlx_ss_bwd(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    D: Any | None,
+    z: Any | None,
+    dt_bias: Any | None,
+    dy: Any,
+    dfinal: Any | None,
+    ckpt: Any,
+    *,
+    dt_softplus: bool,
+) -> tuple[Any, ...]:
+    """Returns fp32 (dx, ddt, dA, dB, dC, dD, dz, dbias, dinit)."""
+    batch, seq_len, d_inner = (int(v) for v in x.shape)
+    groups, d_state = int(B.shape[2]), int(B.shape[3])
+    n_chunks = _ceil_div(seq_len, _SS_CHUNK)
+    kernel, bitcast_bf16, _kernel_dtype = _mlx_ss_setup(x, "bwd", d_state)
+    io = [
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        for t in (x, dt, B, C, z if z is not None else x, dy.astype(x.dtype))
+    ]
+    flags = _ss_flags(
+        has_d=D is not None,
+        has_z=z is not None,
+        has_bias=dt_bias is not None,
+        softplus=dt_softplus,
+        has_state=dfinal is not None,
+        save_ckpt=False,
+    )
+    nsg = _ss_sgs(d_inner, groups)
+    slots = _ss_slots(batch, seq_len, groups, d_state, d_inner // nsg)
+    params = mx.array([batch, seq_len, d_inner, groups, flags, n_chunks, slots], dtype=mx.uint32)
+    f32 = mx.float32
+    if batch == 0 or d_inner == 0 or seq_len == 0:
+        zx = mx.zeros((batch, seq_len, d_inner), f32)
+        zb = mx.zeros((batch, seq_len, groups, d_state), f32)
+        dinit = (
+            dfinal.astype(f32) if dfinal is not None else mx.zeros((batch, d_inner, d_state), f32)
+        )
+        return (
+            zx,
+            zx,
+            mx.zeros((d_inner, d_state), f32),
+            zb,
+            zb,
+            mx.zeros((d_inner,), f32),
+            zx,
+            mx.zeros((d_inner,), f32),
+            dinit,
+        )
+    dx, ddt, dz, dB, dC, dA_part, dD_part, dbias_part, dinit = kernel(
+        inputs=[
+            *io,
+            mx.contiguous(A.astype(f32)),
+            _mlx_f32_or_dummy(D),
+            _mlx_f32_or_dummy(dt_bias),
+            _mlx_f32_or_dummy(dfinal),
+            ckpt,
+            params,
+        ],
+        grid=(d_inner * 32, batch, 1),
+        threadgroup=(nsg * 32, 1, 1),
+        output_shapes=[
+            (batch, seq_len, d_inner),
+            (batch, seq_len, d_inner),
+            (batch, seq_len, d_inner),
+            (slots, batch, seq_len, groups, d_state),
+            (slots, batch, seq_len, groups, d_state),
+            (batch, d_inner, d_state),
+            (batch, d_inner),
+            (batch, d_inner),
+            (batch, d_inner, d_state),
+        ],
+        output_dtypes=[f32] * 9,
+        init_value=0,
+    )
+    return (
+        dx,
+        ddt,
+        mx.sum(dA_part, axis=0),
+        mx.sum(dB, axis=0),
+        mx.sum(dC, axis=0),
+        mx.sum(dD_part, axis=0),
+        dz,
+        mx.sum(dbias_part, axis=0),
+        dinit,
+    )
+
+
+def mlx_selective_scan(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    D: Any | None = None,
+    z: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = False,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Dispatch the Mamba-1 selective scan on MLX (B, C already 4D) with a custom VJP."""
+    cfg = get_config()
+    names = ["x", "dt", "A", "B", "C", "D", "z", "dt_bias", "initial_state"]
+    given = [x, dt, A, B, C, D, z, dt_bias, initial_state]
+    present = [i for i, t in enumerate(given) if t is not None]
+
+    def _unpack(primals: Any) -> list[Any]:
+        full: list[Any] = [None] * len(names)
+        for slot, i in enumerate(present):
+            full[i] = primals[slot]
+        return full
+
+    # MLX cannot tell a traced call from inference: always write the checkpoints.
+    def _fn_impl(*primals: Any) -> Any:
+        a = _unpack(primals)
+        return _run_mlx_ss_fwd(*a, dt_softplus=dt_softplus, save_ckpt=True)
+
+    def _fn_vjp(primals: Any, cotangents: Any, outputs: Any) -> Any:
+        a = _unpack(primals)
+        dy = cotangents[0] if cotangents[0] is not None else mx.zeros_like(outputs[0])
+        dx, ddt, dA, dB, dC, dD, dz, dbias, dinit = _run_mlx_ss_bwd(
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            a[4],
+            a[5],
+            a[6],
+            a[7],
+            dy,
+            cotangents[1],
+            outputs[2],
+            dt_softplus=dt_softplus,
+        )
+        grads = [dx, ddt, dA, dB, dC, dD, dz, dbias, dinit]
+        return tuple(grads[i].astype(given[i].dtype) for i in present)
+
+    fn: Any = mx.custom_function(_fn_impl)
+    fn.vjp(_fn_vjp)
+    y, final_state, _ckpt = fn(*[given[i] for i in present])
+    if cfg.check_faults:
+        _check_mlx_finite((y, final_state), "selective_scan")
+    return (y, final_state) if return_final_state else y
+
+
+def mlx_selective_scan_step(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    state: Any,
+    D: Any | None = None,
+    z: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = False,
+) -> tuple[Any, Any]:
+    """One decode step on MLX; returns ``(y, new_state fp32)``."""
+    batch, d_inner = (int(v) for v in x.shape)
+    groups, d_state = int(B.shape[1]), int(B.shape[2])
+    kernel, bitcast_bf16, kernel_dtype = _mlx_ss_setup(x, "step", d_state)
+    io = [
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        for t in (x, dt, B, C, z if z is not None else x)
+    ]
+    flags = _ss_flags(
+        has_d=D is not None,
+        has_z=z is not None,
+        has_bias=dt_bias is not None,
+        softplus=dt_softplus,
+        has_state=True,
+        save_ckpt=False,
+    )
+    params = mx.array([batch, 1, d_inner, groups, flags, 1, 1], dtype=mx.uint32)
+    total = batch * d_inner
+    if total == 0:
+        return mx.zeros(x.shape, x.dtype), mx.zeros((batch, d_inner, d_state), mx.float32)
+    raw_y, new_state = kernel(
+        inputs=[
+            *io,
+            mx.contiguous(A.astype(mx.float32)),
+            _mlx_f32_or_dummy(D),
+            _mlx_f32_or_dummy(dt_bias),
+            mx.contiguous(state.astype(mx.float32)),
+            params,
+        ],
+        grid=(total, 1, 1),
+        threadgroup=(min(_SS_STEP_THREADS, total), 1, 1),
+        output_shapes=[(batch, d_inner), (batch, d_inner, d_state)],
+        output_dtypes=[kernel_dtype, mx.float32],
+    )
+    y = _from_kernel_io(raw_y, orig_dtype=x.dtype, bitcast_bf16=bitcast_bf16)
+    if get_config().check_faults:
+        _check_mlx_finite((y, new_state), "selective_scan_step")
+    return y, new_state
+
+
 __all__ = [
     "mlx_causal_conv1d",
     "mlx_causal_conv1d_update",
@@ -6196,4 +6626,6 @@ __all__ = [
     "mlx_mamba2_step",
     "mlx_rmsnorm_gated",
     "mlx_rwkv7",
+    "mlx_selective_scan",
+    "mlx_selective_scan_step",
 ]

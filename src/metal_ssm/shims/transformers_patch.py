@@ -102,6 +102,7 @@ def install_import_shims(*, overwrite: bool = False) -> dict[str, types.ModuleTy
             "mamba_ssm.ops.selective_scan_interface",
             attrs={
                 "selective_scan_fn": shim_mamba.selective_scan_fn,
+                "mamba_inner_fn": shim_mamba.mamba_inner_fn,
             },
         )
         triton_pkg = _make_shim_module(
@@ -130,6 +131,7 @@ def install_import_shims(*, overwrite: bool = False) -> dict[str, types.ModuleTy
                 "mamba_split_conv1d_scan_combined": shim_mamba.mamba_split_conv1d_scan_combined,
                 "selective_state_update": shim_mamba.selective_state_update,
                 "selective_scan_fn": shim_mamba.selective_scan_fn,
+                "mamba_inner_fn": shim_mamba.mamba_inner_fn,
                 "RMSNormGated": shim_mamba.RMSNormGated,
             },
         )
@@ -203,6 +205,9 @@ def uninstall_import_shims() -> None:
 _SENTINEL = object()
 
 _TARGET_MODEL_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("transformers.models.mamba.modeling_mamba", ("MambaMixer",)),
+    ("transformers.models.falcon_mamba.modeling_falcon_mamba", ("FalconMambaMixer",)),
+    ("transformers.models.jamba.modeling_jamba", ("JambaMambaMixer",)),
     ("transformers.models.mamba2.modeling_mamba2", ("Mamba2Mixer",)),
     ("transformers.models.falcon_h1.modeling_falcon_h1", ("FalconH1Mixer",)),
     ("transformers.models.nemotron_h.modeling_nemotron_h", ("NemotronHMamba2Mixer",)),
@@ -251,6 +256,11 @@ class _TorchProxy:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._torch, name)
+
+
+def _lazy_load_causal_conv1d_shims() -> tuple[Any, Any]:
+    """Stand-in for the Mamba-1 models' ``_lazy_load_causal_conv1d`` (``(update, fn)``)."""
+    return shim_conv1d.causal_conv1d_update, shim_conv1d.causal_conv1d_fn
 
 
 def _extract_hidden_states(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -335,6 +345,8 @@ class TransformersPatchContext:
             "mamba_chunk_scan_combined": shim_mamba.mamba_chunk_scan_combined,
             "mamba_split_conv1d_scan_combined": shim_mamba.mamba_split_conv1d_scan_combined,
             "selective_state_update": shim_mamba.selective_state_update,
+            "selective_scan_fn": shim_mamba.selective_scan_fn,
+            "mamba_inner_fn": shim_mamba.mamba_inner_fn,
             "RMSNormGated": shim_mamba.RMSNormGated,
             "chunk_gated_delta_rule": shim_fla.chunk_gated_delta_rule,
             "fused_recurrent_gated_delta_rule": shim_fla.fused_recurrent_gated_delta_rule,
@@ -350,6 +362,11 @@ class TransformersPatchContext:
             # Bind every kernel name: without ``mamba_ssm`` some models never define them.
             for sym_name, sym_val in kernel_bindings.items():
                 self._set_mod_attr(mod, sym_name, sym_val)
+            if mod_path.endswith("modeling_falcon_mamba"):
+                self._set_mod_attr(mod, "mamba_inner_fn", shim_mamba.falcon_mamba_inner_fn)
+            # Mamba-1 models resolve the conv kernels lazily (``kernels`` hub or ``causal_conv1d``).
+            if hasattr(mod, "_lazy_load_causal_conv1d"):
+                self._set_mod_attr(mod, "_lazy_load_causal_conv1d", _lazy_load_causal_conv1d_shims)
             # The fast paths may enter ``torch.cuda.device(...)`` (Falcon-H1).
             torch_mod = getattr(mod, "torch", None)
             if isinstance(torch_mod, types.ModuleType):
@@ -406,12 +423,14 @@ class TransformersPatchContext:
 
 
 def patch_transformers() -> TransformersPatchContext:
-    """Patch HuggingFace ``transformers`` Mamba-2 hybrids and Qwen3-Next to use the Metal kernels on MPS.
+    """Patch HuggingFace ``transformers`` Mamba models and Qwen3-Next to use the Metal kernels on MPS.
 
-    Covers Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid and Qwen3-Next.
+    Covers Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid and Qwen3-Next.
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
     classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
-    since that model binds its kernels when the layer is constructed.
+    since that model binds its kernels when the layer is constructed.  Falcon-Mamba training
+    follows the model's own forward (RMS-norm on ``time_step``), not the upstream fused CUDA
+    training kernel, which normalizes ``delta`` instead.
     """
     return TransformersPatchContext()
 

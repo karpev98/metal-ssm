@@ -44,6 +44,8 @@ _SUPPORTED_OPS: frozenset[str] = frozenset(
         "gated_deltanet",
         "gated_deltanet_step",
         "rwkv7",
+        "selective_scan",
+        "selective_scan_step",
     }
 )
 
@@ -52,6 +54,7 @@ _STEP_OPS: frozenset[str] = frozenset(
         "causal_conv1d_update",
         "mamba2_step",
         "gated_deltanet_step",
+        "selective_scan_step",
     }
 )
 

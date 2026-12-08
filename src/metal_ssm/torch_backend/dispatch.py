@@ -4710,6 +4710,455 @@ def torch_rwkv7(
     return (y, final_state) if return_final_state else y
 
 
+# -----------------------------------------------------------------------------
+# Mamba-1 selective scan (selective_scan.metal)
+# -----------------------------------------------------------------------------
+
+# Keep in sync with SS_CHUNK / SS_MAX_SGS in selective_scan.metal.
+_SS_CHUNK = 128
+_SS_MAX_SGS = 8
+# dB / dC partial buffers: up to this many bytes, so few channels share an atomic target.
+_SS_SLOT_BUDGET_BYTES = 32 << 20
+_SS_STEP_THREADS = 128
+# d_state is a compile-time register array and sizes the threadgroup staging.
+_SS_MAX_D_STATE = 16
+
+_SS_HAS_D = 1
+_SS_HAS_Z = 2
+_SS_HAS_BIAS = 4
+_SS_SOFTPLUS = 8
+_SS_HAS_STATE = 16
+_SS_SAVE_CKPT = 32
+
+
+def _ss_sgs(d_inner: int, groups: int) -> int:
+    """Channels (simdgroups) per threadgroup: all of one group, dividing Dm / G."""
+    per_group = d_inner // groups
+    for nsg in (_SS_MAX_SGS, 4, 2, 1):
+        if per_group % nsg == 0:
+            return nsg
+    return 1
+
+
+def _ss_slots(batch: int, seq_len: int, groups: int, d_state: int, n_tgs: int) -> int:
+    per_slot = max(1, batch * seq_len * groups * d_state * 4)
+    return max(1, min(n_tgs, _SS_SLOT_BUDGET_BYTES // per_slot))
+
+
+def _ss_flags(
+    *, has_d: bool, has_z: bool, has_bias: bool, softplus: bool, has_state: bool, save_ckpt: bool
+) -> int:
+    return (
+        (_SS_HAS_D if has_d else 0)
+        | (_SS_HAS_Z if has_z else 0)
+        | (_SS_HAS_BIAS if has_bias else 0)
+        | (_SS_SOFTPLUS if softplus else 0)
+        | (_SS_HAS_STATE if has_state else 0)
+        | (_SS_SAVE_CKPT if save_ckpt else 0)
+    )
+
+
+def _torch_ss_setup(x: torch.Tensor, pass_kind: str, d_state: int) -> tuple[Any, bool]:
+    cfg = get_config()
+    io_dtype = _torch_dtype_to_io_name(x.dtype, "selective_scan")
+    requested_tier, effective_tier = resolve_tier("torch", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+    lib, cache_hit = _get_torch_shader(
+        "selective_scan",
+        pass_kind,
+        "selective_scan.metal",
+        f"selective_scan_{pass_kind}",
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+        d_state=d_state,
+    )
+    record_dispatch(
+        op_name="selective_scan",
+        pass_kind=pass_kind,
+        framework="torch",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="metal",
+        cache_hit=cache_hit,
+    )
+    return lib, bitcast_bf16
+
+
+def _f32_or_dummy(t: torch.Tensor | None, device: torch.device) -> torch.Tensor:
+    if t is None:
+        return torch.zeros((1,), dtype=torch.float32, device=device)
+    return t.to(torch.float32).contiguous()
+
+
+def _run_torch_ss_fwd(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None,
+    z: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    *,
+    dt_softplus: bool,
+    save_ckpt: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Forward kernel; returns (y, final_state fp32, ckpt fp32 or dummy)."""
+    batch, seq_len, d_inner = (int(v) for v in x.shape)
+    groups, d_state = int(B.shape[2]), int(B.shape[3])
+    device = x.device
+    n_chunks = _ceil_div(seq_len, _SS_CHUNK)
+    with torch.autograd.profiler.record_function("metal_ssm::selective_scan_fwd"):
+        lib, bitcast_bf16 = _torch_ss_setup(x, "fwd", d_state)
+        io = [
+            _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+            for t in (x, dt, B, C, z if z is not None else x)
+        ]
+        y_k = _alloc_kernel_io(
+            (batch, seq_len, d_inner), orig_dtype=x.dtype, bitcast_bf16=bitcast_bf16, device=device
+        )
+        final_state = torch.empty((batch, d_inner, d_state), dtype=torch.float32, device=device)
+        ckpt = torch.empty(
+            (batch, n_chunks, d_inner, d_state) if save_ckpt else (1,),
+            dtype=torch.float32,
+            device=device,
+        )
+        flags = _ss_flags(
+            has_d=D is not None,
+            has_z=z is not None,
+            has_bias=dt_bias is not None,
+            softplus=dt_softplus,
+            has_state=initial_state is not None,
+            save_ckpt=save_ckpt,
+        )
+        params = _make_params_tensor(
+            [batch, seq_len, d_inner, groups, flags, n_chunks, 1], device=device
+        )
+        if batch > 0 and d_inner > 0:
+            lib.selective_scan_fwd(
+                *io,
+                A.to(torch.float32).contiguous(),
+                _f32_or_dummy(D, device),
+                _f32_or_dummy(dt_bias, device),
+                _f32_or_dummy(initial_state, device),
+                params,
+                y_k,
+                final_state,
+                ckpt,
+                threads=(d_inner * 32, batch, 1),
+                group_size=(_ss_sgs(d_inner, groups) * 32, 1, 1),
+            )
+        y = _from_kernel_io(y_k, orig_dtype=x.dtype, bitcast_bf16=bitcast_bf16)
+    return y, final_state, ckpt
+
+
+def _run_torch_ss_bwd(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None,
+    z: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    dy: torch.Tensor,
+    dfinal: torch.Tensor | None,
+    ckpt: torch.Tensor,
+    *,
+    dt_softplus: bool,
+) -> tuple[torch.Tensor, ...]:
+    """Backward kernel; returns fp32 (dx, ddt, dA, dB, dC, dD, dz, dbias, dinit)."""
+    batch, seq_len, d_inner = (int(v) for v in x.shape)
+    groups, d_state = int(B.shape[2]), int(B.shape[3])
+    device = x.device
+    f32 = torch.float32
+    n_chunks = _ceil_div(seq_len, _SS_CHUNK)
+    with torch.autograd.profiler.record_function("metal_ssm::selective_scan_bwd"):
+        lib, bitcast_bf16 = _torch_ss_setup(x, "bwd", d_state)
+        io = [
+            _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+            for t in (x, dt, B, C, z if z is not None else x, dy.to(x.dtype))
+        ]
+        dx = torch.empty((batch, seq_len, d_inner), dtype=f32, device=device)
+        ddt = torch.empty_like(dx)
+        dz = torch.empty_like(dx)
+        nsg = _ss_sgs(d_inner, groups)
+        slots = _ss_slots(batch, seq_len, groups, d_state, d_inner // nsg)
+        dB = torch.zeros((slots, batch, seq_len, groups, d_state), dtype=f32, device=device)
+        dC = torch.zeros_like(dB)
+        dA_part = torch.empty((batch, d_inner, d_state), dtype=f32, device=device)
+        dD_part = torch.empty((batch, d_inner), dtype=f32, device=device)
+        dbias_part = torch.empty_like(dD_part)
+        dinit = torch.empty_like(dA_part)
+        flags = _ss_flags(
+            has_d=D is not None,
+            has_z=z is not None,
+            has_bias=dt_bias is not None,
+            softplus=dt_softplus,
+            has_state=dfinal is not None,
+            save_ckpt=False,
+        )
+        params = _make_params_tensor(
+            [batch, seq_len, d_inner, groups, flags, n_chunks, slots], device=device
+        )
+        if batch > 0 and d_inner > 0 and seq_len > 0:
+            lib.selective_scan_bwd(
+                *io,
+                A.to(f32).contiguous(),
+                _f32_or_dummy(D, device),
+                _f32_or_dummy(dt_bias, device),
+                _f32_or_dummy(dfinal, device),
+                ckpt,
+                params,
+                dx,
+                ddt,
+                dz,
+                dB,
+                dC,
+                dA_part,
+                dD_part,
+                dbias_part,
+                dinit,
+                threads=(d_inner * 32, batch, 1),
+                group_size=(nsg * 32, 1, 1),
+            )
+        else:
+            for t in (dx, ddt, dz, dA_part, dD_part, dbias_part):
+                t.zero_()
+            if dfinal is not None:
+                dinit.copy_(dfinal.to(f32))
+            else:
+                dinit.zero_()
+    return (
+        dx,
+        ddt,
+        dA_part.sum(0),
+        dB.sum(0),
+        dC.sum(0),
+        dD_part.sum(0),
+        dz,
+        dbias_part.sum(0),
+        dinit,
+    )
+
+
+def _ss_fwd_impl(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None,
+    z: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    dt_softplus: bool,
+    save_ckpt: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _run_torch_ss_fwd(
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        z,
+        dt_bias,
+        initial_state,
+        dt_softplus=dt_softplus,
+        save_ckpt=save_ckpt,
+    )
+
+
+def _ss_fwd_fake(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None,
+    z: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    dt_softplus: bool,
+    save_ckpt: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del dt, A, C, D, z, dt_bias, initial_state, dt_softplus
+    batch, seq_len, d_inner = (int(v) for v in x.shape)
+    d_state = int(B.shape[3])
+    ckpt_shape = (batch, _ceil_div(seq_len, _SS_CHUNK), d_inner, d_state) if save_ckpt else (1,)
+    return (
+        torch.empty_like(x),
+        torch.empty((batch, d_inner, d_state), dtype=torch.float32, device=x.device),
+        torch.empty(ckpt_shape, dtype=torch.float32, device=x.device),
+    )
+
+
+_ss_fwd_op: Any = torch.library.custom_op("metal_ssm::_selective_scan_fwd", mutates_args=())(
+    _ss_fwd_impl
+)
+_ss_fwd_op.register_fake(_ss_fwd_fake)
+
+
+def _ss_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    x, dt, A, B, C, D, z, dt_bias, initial_state, dt_softplus, save_ckpt = inputs
+    ctx.save_for_backward(x, dt, A, B, C, D, z, dt_bias, initial_state, output[2])
+    ctx.dt_softplus = bool(dt_softplus)
+    ctx.has_ckpt = bool(save_ckpt)
+
+
+def _ss_autograd_bwd_impl(
+    ctx: Any,
+    grad_y: torch.Tensor | None,
+    grad_final: torch.Tensor | None,
+    grad_ckpt: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, ...]:
+    del grad_ckpt
+    x, dt, A, B, C, D, z, dt_bias, initial_state, ckpt = ctx.saved_tensors
+    dy = grad_y if grad_y is not None else torch.zeros_like(x)
+    if not ctx.has_ckpt:
+        _y, _fin, ckpt = _run_torch_ss_fwd(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z,
+            dt_bias,
+            initial_state,
+            dt_softplus=ctx.dt_softplus,
+            save_ckpt=True,
+        )
+    dx, ddt, dA, dB, dC, dD, dz, dbias, dinit = _run_torch_ss_bwd(
+        x, dt, A, B, C, D, z, dt_bias, dy, grad_final, ckpt, dt_softplus=ctx.dt_softplus
+    )
+
+    def _cast(g: torch.Tensor, p: torch.Tensor | None) -> torch.Tensor | None:
+        return g.to(p.dtype) if p is not None else None
+
+    return (
+        _cast(dx, x),
+        _cast(ddt, dt),
+        _cast(dA, A),
+        _cast(dB, B),
+        _cast(dC, C),
+        _cast(dD, D),
+        _cast(dz, z),
+        _cast(dbias, dt_bias),
+        _cast(dinit, initial_state),
+        None,
+        None,
+    )
+
+
+def _ss_autograd_bwd(
+    ctx: Any,
+    grad_y: torch.Tensor | None,
+    grad_final: torch.Tensor | None,
+    grad_ckpt: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, ...]:
+    with _trace_cpp_autograd_thread():
+        return _ss_autograd_bwd_impl(ctx, grad_y, grad_final, grad_ckpt)
+
+
+_ss_fwd_op.register_autograd(_ss_autograd_bwd, setup_context=_ss_setup_ctx)
+
+
+def torch_selective_scan(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None = None,
+    z: torch.Tensor | None = None,
+    *,
+    dt_bias: torch.Tensor | None = None,
+    dt_softplus: bool = False,
+    initial_state: torch.Tensor | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Dispatch the Mamba-1 selective scan on PyTorch MPS (B, C already 4D)."""
+    for name, t in (("x", x), ("dt", dt), ("A", A), ("B", B), ("C", C)):
+        _ensure_mps_tensor(t, name)
+    optional = (("D", D), ("z", z), ("dt_bias", dt_bias), ("initial_state", initial_state))
+    for name, opt in optional:
+        if opt is not None:
+            _ensure_mps_tensor(opt, name)
+    save_ckpt = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (x, dt, A, B, C, D, z, dt_bias, initial_state)
+    )
+    y, final_state, _ckpt = cast(
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        _ss_fwd_op(x, dt, A, B, C, D, z, dt_bias, initial_state, bool(dt_softplus), save_ckpt),
+    )
+    if get_config().check_faults:
+        _check_torch_finite((y, final_state), "selective_scan")
+    return (y, final_state) if return_final_state else y
+
+
+def torch_selective_scan_step(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    state: torch.Tensor,
+    D: torch.Tensor | None = None,
+    z: torch.Tensor | None = None,
+    *,
+    dt_bias: torch.Tensor | None = None,
+    dt_softplus: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One decode step: x, dt, z (Bt, Dm); B, C (Bt, G, N); state (Bt, Dm, N).
+
+    Returns ``(y, new_state)`` with ``new_state`` fp32; ``state`` is not modified.
+    """
+    for name, t in (("x", x), ("dt", dt), ("A", A), ("B", B), ("C", C), ("state", state)):
+        _ensure_mps_tensor(t, name)
+    batch, d_inner = (int(v) for v in x.shape)
+    groups, d_state = int(B.shape[1]), int(B.shape[2])
+    device = x.device
+    lib, bitcast_bf16 = _torch_ss_setup(x, "step", d_state)
+    io = [
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        for t in (x, dt, B, C, z if z is not None else x)
+    ]
+    y_k = _alloc_kernel_io(
+        (batch, d_inner), orig_dtype=x.dtype, bitcast_bf16=bitcast_bf16, device=device
+    )
+    new_state = torch.empty((batch, d_inner, d_state), dtype=torch.float32, device=device)
+    flags = _ss_flags(
+        has_d=D is not None,
+        has_z=z is not None,
+        has_bias=dt_bias is not None,
+        softplus=dt_softplus,
+        has_state=True,
+        save_ckpt=False,
+    )
+    params = _make_params_tensor([batch, 1, d_inner, groups, flags, 1, 1], device=device)
+    total = batch * d_inner
+    if total > 0:
+        lib.selective_scan_step(
+            *io,
+            A.to(torch.float32).contiguous(),
+            _f32_or_dummy(D, device),
+            _f32_or_dummy(dt_bias, device),
+            state.to(torch.float32).contiguous(),
+            params,
+            y_k,
+            new_state,
+            threads=(total, 1, 1),
+            group_size=(min(_SS_STEP_THREADS, total), 1, 1),
+        )
+    y = _from_kernel_io(y_k, orig_dtype=x.dtype, bitcast_bf16=bitcast_bf16)
+    if get_config().check_faults:
+        _check_torch_finite((y, new_state), "selective_scan_step")
+    return y, new_state
+
+
 __all__ = [
     "torch_causal_conv1d",
     "torch_causal_conv1d_update",
@@ -4721,4 +5170,6 @@ __all__ = [
     "torch_mamba2_step",
     "torch_rmsnorm_gated",
     "torch_rwkv7",
+    "torch_selective_scan",
+    "torch_selective_scan_step",
 ]

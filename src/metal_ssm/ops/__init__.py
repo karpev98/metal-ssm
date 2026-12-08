@@ -24,6 +24,8 @@ from metal_ssm.reference.pure_ops import (
     ref_mamba2_step,
     ref_rmsnorm_gated,
     ref_rwkv7,
+    ref_selective_scan,
+    ref_selective_scan_step,
 )
 from metal_ssm.telemetry import record_dispatch
 
@@ -2203,6 +2205,283 @@ def rwkv7(
     )
 
 
+# Mamba-1 selective scan: the Metal kernels hold the state in registers and stage
+# B / C per chunk in threadgroup memory, which bounds d_state.
+_SELECTIVE_SCAN_MAX_D_STATE = 16
+
+
+def _shape(t: Any) -> tuple[int, ...]:
+    return tuple(int(d) for d in t.shape)
+
+
+def _check_param(
+    t: Any | None, *, name: str, framework: Literal["torch", "mlx"], shape: tuple[int, ...]
+) -> None:
+    if t is None:
+        return
+    if _detect_framework(t, name=name) != framework:
+        raise InvalidInputLayoutError(
+            f"Framework mismatch for {name!r}: expected {framework!r}.", name=name
+        )
+    if _shape(t) != shape:
+        raise InvalidInputLayoutError(
+            f"{name} must have shape {shape}, got {_shape(t)}.", name=name, shape=_shape(t)
+        )
+
+
+def _check_bc_pair(
+    B: Any,
+    C: Any,
+    *,
+    framework: Literal["torch", "mlx"],
+    op_name: str,
+    io_dt: Any,
+    lead: tuple[int, ...],
+    d_inner: int,
+    d_state: int,
+) -> None:
+    """Validate B / C of shape ``lead + (N,)`` or ``lead + (G, N)`` with ``Dm % G == 0``."""
+    for name, t in (("B", B), ("C", C)):
+        _validate_io_tensor(
+            t, name=name, framework=framework, op_name=op_name, expected_dtype=io_dt
+        )
+    shape, n = _shape(B), len(lead)
+    ok = shape[:n] == lead and shape[-1:] == (d_state,)
+    if len(shape) == n + 2:
+        ok = ok and shape[n] >= 1 and d_inner % shape[n] == 0
+    elif len(shape) != n + 1:
+        ok = False
+    if not ok:
+        raise InvalidInputLayoutError(
+            f"B must have shape {lead + (d_state,)} or {lead + ('G', d_state)} with "
+            f"{d_inner} % G == 0, got {shape}.",
+            name="B",
+            shape=shape,
+        )
+    if _shape(C) != shape:
+        raise InvalidInputLayoutError(
+            f"C shape {_shape(C)} must match B shape {shape}.", name="C", shape=_shape(C)
+        )
+
+
+def selective_scan(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    D: Any | None = None,
+    z: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = False,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Mamba-1 selective scan (S6) over sequence-first ``(Bt, T, Dm)`` inputs.
+
+    Per channel ``d`` with an fp32 state ``h`` of ``N`` entries::
+
+        delta_t = softplus(dt_t + dt_bias)        (or dt_t + dt_bias)
+        h_t     = exp(delta_t * A[d]) * h_{t-1} + delta_t * B_t * x_t
+        y_t     = C_t . h_t + D[d] * x_t,   times silu(z_t) when z is given
+
+    ``x``, ``dt`` and ``z`` are ``(Bt, T, Dm)`` and ``B``, ``C`` are ``(Bt, T, N)`` or
+    ``(Bt, T, G, N)`` (channel ``d`` uses group ``d // (Dm // G)``), all of one dtype.
+    ``A`` is ``(Dm, N)`` (``-exp(A_log)``); ``D`` and ``dt_bias`` are ``(Dm,)``; these
+    may be any float dtype.  ``initial_state`` is ``(Bt, Dm, N)`` and the returned final
+    state is fp32.  Metal kernels cover ``N <= 16``; larger ``N`` uses the reference.
+    """
+    if x is None:
+        raise UnsupportedConfigurationError(
+            "selective_scan requires valid tensor arguments.",
+            op="selective_scan",
+            reason="none_input",
+        )
+    op = "selective_scan"
+    fw = _detect_framework(x, name="x")
+    io_dt = _validate_io_tensor(x, name="x", framework=fw, op_name=op)
+    if int(x.ndim) != 3:
+        raise InvalidInputLayoutError(
+            f"selective_scan expects x of shape (Bt, T, Dm), got {_shape(x)}.",
+            name="x",
+            shape=_shape(x),
+        )
+    batch, seq_len, d_inner = _shape(x)
+    for name, t in (("dt", dt), ("z", z)):
+        if t is None:
+            continue
+        _validate_io_tensor(t, name=name, framework=fw, op_name=op, expected_dtype=io_dt)
+        if _shape(t) != _shape(x):
+            raise InvalidInputLayoutError(
+                f"{name} shape {_shape(t)} must match x shape {_shape(x)}.",
+                name=name,
+                shape=_shape(t),
+            )
+    if dt is None:
+        raise InvalidInputLayoutError("selective_scan requires dt.", name="dt")
+    if _detect_framework(A, name="A") != fw or int(A.ndim) != 2 or int(A.shape[0]) != d_inner:
+        raise InvalidInputLayoutError(
+            f"A must have shape ({d_inner}, N), got {_shape(A)}.", name="A", shape=_shape(A)
+        )
+    d_state = int(A.shape[1])
+    _check_bc_pair(
+        B,
+        C,
+        framework=fw,
+        op_name=op,
+        io_dt=io_dt,
+        lead=(batch, seq_len),
+        d_inner=d_inner,
+        d_state=d_state,
+    )
+    _check_param(D, name="D", framework=fw, shape=(d_inner,))
+    _check_param(dt_bias, name="dt_bias", framework=fw, shape=(d_inner,))
+    _check_param(initial_state, name="initial_state", framework=fw, shape=(batch, d_inner, d_state))
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled(op, cfg) or d_state > _SELECTIVE_SCAN_MAX_D_STATE:
+        record_dispatch(
+            op_name=op,
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_selective_scan(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name=op)
+        return res
+
+    if int(B.ndim) == 3:
+        B = B[:, :, None, :]
+        C = C[:, :, None, :]
+    backend = importlib.import_module(
+        "metal_ssm.mlx_backend" if fw == "mlx" else "metal_ssm.torch_backend"
+    )
+    impl = backend.mlx_selective_scan if fw == "mlx" else backend.torch_selective_scan
+    return impl(
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        z,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
+        initial_state=initial_state,
+        return_final_state=return_final_state,
+    )
+
+
+def selective_scan_step(
+    x: Any,
+    dt: Any,
+    A: Any,
+    B: Any,
+    C: Any,
+    state: Any,
+    D: Any | None = None,
+    z: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = False,
+) -> tuple[Any, Any]:
+    """Single Mamba-1 decode step: ``x``, ``dt``, ``z`` ``(Bt, Dm)``; ``B``, ``C``
+    ``(Bt, N)`` or ``(Bt, G, N)``; ``state`` ``(Bt, Dm, N)``.
+
+    Returns ``(y, new_state)``; ``new_state`` is fp32 and ``state`` is not modified.
+    """
+    if x is None:
+        raise UnsupportedConfigurationError(
+            "selective_scan_step requires valid tensor arguments.",
+            op="selective_scan_step",
+            reason="none_input",
+        )
+    op = "selective_scan_step"
+    fw = _detect_framework(x, name="x")
+    io_dt = _validate_io_tensor(x, name="x", framework=fw, op_name=op)
+    if int(x.ndim) != 2:
+        raise InvalidInputLayoutError(
+            f"selective_scan_step expects x of shape (Bt, Dm), got {_shape(x)}.",
+            name="x",
+            shape=_shape(x),
+        )
+    batch, d_inner = _shape(x)
+    for name, t in (("dt", dt), ("z", z)):
+        if t is None:
+            continue
+        _validate_io_tensor(t, name=name, framework=fw, op_name=op, expected_dtype=io_dt)
+        if _shape(t) != _shape(x):
+            raise InvalidInputLayoutError(
+                f"{name} shape {_shape(t)} must match x shape {_shape(x)}.",
+                name=name,
+                shape=_shape(t),
+            )
+    if dt is None:
+        raise InvalidInputLayoutError("selective_scan_step requires dt.", name="dt")
+    if _detect_framework(A, name="A") != fw or int(A.ndim) != 2 or int(A.shape[0]) != d_inner:
+        raise InvalidInputLayoutError(
+            f"A must have shape ({d_inner}, N), got {_shape(A)}.", name="A", shape=_shape(A)
+        )
+    d_state = int(A.shape[1])
+    _check_bc_pair(
+        B,
+        C,
+        framework=fw,
+        op_name=op,
+        io_dt=io_dt,
+        lead=(batch,),
+        d_inner=d_inner,
+        d_state=d_state,
+    )
+    _check_param(state, name="state", framework=fw, shape=(batch, d_inner, d_state))
+    _check_param(D, name="D", framework=fw, shape=(d_inner,))
+    _check_param(dt_bias, name="dt_bias", framework=fw, shape=(d_inner,))
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled("selective_scan_step", cfg) or d_state > _SELECTIVE_SCAN_MAX_D_STATE:
+        record_dispatch(
+            op_name="selective_scan",
+            pass_kind="step",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        y, new_state = ref_selective_scan_step(
+            x, dt, A, B, C, state, D, z, dt_bias=dt_bias, dt_softplus=dt_softplus
+        )
+        return y, new_state
+    if int(B.ndim) == 2:
+        B = B[:, None, :]
+        C = C[:, None, :]
+    backend = importlib.import_module(
+        "metal_ssm.mlx_backend" if fw == "mlx" else "metal_ssm.torch_backend"
+    )
+    impl = backend.mlx_selective_scan_step if fw == "mlx" else backend.torch_selective_scan_step
+    y, new_state = impl(x, dt, A, B, C, state, D, z, dt_bias=dt_bias, dt_softplus=dt_softplus)
+    return y, new_state
+
+
 __all__ = [
     "ActivationMode",
     "causal_conv1d",
@@ -2215,4 +2494,6 @@ __all__ = [
     "mamba2_step",
     "rmsnorm_gated",
     "rwkv7",
+    "selective_scan",
+    "selective_scan_step",
 ]

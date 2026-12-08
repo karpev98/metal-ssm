@@ -43,6 +43,8 @@ VALID_DISABLE_OPS: frozenset[str] = frozenset(
         "gated_deltanet_step",
         "gated_deltanet_quant_step",
         "rwkv7",
+        "selective_scan",
+        "selective_scan_step",
     }
 )
 
@@ -52,6 +54,7 @@ _STEP_OP_PARENTS: dict[str, str] = {
     "mamba2_quant_step": "mamba2_ssd",
     "gated_deltanet_step": "gated_deltanet",
     "gated_deltanet_quant_step": "gated_deltanet",
+    "selective_scan_step": "selective_scan",
 }
 
 _TIER_ALIASES: dict[str, TierName] = {

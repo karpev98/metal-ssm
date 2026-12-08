@@ -1,6 +1,6 @@
 # metal-ssm
 
-Metal kernels for state-space and linear-recurrent sequence layers — Mamba-2, Gated DeltaNet, RWKV-7 and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`).
+Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, Mamba-2, Gated DeltaNet, RWKV-7 and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`).
 
 - **Training and inference:** forward, backward, and single-token decode steps.
 - **Variable-length batches:** packed sequences via `cu_seqlens`, with per-sequence initial and final states.
@@ -76,7 +76,7 @@ mx.eval(y)
 
 ## Hugging Face models
 
-`patch_transformers()` routes the Mamba-2 and Gated DeltaNet layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code:
+`patch_transformers()` routes the Mamba, Mamba-2 and Gated DeltaNet layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code:
 
 ```python
 import torch
@@ -95,6 +95,9 @@ print(tokenizer.decode(out[0]))
 
 | Architecture | Examples | Layers on Metal |
 | :--- | :--- | :--- |
+| `Mamba` | Mamba | conv, selective scan, decode step |
+| `FalconMamba` | Falcon-Mamba | conv, selective scan, decode step |
+| `Jamba` | Jamba | conv, selective scan, decode step |
 | `Mamba2` | Mamba-2, Codestral Mamba | conv, SSD scan, decode step |
 | `FalconH1` | Falcon-H1 | conv, SSD scan, decode step |
 | `Bamba` | Bamba | conv, SSD scan, decode step |
@@ -103,7 +106,7 @@ print(tokenizer.decode(out[0]))
 | `NemotronH` | Nemotron-H | conv, SSD scan, decode step (not tested) |
 | `Qwen3Next` | Qwen3-Next | conv, Gated DeltaNet, decode step |
 
-Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path, using small random-weight configs (`tests/test_transformers_models.py`, `transformers` 4.57). Mamba-1 models (Mamba, Falcon-Mamba, Jamba) are not supported. RWKV-7 models, which load through `fla`, are not hooked up yet: call `ops.rwkv7` directly.
+Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path, using small random-weight configs (`tests/test_transformers_models.py`, `transformers` 4.57). For Falcon-Mamba training, the patch follows the model's own forward, which RMS-normalizes `time_step` before `dt_proj`. The upstream fused CUDA training kernel normalizes `delta` after `dt_proj` instead, so a patched training step matches the model's PyTorch path but not a CUDA one. RWKV-7 models, which load through `fla`, are not hooked up yet: call `ops.rwkv7` directly.
 
 `install_import_shims()` alone registers drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules for other code that imports those packages.
 
@@ -116,6 +119,7 @@ Prefill, cached decoding and training (backward) all go through the kernels. The
 | `mamba2_ssd`, `mamba2_step` | Mamba-2 SSD | yes | `mamba2_step` | yes |
 | `gated_deltanet`, `gated_deltanet_step` | Gated DeltaNet | yes | `gated_deltanet_step` | yes |
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |
+| `selective_scan`, `selective_scan_step` | Mamba-1 selective scan (S6), `d_state <= 16` | yes | `selective_scan_step` | — |
 | `mamba2_quant_step`, `gated_deltanet_quant_step` | Decode step fused with a group-64 `uint4` GEMV (opt-in) | — | yes | — |
 
 ### `causal_conv1d` / `causal_conv1d_update`
@@ -147,6 +151,24 @@ y_t = scale * r_t^T S_t
 
 ```python
 y, final_state = ops.rwkv7(r, w, k, v, a, b, scale=K**-0.5, return_final_state=True)
+```
+
+### `selective_scan` / `selective_scan_step`
+
+Mamba-1 selective scan with a per-channel fp32 state of `N` entries:
+
+```text
+delta_t = softplus(dt_t + dt_bias)
+h_t     = exp(delta_t * A) * h_{t-1} + delta_t * B_t * x_t
+y_t     = (C_t . h_t + D * x_t) * silu(z_t)
+```
+
+`x, dt, z` have shape `(B, T, D)`, `B, C` have shape `(B, T, N)` or `(B, T, G, N)` (channel `d` reads group `d // (D / G)`), `A` is `(D, N)` (`-exp(A_log)`), and `D`, `dt_bias` are `(D,)`. Softplus, `D`, `z` and `dt_bias` are optional. Metal kernels cover `N <= 16` (Mamba, Falcon-Mamba and Jamba all use 16); larger `N` falls back to the reference. Supports `initial_state` and `return_final_state` (fp32). The `mamba_ssm` shims add `selective_scan_fn`, `mamba_inner_fn` and the Mamba-1 form of `selective_state_update`.
+
+```python
+y, final_state = ops.selective_scan(
+    x, dt, A, B, C, D, z, dt_bias=dt_bias, dt_softplus=True, return_final_state=True
+)
 ```
 
 ## Performance
@@ -206,6 +228,17 @@ Forward+backward, chunked / recurrent backward:
 
 The forward takes 2.7 ms at 4K and 21 ms at 32K with 64×64 state (4.3 and 33 ms with 128×128). That matches mlx-lm's forward-only `wkv7_kernel` with K = 128 (33 vs 31 ms at 32K) and is about 25% faster with K = 64 (20 vs 27 ms). On M1 Pro (recurrent backward), the forward takes 84 ms and forward+backward 0.79 s at 32K (32 heads, K = V = 64).
 
+### Mamba-1 selective scan (PyTorch)
+
+bf16, batch 1, `d_state` 16, forward / forward+backward. The last column is the per-token PyTorch loop that `transformers` runs without CUDA kernels (forward, 2K tokens):
+
+| `d_inner`, tokens | M5 Max | M1 Pro | PyTorch loop (M5 Max / M1 Pro) |
+| :--- | ---: | ---: | ---: |
+| 1536, 2K | 0.8 / 6.4 ms | 2.9 / 22 ms | 92 / 120 ms |
+| 1536, 8K | 3.1 / 12 ms | 8.5 / 83 ms | — |
+| 5120, 2K | 1.9 / 10 ms | 7.3 / 69 ms | 163 / 235 ms |
+| 5120, 8K | 4.5 / 29 ms | 26 / 264 ms | — |
+
 ### Capping memory with `METAL_SSM_CHUNK_BLOCK_MB`
 
 The chunk-parallel `mamba2_ssd` and `gated_deltanet` paths keep the fp32 intermediates of the whole sequence alive by default. A cap processes the chunks in blocks instead, with the same results, trading speed for memory. M5, 32K tokens (Mamba-2: 32 heads, `head_dim` 64, `d_state` 128; DeltaNet: 16 value heads, K = V = 128; varlen: 16 sequences):
@@ -237,6 +270,7 @@ All kernels stay within the 32 KB threadgroup memory limit and accumulate recurr
 
 - **Gated DeltaNet (MLX, `head_k_dim` and `head_v_dim` in {64, 128}):** both directions run chunk-parallel on Metal 4 tensor ops (`gated_deltanet_tc.metal`). The forward builds per-chunk WY inverses and state-transition matrices, then a scan writes outputs and checkpoints (lossless or `int8_sym_g64`). The backward builds per-chunk co-state matrices, runs a reverse co-state scan, then a gradient kernel. Packed batches use the same kernels: each sequence fills whole 64-token chunks with neutral zero padding and the scans restart at sequence boundaries, with no host sync; int8 checkpoints keep each sequence's initial and final states exact.
 - **Mamba-2 (MLX, dense):** always chunk-parallel: native matmuls (TF32 on M5) plus elementwise state and co-state scan kernels. On M5 the backward runs on tensor ops (`mamba2_ssd_tc.metal`). On M5, packed batches (`cu_seqlens`, not `seq_idx`) with `head_dim`, `d_state` in {64, 128} and native IO dtypes take the same path, with `dt = 0` padding and scans that restart per sequence.
+- **Mamba-1:** the state is diagonal, so each channel is an independent affine recurrence. One simdgroup handles one channel over 128-token chunks (4 tokens per lane) and keeps its `N` fp32 state entries in registers. A simdgroup affine scan carries them across lanes, with `B` and `C` staged in threadgroup memory. The forward saves the state at every chunk boundary. The backward walks the chunks in reverse: it replays each chunk's states from its checkpoint, then runs a reverse affine scan for the adjoint. Per-group `dB` and `dC` are summed across a threadgroup's channels before atomic adds.
 - **RWKV-7:** the forward is a token-recurrent kernel that keeps the fp32 state in registers (eight lanes per state column) and saves every 64th state as an fp32 checkpoint (T/64 × H × K × V × 4 bytes: 0.27 GB at 32K tokens with 32 heads of 64×64, 0.54 GB with 16 heads of 128×128). On M5 with K, V in {64, 128}, MLX and PyTorch use a chunk-parallel backward and the forward skips those checkpoints. Per 64-token chunk, a fused tensor-op kernel (`rwkv7_tc.metal`) builds the chunk's state transition in closed form. The Gated DeltaNet scans then carry state and co-state across chunks, and a second fused kernel computes the chunk's gradients. Both kernels read the caller's token layout through a chunk table, so padded and packed batches need no copies. If a chunk's summed log decay is below −80 (beyond fp32 range for the closed form, far below typical RWKV-7 decay), the recurrent backward runs instead. The recurrent backward replays 64-step segments from the checkpoints (on M5, 4 simdgroups of 4 state columns per threadgroup; elsewhere 8 of 8). PyTorch writes checkpoints only when autograd needs them; MLX cannot tell a traced call from inference, so it always does when the recurrent backward is in use. With bf16, PyTorch's chunked path needs native bfloat (M5).
 
 Results of the chunk-parallel paths match the recurrent kernels to fp32 rounding.
@@ -252,7 +286,7 @@ with metal_ssm.override_config(fp32_matmul_precision="high", chunk_block_mb=1024
 
 | Variable | Values | Effect |
 | :--- | :--- | :--- |
-| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv7` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
+| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv7`, `selective_scan` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
 | `METAL_SSM_FORCE_TIER` | `TIER_M1` (`M1`), `TIER_M2_M4` (`M2_M4`), `TIER_M5` (`M5`) | Use an equal or lower hardware tier; raises `UnsupportedConfigurationError` above the host GPU. |
 | `METAL_SSM_FP32_MATMUL_PRECISION` | `highest` (default), `high` | MLX, fp32 inputs on GPUs with TF32 (M5): `highest` keeps full fp32 accuracy (3×TF32 matmuls, full-fp32 tensor ops); `high` uses one TF32 pass (~1e-3 relative error, faster). bf16 / fp16 inputs always use TF32. The reference fallback honors it too. |
 | `METAL_SSM_CHUNK_BLOCK_MB` | unset / `0` (default), MiB | MLX: cap the fp32 intermediates of the chunk-parallel `mamba2_ssd` and `gated_deltanet` paths (see [the table above](https://github.com/karpev98/metal-ssm#capping-memory-with-metal_ssm_chunk_block_mb)). |
