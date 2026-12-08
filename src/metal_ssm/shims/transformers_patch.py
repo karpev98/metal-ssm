@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 import importlib.util
+import inspect
 import sys
 import types
 from typing import Any, Self
@@ -204,8 +206,51 @@ _TARGET_MODEL_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("transformers.models.mamba2.modeling_mamba2", ("Mamba2Mixer",)),
     ("transformers.models.falcon_h1.modeling_falcon_h1", ("FalconH1Mixer",)),
     ("transformers.models.nemotron_h.modeling_nemotron_h", ("NemotronHMamba2Mixer",)),
+    ("transformers.models.bamba.modeling_bamba", ("BambaMixer",)),
+    ("transformers.models.zamba2.modeling_zamba2", ("Zamba2MambaMixer",)),
+    (
+        "transformers.models.granitemoehybrid.modeling_granitemoehybrid",
+        ("GraniteMoeHybridMambaLayer",),
+    ),
     ("transformers.models.qwen3_next.modeling_qwen3_next", ("Qwen3NextGatedDeltaNet",)),
 )
+
+# Gated DeltaNet layers bind their kernels as instance attributes in ``__init__``, so the
+# patch swaps them for the duration of each MPS forward. Recent ``transformers`` names the
+# decode kernel ``recurrent_gated_delta_rule``; older versions ``fused_recurrent_...``.
+_DELTANET_INSTANCE_KERNELS: dict[str, Any] = {
+    "causal_conv1d_fn": shim_conv1d.causal_conv1d_fn,
+    "causal_conv1d_update": shim_conv1d.causal_conv1d_update,
+    "chunk_gated_delta_rule": shim_fla.chunk_gated_delta_rule,
+    "recurrent_gated_delta_rule": shim_fla.fused_recurrent_gated_delta_rule,
+    "fused_recurrent_gated_delta_rule": shim_fla.fused_recurrent_gated_delta_rule,
+}
+
+
+class _CudaProxy:
+    """``torch.cuda`` whose ``device(...)`` context is a no-op for non-CUDA devices."""
+
+    def __init__(self, cuda: Any) -> None:
+        self._cuda = cuda
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cuda, name)
+
+    def device(self, device: Any) -> Any:
+        if getattr(device, "type", None) in ("mps", "cpu"):
+            return contextlib.nullcontext()
+        return self._cuda.device(device)
+
+
+class _TorchProxy:
+    """``torch`` as seen by a patched model module: only ``torch.cuda.device`` differs."""
+
+    def __init__(self, torch_mod: types.ModuleType) -> None:
+        self._torch = torch_mod
+        self.cuda = _CudaProxy(torch_mod.cuda)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._torch, name)
 
 
 def _extract_hidden_states(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -219,12 +264,21 @@ def _is_mps_tensor(tensor: Any) -> bool:
     return getattr(dev, "type", None) == "mps"
 
 
+def _accepted_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Drop keyword arguments ``fn`` does not take (mixer ``forward`` may accept ``**kwargs``)."""
+    params = inspect.signature(fn).parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
 def _make_mamba_mixer_mps_forward(orig_forward: Any) -> Any:
     @functools.wraps(orig_forward)
     def _wrapped_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
         hidden_states = _extract_hidden_states(args, kwargs)
-        if _is_mps_tensor(hidden_states) and hasattr(self, "cuda_kernels_forward"):
-            return self.cuda_kernels_forward(*args, **kwargs)
+        fast = getattr(self, "cuda_kernels_forward", None)
+        if _is_mps_tensor(hidden_states) and fast is not None:
+            return fast(*args, **_accepted_kwargs(fast, kwargs))
         return orig_forward(self, *args, **kwargs)
 
     return _wrapped_forward
@@ -237,20 +291,17 @@ def _make_deltanet_mps_forward(orig_forward: Any) -> Any:
         if not _is_mps_tensor(hidden_states):
             return orig_forward(self, *args, **kwargs)
 
-        had_chunk = hasattr(self, "chunk_gated_delta_rule")
-        orig_chunk = getattr(self, "chunk_gated_delta_rule", None)
-        had_rec = hasattr(self, "fused_recurrent_gated_delta_rule")
-        orig_rec = getattr(self, "fused_recurrent_gated_delta_rule", None)
-
-        self.chunk_gated_delta_rule = shim_fla.chunk_gated_delta_rule
-        self.fused_recurrent_gated_delta_rule = shim_fla.fused_recurrent_gated_delta_rule
+        saved = {name: self.__dict__.get(name, _SENTINEL) for name in _DELTANET_INSTANCE_KERNELS}
+        for name, fn in _DELTANET_INSTANCE_KERNELS.items():
+            setattr(self, name, fn)
         try:
             return orig_forward(self, *args, **kwargs)
         finally:
-            if had_chunk:
-                self.chunk_gated_delta_rule = orig_chunk
-            if had_rec:
-                self.fused_recurrent_gated_delta_rule = orig_rec
+            for name, prev in saved.items():
+                if prev is _SENTINEL:
+                    delattr(self, name)
+                else:
+                    setattr(self, name, prev)
 
     return _wrapped_forward
 
@@ -296,9 +347,17 @@ class TransformersPatchContext:
             except ImportError:
                 continue
 
+            # Bind every kernel name: without ``mamba_ssm`` some models never define them.
             for sym_name, sym_val in kernel_bindings.items():
-                if hasattr(mod, sym_name) or sym_name == "is_fast_path_available":
-                    self._set_mod_attr(mod, sym_name, sym_val)
+                self._set_mod_attr(mod, sym_name, sym_val)
+            # The fast paths may enter ``torch.cuda.device(...)`` (Falcon-H1).
+            torch_mod = getattr(mod, "torch", None)
+            if isinstance(torch_mod, types.ModuleType):
+                self._set_mod_attr(mod, "torch", _TorchProxy(torch_mod))
+            # Qwen3-Next builds ``FusedRMSNormGated`` on ``torch.cuda.current_device()`` when the
+            # import shims made it importable; keep its PyTorch norm instead.
+            if hasattr(mod, "FusedRMSNormGated"):
+                self._set_mod_attr(mod, "FusedRMSNormGated", None)
 
             for cls_name in mixer_names:
                 mixer_cls = getattr(mod, cls_name, None)
@@ -347,7 +406,13 @@ class TransformersPatchContext:
 
 
 def patch_transformers() -> TransformersPatchContext:
-    """Patch HuggingFace ``transformers`` Mamba-2 / Falcon-H1 / Nemotron-H / Qwen3-Next for MPS."""
+    """Patch HuggingFace ``transformers`` Mamba-2 hybrids and Qwen3-Next to use the Metal kernels on MPS.
+
+    Covers Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid and Qwen3-Next.
+    Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
+    classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
+    since that model binds its kernels when the layer is constructed.
+    """
     return TransformersPatchContext()
 
 

@@ -12,6 +12,7 @@ Metal kernels for state-space and linear-recurrent sequence layers — Mamba-2, 
 
 - [Installation](https://github.com/karpev98/metal-ssm#installation)
 - [Quickstart](https://github.com/karpev98/metal-ssm#quickstart)
+- [Hugging Face models](https://github.com/karpev98/metal-ssm#hugging-face-models)
 - [Operators](https://github.com/karpev98/metal-ssm#operators)
 - [Performance](https://github.com/karpev98/metal-ssm#performance)
 - [How it works](https://github.com/karpev98/metal-ssm#how-it-works)
@@ -72,6 +73,39 @@ w = mx.random.normal((1024, 4)).astype(mx.bfloat16)
 y = ops.causal_conv1d(x, w, activation="silu")
 mx.eval(y)
 ```
+
+## Hugging Face models
+
+`patch_transformers()` routes the Mamba-2 and Gated DeltaNet layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code:
+
+```python
+import torch
+import metal_ssm
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model_id = "<model id>"
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to("mps")
+inputs = tokenizer("The capital of France is", return_tensors="pt").to("mps")
+
+with metal_ssm.patch_transformers():  # or call it once; unpatch_transformers() reverts it
+    out = model.generate(**inputs, max_new_tokens=32)
+print(tokenizer.decode(out[0]))
+```
+
+| Architecture | Examples | Layers on Metal |
+| :--- | :--- | :--- |
+| `Mamba2` | Mamba-2, Codestral Mamba | conv, SSD scan, decode step |
+| `FalconH1` | Falcon-H1 | conv, SSD scan, decode step |
+| `Bamba` | Bamba | conv, SSD scan, decode step |
+| `Zamba2` | Zamba2 | conv, SSD scan, decode step |
+| `GraniteMoeHybrid` | Granite 4.0 hybrid (H) | conv, SSD scan, decode step |
+| `NemotronH` | Nemotron-H | conv, SSD scan, decode step (not tested) |
+| `Qwen3Next` | Qwen3-Next | conv, Gated DeltaNet, decode step |
+
+Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path, using small random-weight configs (`tests/test_transformers_models.py`, `transformers` 4.57). Mamba-1 models (Mamba, Falcon-Mamba, Jamba) are not supported. RWKV-7 models, which load through `fla`, are not hooked up yet: call `ops.rwkv7` directly.
+
+`install_import_shims()` alone registers drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules for other code that imports those packages.
 
 ## Operators
 
@@ -229,8 +263,6 @@ with metal_ssm.override_config(fp32_matmul_precision="high", chunk_block_mb=1024
 | `METAL_SSM_PROFILE_DISPATCH` | `1` / `0` | Count dispatches by op, tier and execution path; read with `metal_ssm.get_dispatch_telemetry()`. |
 
 The RWKV-7 chunked backward can be switched off with the module flags `metal_ssm.mlx_backend.dispatch._MLX_RWKV7_CHUNKED` and `metal_ssm.torch_backend.dispatch._TORCH_RWKV7_CHUNKED`.
-
-`metal_ssm.shims` provides drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules (`install_import_shims()`) and a reversible patch of Hugging Face `transformers` fast paths (`patch_transformers()`).
 
 ## Benchmarks and development
 
