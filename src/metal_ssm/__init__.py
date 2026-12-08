@@ -31,7 +31,7 @@ from metal_ssm.telemetry import (
     reset_memory_stats,
 )
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 __all__ = [
     "CheckpointPolicy",
