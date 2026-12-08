@@ -97,6 +97,7 @@ print(tokenizer.decode(out[0]))
 | :--- | :--- | :--- |
 | `Rwkv` | RWKV-4 (Raven, Pile) | WKV, decode step |
 | Hub remote code `Rwkv5` | `RWKV/v5-Eagle-7B-HF` | WKV with bonus, decode step |
+| Hub remote code `Rwkv5` (World) | `RWKV/rwkv-5-world-*` | WKV with bonus, decode step |
 | Hub remote code `Rwkv6` | `RWKV/v6-Finch-*-HF` | WKV with bonus, decode step |
 | `Mamba` | Mamba | conv, selective scan, decode step |
 | `FalconMamba` | Falcon-Mamba | conv, selective scan, decode step |
@@ -111,7 +112,7 @@ print(tokenizer.decode(out[0]))
 
 Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path, using small random-weight configs (`tests/test_transformers_models.py`, `transformers` 4.57). For Falcon-Mamba training, the patch follows the model's own forward, which RMS-normalizes `time_step` before `dt_proj`. The upstream fused CUDA training kernel normalizes `delta` after `dt_proj` instead, so a patched training step matches the model's PyTorch path but not a CUDA one. RWKV-7 models, which load through `fla`, are not hooked up yet: call `ops.rwkv7` directly.
 
-The RWKV-5 and RWKV-6 checkpoints on the Hub ship their own modeling code (`trust_remote_code=True`). The patch hooks it whether the model was loaded before or while the patch is active. These files were written for `transformers` 4.34, and current versions refuse to load them (an import check for `bitsandbytes`, a `time_first` entry in `_keep_in_fp32_modules`, and no `generate`). If you load the model *while* the patch is active, the patch fixes all three for those classes until `unpatch()`:
+The RWKV-5 and RWKV-6 checkpoints on the Hub ship their own modeling code (`trust_remote_code=True`). The patch hooks it whether the model was loaded before or while the patch is active. These files were written for `transformers` 4.34, and current versions refuse to load them: an import check for `bitsandbytes`, a `time_first` entry in `_keep_in_fp32_modules`, and no `generate`. `RWKV/rwkv-5-world-*` also requires the CUDA-only `flash-rwkv` package (checked through `pkg_resources`), and RWKV-6's `_init_weights` gives `time_decay` the wrong shape for models built with `from_config`. If you load the model *while* the patch is active, the patch fixes these for those classes until `unpatch()`:
 
 ```python
 with metal_ssm.patch_transformers():
@@ -121,7 +122,7 @@ with metal_ssm.patch_transformers():
     out = model.generate(**inputs, max_new_tokens=32)
 ```
 
-Their PyTorch fallback updates the recurrent state under `no_grad`, so training without the patch gives the decay parameters no gradient at all. With the patch, gradients flow through the full recurrence; the tests compare them with the fp32 reference ops. Their CUDA paths need packages that don't run on macOS (`flash-rwkv` for `RWKV/rwkv-5-world-*`, which therefore can't be loaded; `fla` with Triton for RWKV-6), and the tests pin the reviewed revisions of the two repos above.
+Their PyTorch fallback updates the recurrent state under `no_grad`, so training without the patch gives the decay parameters no gradient at all. With the patch, gradients flow through the full recurrence; the tests compare them with the fp32 reference ops. For `RWKV/rwkv-5-world-*`, the patch provides stand-in `flash_rwkv` and `pkg_resources` modules only while that file is imported, and removes them afterwards; the CUDA function they stand in for is replaced by the Metal kernel, so it is never called. The tests pin the reviewed revisions of `RWKV/v5-Eagle-7B-HF`, `RWKV/v6-Finch-1B6-HF` and `RWKV/rwkv-5-world-1b5`.
 
 `install_import_shims()` alone registers drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules for other code that imports those packages.
 
