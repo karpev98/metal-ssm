@@ -242,9 +242,6 @@ inline float2 simd_affine_inclusive_scan_f32(float2 ab, uint simd_lane) {
 // Enables simdgroup_load / simdgroup_store without downcasting bf16 to fp16.
 // -----------------------------------------------------------------------------
 
-constant constexpr uint M1_BOUNCE_TILE_FLOATS = 64u;   // 8 x 8
-constant constexpr uint M1_BOUNCE_NUM_SG = 4u;         // 4 simdgroups
-constant constexpr uint M1_BOUNCE_TOTAL_FLOATS = 256u; // 1,024 bytes total
 
 template <typename SrcPtr>
 inline void load_bounce_tile_8x8_f32(
