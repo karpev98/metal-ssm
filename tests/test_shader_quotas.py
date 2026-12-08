@@ -759,6 +759,8 @@ class TestOfflineAndRuntimeShaderCompilation:
                         "metal",
                         f"-std={tier_std[key.effective_tier]}",
                         "-Werror",
+                        # Shared headers define constants that only some shaders use.
+                        "-Wno-unused-const-variable",
                         "-c",
                         str(src_file),
                         "-o",
