@@ -2203,6 +2203,222 @@ def rwkv7(
     )
 
 
+# =============================================================================
+# RWKV-6 / RWKV-5 (on top of the RWKV-7 kernel)
+# =============================================================================
+
+
+def _rwkv6_shift(x: Any, keep: Any | None, fw: Literal["torch", "mlx"]) -> Any:
+    """``x_{t-1}`` along time, zero at ``t = 0`` and (via ``keep``) at each sequence start."""
+    out: Any
+    if fw == "torch":
+        import torch
+
+        out = torch.cat([torch.zeros_like(x[:, :1]), x[:, :-1]], dim=1)
+    else:
+        import mlx.core as mx
+
+        out = mx.concatenate([mx.zeros_like(x[:, :1]), x[:, :-1]], axis=1)
+    return out if keep is None else out * keep
+
+
+def rwkv6(
+    r: Any,
+    w: Any,
+    k: Any,
+    v: Any,
+    u: Any,
+    *,
+    scale: float | None = None,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    cu_seqlens: Any | None = None,
+) -> Any:
+    """RWKV-6 (Finch) recurrence with a per-channel bonus, over 4D head-last inputs.
+
+    Per head, with an fp32 state ``S`` of shape ``(K, V)``::
+
+        y_t = scale * r_t^T (S_{t-1} + diag(u) k_t v_t^T)
+        S_t = diag(exp(w_t)) S_{t-1} + k_t v_t^T
+
+    ``r, w, k`` are ``(B, T, H, K)``, ``v`` is ``(B, T, H, V)`` (one dtype), ``u`` is
+    ``(H, K)`` in any float dtype and ``w`` is the log decay (``<= 0``), as in FLA
+    ``chunk_rwkv6``.  ``scale`` defaults to ``K ** -0.5`` (FLA); RWKV-6 models pass
+    ``1.0``.  ``initial_state`` is ``(B or N, H, K, V)``; the final state is fp32.
+    ``cu_seqlens`` packs ``N`` sequences into ``B == 1``.
+
+    No dedicated kernel: this is :func:`rwkv7` with ``a = b = 0`` on inputs shifted one
+    step in time (so ``S_{t-1}`` is the state it reads), plus the bonus term and a
+    final-step state update.  Forward and backward run on the RWKV-7 kernels.
+    """
+    if r is None or w is None or k is None or v is None or u is None:
+        raise UnsupportedConfigurationError(
+            "rwkv6 requires valid tensor arguments.", op="rwkv6", reason="none_input"
+        )
+    fw = _detect_framework(r, name="r")
+    if int(r.ndim) != 4:
+        raise InvalidInputLayoutError(
+            f"rwkv6 expects 4D r of shape (B, T, H, K), got {tuple(r.shape)}.",
+            name="r",
+            shape=tuple(int(d) for d in r.shape),
+        )
+    batch, seq_len, heads, k_dim = (int(d) for d in r.shape)
+    for name, t in (("w", w), ("k", k)):
+        if tuple(int(d) for d in t.shape) != (batch, seq_len, heads, k_dim):
+            raise InvalidInputLayoutError(
+                f"{name} shape {tuple(t.shape)} must match r shape {tuple(r.shape)}.",
+                name=name,
+                shape=tuple(int(d) for d in t.shape),
+            )
+    if int(v.ndim) != 4 or tuple(int(d) for d in v.shape[:3]) != (batch, seq_len, heads):
+        raise InvalidInputLayoutError(
+            f"v must have shape ({batch}, {seq_len}, {heads}, V), got {tuple(v.shape)}.",
+            name="v",
+            shape=tuple(int(d) for d in v.shape),
+        )
+    _validate_io_tensor(u, name="u", framework=fw, op_name="rwkv6")
+    if tuple(int(d) for d in u.shape) != (heads, k_dim):
+        raise InvalidInputLayoutError(
+            f"u must have shape ({heads}, {k_dim}), got {tuple(u.shape)}.",
+            name="u",
+            shape=tuple(int(d) for d in u.shape),
+        )
+    if scale is None:
+        scale = k_dim**-0.5
+    if cu_seqlens is not None and (int(cu_seqlens.ndim) != 1 or int(cu_seqlens.shape[0]) < 1):
+        raise InvalidInputLayoutError(
+            f"cu_seqlens must be 1D with length >= 1, got {tuple(cu_seqlens.shape)}.",
+            name="cu_seqlens",
+            shape=tuple(int(d) for d in cu_seqlens.shape),
+        )
+
+    f32: Any
+    keep: Any = None
+    inside: Any = None
+    zeros: Any
+    pos: Any
+    if fw == "torch":
+        import torch
+
+        f32 = torch.float32
+        if cu_seqlens is not None:
+            pos = torch.arange(seq_len, device=r.device, dtype=cu_seqlens.dtype)
+            is_start = (pos[:, None] == cu_seqlens[None, :-1]).any(-1)
+            keep = (~is_start).to(r.dtype)[None, :, None, None]
+            inside = ((pos >= cu_seqlens[0]) & (pos < cu_seqlens[-1])).to(f32)[None, :, None, None]
+        zeros = torch.zeros_like(r)
+    else:
+        import mlx.core as mx
+
+        f32 = mx.float32
+        if cu_seqlens is not None:
+            pos = mx.arange(seq_len, dtype=cu_seqlens.dtype)
+            is_start = mx.any(pos[:, None] == cu_seqlens[None, :-1], axis=-1)
+            keep = mx.logical_not(is_start).astype(r.dtype)[None, :, None, None]
+            inside = ((pos >= cu_seqlens[0]) & (pos < cu_seqlens[-1])).astype(f32)
+            inside = inside[None, :, None, None]
+        zeros = mx.zeros_like(r)
+
+    def _f(x: Any) -> Any:
+        return x.to(f32) if fw == "torch" else x.astype(f32)
+
+    res = rwkv7(
+        r,
+        _rwkv6_shift(w, keep, fw),
+        _rwkv6_shift(k, keep, fw),
+        _rwkv6_shift(v, keep, fw),
+        zeros,
+        zeros,
+        scale=float(scale),
+        initial_state=initial_state,
+        return_final_state=return_final_state,
+        cu_seqlens=cu_seqlens,
+    )
+    y7, state = res if return_final_state else (res, None)
+    state_any: Any = state
+
+    # Bonus: scale * (r . (u * k)) v_t, accumulated in fp32.
+    ruk = _f(r) * _f(u) * _f(k)
+    bonus = ruk.sum(-1, keepdim=True) if fw == "torch" else ruk.sum(-1, keepdims=True)
+    if inside is not None:  # rwkv7 leaves tokens outside every packed sequence at zero
+        bonus = bonus * inside
+    y32 = _f(y7) + (scale * bonus) * _f(v)
+    y = y32.to(v.dtype) if fw == "torch" else y32.astype(v.dtype)
+    if not return_final_state:
+        return y
+    if seq_len == 0:
+        return y, state
+
+    # rwkv7 stopped one step short: apply the last token's decay and k v^T.
+    nonempty: Any = None
+    last: Any
+    if cu_seqlens is None:
+        w_l, k_l, v_l = w[:, -1], k[:, -1], v[:, -1]
+    else:
+        ends = cu_seqlens[1:]
+        nonempty = ends > cu_seqlens[:-1]
+        if fw == "torch":
+            last = (ends.to(torch.long) - 1).clamp(min=0)
+        else:
+            last = mx.maximum(ends.astype(mx.int32) - 1, 0)
+        w_l, k_l, v_l = w[0][last], k[0][last], v[0][last]
+    exp = torch.exp if fw == "torch" else mx.exp
+    fin = exp(_f(w_l))[..., None] * state_any + _f(k_l)[..., None] * _f(v_l)[..., None, :]
+    if nonempty is not None:
+        where: Any = torch.where if fw == "torch" else mx.where
+        fin = where(nonempty[:, None, None, None], fin, state_any)
+    return y, fin
+
+
+def rwkv5(
+    r: Any,
+    w: Any,
+    k: Any,
+    v: Any,
+    u: Any,
+    *,
+    scale: float | None = None,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    cu_seqlens: Any | None = None,
+) -> Any:
+    """RWKV-5 (Eagle): :func:`rwkv6` with a decay constant over time.
+
+    ``w`` is the ``(H, K)`` log decay (``-exp(time_decay)`` in RWKV-5 checkpoints),
+    broadcast over batch and time and cast to ``r``'s dtype; every other argument is
+    as in :func:`rwkv6`.
+    """
+    if w is None or r is None:
+        raise UnsupportedConfigurationError(
+            "rwkv5 requires valid tensor arguments.", op="rwkv5", reason="none_input"
+        )
+    fw = _detect_framework(r, name="r")
+    if int(r.ndim) != 4 or tuple(int(d) for d in w.shape) != tuple(int(d) for d in r.shape[2:]):
+        raise InvalidInputLayoutError(
+            f"rwkv5 expects r of shape (B, T, H, K) and w of shape (H, K), "
+            f"got {tuple(r.shape)} and {tuple(w.shape)}.",
+            name="w",
+            shape=tuple(int(d) for d in w.shape),
+        )
+    if fw == "torch":
+        w_full = w.to(r.dtype)[None, None].expand(r.shape)
+    else:
+        import mlx.core as mx
+
+        w_full = mx.broadcast_to(w.astype(r.dtype)[None, None], r.shape)
+    return rwkv6(
+        r,
+        w_full,
+        k,
+        v,
+        u,
+        scale=scale,
+        initial_state=initial_state,
+        return_final_state=return_final_state,
+        cu_seqlens=cu_seqlens,
+    )
+
+
 __all__ = [
     "ActivationMode",
     "causal_conv1d",
@@ -2214,5 +2430,7 @@ __all__ = [
     "mamba2_ssd",
     "mamba2_step",
     "rmsnorm_gated",
+    "rwkv5",
+    "rwkv6",
     "rwkv7",
 ]

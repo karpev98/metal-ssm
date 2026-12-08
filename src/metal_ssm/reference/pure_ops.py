@@ -2329,6 +2329,7 @@ __all__ = [
     "ref_mamba2_ssd",
     "ref_mamba2_step",
     "ref_rmsnorm_gated",
+    "ref_rwkv6",
 ]
 
 
@@ -2469,6 +2470,132 @@ def ref_rwkv7(
             s0,
             scale,
         )
+        ys.append(y_s)
+        fins.append(fin_s)
+    tail = seq_len - (cu_list[-1] if cu_list else 0)
+    if tail > 0:
+        ys.append(_cast(v[:, seq_len - tail :]) * 0)
+    y_cat = _cat([_cast(t) for t in ys], 1) if ys else _cast(v) * 0
+    if not return_final_state:
+        return y_cat
+    fin_cat = _cat(fins, 0) if fins else _zeros_state(0)
+    return y_cat, fin_cat
+
+
+def _rwkv6_dense(
+    fw: Literal["torch", "mlx"],
+    r: Any,
+    w: Any,
+    k: Any,
+    v: Any,
+    u: Any,
+    state: Any,
+    scale: float,
+) -> tuple[Any, Any]:
+    """Step the fp32 RWKV-6 recurrence over (B, T, H, *) inputs; returns (y fp32, final fp32)."""
+    seq_len = int(r.shape[1])
+    if fw == "torch":
+        import torch
+
+        f32 = torch.float32
+        decay = torch.exp(w.to(f32))
+        rs, ks, vs, us = r.to(f32) * scale, k.to(f32), v.to(f32), u.to(f32)
+        ys = []
+        for t in range(seq_len):
+            kv = ks[:, t, :, :, None] * vs[:, t, :, None, :]
+            ys.append(torch.einsum("bhk,bhkv->bhv", rs[:, t], state + us[None, :, :, None] * kv))
+            state = decay[:, t, :, :, None] * state + kv
+        y = torch.stack(ys, dim=1) if ys else torch.zeros(v.shape, dtype=f32, device=v.device)
+        return y, state
+
+    import mlx.core as mx
+
+    decay_mx = mx.exp(w.astype(mx.float32))
+    rs_mx = r.astype(mx.float32) * scale
+    ks_mx, vs_mx, us_mx = k.astype(mx.float32), v.astype(mx.float32), u.astype(mx.float32)
+    ys_mx = []
+    for t in range(seq_len):
+        kv_mx = ks_mx[:, t, :, :, None] * vs_mx[:, t, :, None, :]
+        ys_mx.append(
+            mx.sum(rs_mx[:, t, :, :, None] * (state + us_mx[None, :, :, None] * kv_mx), axis=-2)
+        )
+        state = decay_mx[:, t, :, :, None] * state + kv_mx
+    y_mx = mx.stack(ys_mx, axis=1) if ys_mx else mx.zeros(v.shape, dtype=mx.float32)
+    return y_mx, state
+
+
+def ref_rwkv6(
+    r: Any,
+    w: Any,
+    k: Any,
+    v: Any,
+    u: Any,
+    *,
+    scale: float | None = None,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    cu_seqlens: Any | None = None,
+) -> Any:
+    """Reference RWKV-6 recurrence in fp32 (sequential over time; differentiable).
+
+    ``y_t = scale * r_t^T (S_{t-1} + diag(u) k_t v_t^T)`` and
+    ``S_t = diag(exp(w_t)) S_{t-1} + k_t v_t^T``; ``u`` is ``(H, K)``, ``scale``
+    defaults to ``K ** -0.5`` and the final state is fp32 ``(B or N, H, K, V)``.
+    """
+    fw = _detect_framework(r)
+    batch, seq_len, heads, k_dim = (int(d) for d in r.shape)
+    v_dim = int(v.shape[-1])
+    sc = float(k_dim**-0.5 if scale is None else scale)
+
+    if fw == "torch":
+        import torch
+
+        def _zeros_state(n: int) -> Any:
+            return torch.zeros((n, heads, k_dim, v_dim), dtype=torch.float32, device=r.device)
+
+        def _init(sl: slice) -> Any:
+            assert initial_state is not None
+            return initial_state[sl].to(torch.float32)
+
+        def _cat(xs: list[Any], axis: int) -> Any:
+            return torch.cat(xs, dim=axis)
+
+        def _cast(x: Any) -> Any:
+            return x.to(v.dtype)
+
+        cu_list = (
+            [int(c) for c in cu_seqlens.detach().cpu().tolist()] if cu_seqlens is not None else []
+        )
+    else:
+        import mlx.core as mx
+
+        def _zeros_state(n: int) -> Any:
+            return mx.zeros((n, heads, k_dim, v_dim), dtype=mx.float32)
+
+        def _init(sl: slice) -> Any:
+            assert initial_state is not None
+            return initial_state[sl].astype(mx.float32)
+
+        def _cat(xs: list[Any], axis: int) -> Any:
+            return mx.concatenate(xs, axis=axis)
+
+        def _cast(x: Any) -> Any:
+            return x.astype(v.dtype)
+
+        cu_list = [int(c) for c in cu_seqlens.tolist()] if cu_seqlens is not None else []
+
+    if cu_seqlens is None:
+        s0 = _init(slice(0, batch)) if initial_state is not None else _zeros_state(batch)
+        y, fin = _rwkv6_dense(fw, r, w, k, v, u, s0, sc)
+        y_out = _cast(y)
+        return (y_out, fin) if return_final_state else y_out
+
+    ys: list[Any] = []
+    fins: list[Any] = []
+    for s in range(len(cu_list) - 1):
+        st, en = cu_list[s], cu_list[s + 1]
+        s0 = _init(slice(s, s + 1)) if initial_state is not None else _zeros_state(1)
+        y_s, fin_s = _rwkv6_dense(fw, r[:, st:en], w[:, st:en], k[:, st:en], v[:, st:en], u, s0, sc)
         ys.append(y_s)
         fins.append(fin_s)
     tail = seq_len - (cu_list[-1] if cu_list else 0)

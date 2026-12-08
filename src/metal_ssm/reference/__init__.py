@@ -12,6 +12,7 @@ from metal_ssm.reference.pure_ops import (
     ref_mamba2_ssd,
     ref_mamba2_step,
     ref_rmsnorm_gated,
+    ref_rwkv6,
     ref_rwkv7,
 )
 
@@ -25,5 +26,6 @@ __all__ = [
     "ref_mamba2_ssd",
     "ref_mamba2_step",
     "ref_rmsnorm_gated",
+    "ref_rwkv6",
     "ref_rwkv7",
 ]
