@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "metal-ssm"
-version = "0.1.1"
+version = "0.1.2"
 description = "Pure-Python and Metal Shading Language (MSL) kernel library for chunked SSM and linear-attention models on Apple Silicon (M1-M5)."
 readme = "README.md"
 requires-python = ">=3.11"
