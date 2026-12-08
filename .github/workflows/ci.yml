@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # GitHub's macOS runners have no usable Metal GPU: this checks lint, types and the
+    # tests that do not need the GPU. Kernel tests run on Apple Silicon hardware.
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[mlx,torch,dev]"
+      - name: Lint
+        run: |
+          ruff check src tests benchmarks
+          ruff format --check src tests benchmarks
+      - name: Type check
+        run: mypy src
+      - name: Tests (no GPU)
+        env:
+          METAL_SSM_TEST_NO_GPU: "1"
+        run: pytest -q
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and check the distributions
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build
+          twine check --strict dist/*

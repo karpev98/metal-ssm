@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import os
 import random
 import sys
 from collections.abc import Iterator
@@ -12,6 +13,10 @@ import pytest
 
 @lru_cache(maxsize=1)
 def _has_live_metal_device() -> bool:
+    # CI runners expose a paravirtual Metal device without the GPU features the kernels
+    # need: METAL_SSM_TEST_NO_GPU=1 skips every MLX / PyTorch MPS test.
+    if os.environ.get("METAL_SSM_TEST_NO_GPU", "").strip() not in ("", "0"):
+        return False
     if sys.platform != "darwin":
         return False
     try:

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "metal-ssm"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pure-Python and Metal Shading Language (MSL) kernel library for chunked SSM and linear-attention models on Apple Silicon (M1-M5)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -38,6 +38,12 @@ dependencies = [
     "numpy>=1.26",
     "safetensors>=0.4.5",
 ]
+
+[project.urls]
+Homepage = "https://github.com/karpev98/metal-ssm"
+Repository = "https://github.com/karpev98/metal-ssm"
+Issues = "https://github.com/karpev98/metal-ssm/issues"
+Releases = "https://github.com/karpev98/metal-ssm/releases"
 
 [project.optional-dependencies]
 mlx = [

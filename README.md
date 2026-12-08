@@ -10,23 +10,25 @@ Metal kernels for state-space and linear-recurrent sequence layers — Mamba-2, 
 
 ## Contents
 
-- [Installation](#installation)
-- [Quickstart](#quickstart)
-- [Operators](#operators)
-- [Performance](#performance)
-- [How it works](#how-it-works)
-- [Configuration](#configuration)
-- [Benchmarks and development](#benchmarks-and-development)
-- [License](#license)
+- [Installation](https://github.com/karpev98/metal-ssm#installation)
+- [Quickstart](https://github.com/karpev98/metal-ssm#quickstart)
+- [Operators](https://github.com/karpev98/metal-ssm#operators)
+- [Performance](https://github.com/karpev98/metal-ssm#performance)
+- [How it works](https://github.com/karpev98/metal-ssm#how-it-works)
+- [Configuration](https://github.com/karpev98/metal-ssm#configuration)
+- [Benchmarks and development](https://github.com/karpev98/metal-ssm#benchmarks-and-development)
+- [License](https://github.com/karpev98/metal-ssm#license)
 
 ## Installation
 
 Requires macOS on Apple Silicon and Python 3.11 or newer. MLX and PyTorch are optional extras; neither pulls in the other.
 
 ```bash
-pip install "metal-ssm[mlx] @ git+https://github.com/karpev98/metal-ssm"     # MLX
-pip install "metal-ssm[torch] @ git+https://github.com/karpev98/metal-ssm"   # PyTorch MPS
+pip install "metal-ssm[mlx]"     # MLX
+pip install "metal-ssm[torch]"   # PyTorch MPS
 ```
+
+The latest development version installs from GitHub: `pip install "metal-ssm[mlx] @ git+https://github.com/karpev98/metal-ssm"`.
 
 For development (both frameworks plus test and lint tools):
 
@@ -219,7 +221,7 @@ with metal_ssm.override_config(fp32_matmul_precision="high", chunk_block_mb=1024
 | `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv7` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
 | `METAL_SSM_FORCE_TIER` | `TIER_M1` (`M1`), `TIER_M2_M4` (`M2_M4`), `TIER_M5` (`M5`) | Use an equal or lower hardware tier; raises `UnsupportedConfigurationError` above the host GPU. |
 | `METAL_SSM_FP32_MATMUL_PRECISION` | `highest` (default), `high` | MLX, fp32 inputs on GPUs with TF32 (M5): `highest` keeps full fp32 accuracy (3×TF32 matmuls, full-fp32 tensor ops); `high` uses one TF32 pass (~1e-3 relative error, faster). bf16 / fp16 inputs always use TF32. The reference fallback honors it too. |
-| `METAL_SSM_CHUNK_BLOCK_MB` | unset / `0` (default), MiB | MLX: cap the fp32 intermediates of the chunk-parallel `mamba2_ssd` and `gated_deltanet` paths (see [the table above](#capping-memory-with-metal_ssm_chunk_block_mb)). |
+| `METAL_SSM_CHUNK_BLOCK_MB` | unset / `0` (default), MiB | MLX: cap the fp32 intermediates of the chunk-parallel `mamba2_ssd` and `gated_deltanet` paths (see [the table above](https://github.com/karpev98/metal-ssm#capping-memory-with-metal_ssm_chunk_block_mb)). |
 | `METAL_SSM_DISABLE_FUSED_TILES` | `1` / `0` | Use the native-`matmul` intra-chunk baseline instead of fused threadgroup-tile kernels. For MLX `mamba2_ssd` on M5 this only affects `seq_idx` batches and packed batches outside the chunk-parallel limits. |
 | `METAL_SSM_DISABLE_STATE_QUANT` | `1` / `0` | Lossless fp16 / bf16 checkpoints instead of quantized ones. |
 | `METAL_SSM_FREEZE_CACHE` | `1` / `0` | Raise `ShaderCacheFrozenError` when a shader that was not compiled by `warmup()` is requested. |
@@ -242,6 +244,8 @@ ruff check src tests benchmarks && ruff format --check src tests benchmarks
 mypy src
 ```
 
+CI runs lint, type checks, the build and the tests that need no GPU (`METAL_SSM_TEST_NO_GPU=1`): GitHub's macOS runners have no usable Metal GPU, so the kernel tests run on Apple Silicon machines only.
+
 ## License
 
-Apache License 2.0; see [LICENSE](LICENSE).
+Apache License 2.0; see [LICENSE](https://github.com/karpev98/metal-ssm/blob/main/LICENSE).
