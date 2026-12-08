@@ -7,6 +7,7 @@ import functools
 import importlib
 import importlib.util
 import inspect
+import re
 import sys
 import types
 from typing import Any, Self
@@ -417,14 +418,156 @@ def _make_rwkv5_remote_attention(orig: Any) -> Any:
     return _rwkv5_linear_attention
 
 
+def _make_rwkv5_world_attention(orig: Any) -> Any:
+    """``RWKV5_linear_attention`` of the Hub ``RWKV/rwkv-5-world-*`` remote code, on ``ops.rwkv5``.
+
+    Returns the ``(B, T, H, S)`` fp32 output and state like its PyTorch fallback; the caller
+    applies the GroupNorm, gate and output projection.
+    """
+
+    @functools.wraps(orig)
+    def _rwkv5_world_linear_attention(
+        training: bool,
+        receptance: Any,
+        key: Any,
+        value: Any,
+        time_decay: Any,
+        time_first: Any,
+        state: Any,
+    ) -> Any:
+        if not _is_mps_tensor(key):
+            return orig(training, receptance, key, value, time_decay, time_first, state)
+        import torch
+
+        ops = importlib.import_module("metal_ssm.ops")
+        B, T, _ = receptance.shape
+        H, S = time_first.shape
+
+        def _heads(t: Any) -> Any:
+            return t.float().reshape(B, T, H, S)
+
+        out, final = ops.rwkv5(
+            _heads(receptance),
+            -torch.exp(time_decay.float().reshape(H, S)),
+            _heads(key),
+            _heads(value),
+            time_first.float().reshape(H, S),
+            scale=1.0,
+            initial_state=state.float().clone() if state is not None else None,
+            return_final_state=True,
+        )
+        return out, (final if state is not None else None)
+
+    return _rwkv5_world_linear_attention
+
+
 # Hub remote-code modules (``trust_remote_code``), recognised by their PyTorch fallback:
 # (marker attribute, function to replace, wrapper).
 _REMOTE_CODE_FUNCTIONS: tuple[tuple[str, str, Any], ...] = (
     ("rwkv6_linear_attention_cpu", "rwkv6_linear_attention", _make_rwkv6_remote_attention),
     ("rwkv_linear_attention_v5_cpu", "rwkv_linear_attention", _make_rwkv5_remote_attention),
+    ("rwkv5_linear_attention_cpu", "RWKV5_linear_attention", _make_rwkv5_world_attention),
 )
 
 _REMOTE_RWKV_FILES = frozenset({"modeling_rwkv5.py", "modeling_rwkv6.py"})
+
+# Imports the Hub RWKV files need only for CUDA or 4-bit paths that never run on a Mac.
+_REMOTE_RWKV_OPTIONAL_IMPORTS = frozenset({"bitsandbytes", "flash_rwkv", "pkg_resources"})
+
+_FLASH_RWKV_STANDIN_VERSION = "0.2.1"
+
+
+def _make_flash_rwkv_standin() -> types.ModuleType:
+    """``flash_rwkv`` for the ``RWKV/rwkv-5-world-*`` files: the CUDA kernel is never reached,
+    because the patch replaces the function that would call it."""
+    mod = types.ModuleType("flash_rwkv")
+
+    def rwkv5_cuda_linear_attention(*args: Any, **kwargs: Any) -> Any:
+        _ = (args, kwargs)
+        raise RuntimeError("flash-rwkv is not installed (metal-ssm import stand-in)")
+
+    mod.rwkv5_cuda_linear_attention = rwkv5_cuda_linear_attention  # type: ignore[attr-defined]
+    mod.__metal_ssm_shim__ = True  # type: ignore[attr-defined]
+    return mod
+
+
+def _make_pkg_resources_standin(real: Any) -> types.ModuleType:
+    """``pkg_resources`` that reports the ``flash_rwkv`` stand-in's version (delegates the rest
+    to the real module when setuptools is installed)."""
+    from packaging.version import parse
+
+    mod = types.ModuleType("pkg_resources")
+    not_found = getattr(real, "DistributionNotFound", None)
+    if not_found is None:
+        not_found = type("DistributionNotFound", (Exception,), {})
+
+    def get_distribution(name: str) -> Any:
+        if name.replace("_", "-").lower() == "flash-rwkv":
+            version = _FLASH_RWKV_STANDIN_VERSION
+            return types.SimpleNamespace(
+                project_name="flash-rwkv", version=version, parsed_version=parse(version)
+            )
+        if real is not None:
+            return real.get_distribution(name)
+        raise not_found(name)
+
+    mod.parse_version = parse  # type: ignore[attr-defined]
+    mod.DistributionNotFound = not_found  # type: ignore[attr-defined]
+    mod.get_distribution = get_distribution  # type: ignore[attr-defined]
+    if real is not None:
+        mod.__dict__["__getattr__"] = lambda name: getattr(real, name)
+    mod.__metal_ssm_shim__ = True  # type: ignore[attr-defined]
+    return mod
+
+
+def _fix_rwkv6_init(orig: Any) -> Any:
+    """The Hub RWKV-6 ``_init_weights`` sets ``time_decay`` to ``(H, S)``; its forward reads
+    ``(1, 1, C)``.  Restore that shape so models built with ``from_config`` run."""
+
+    @functools.wraps(orig)
+    def _init_weights(self: Any, module: Any) -> Any:
+        result = orig(self, module)
+        decay: Any = getattr(module, "time_decay", None)
+        is_attn = type(module).__name__ == "Rwkv6SelfAttention"
+        if is_attn and getattr(decay, "dim", None) and decay.dim() == 2:
+            decay.data = decay.data.reshape(1, 1, -1)
+        return result
+
+    return _init_weights
+
+
+@contextlib.contextmanager
+def _remote_rwkv_import_standins(module_path: Any) -> Any:
+    """While a Hub RWKV file is imported, provide ``flash_rwkv`` (and a ``pkg_resources`` that
+    knows it) if the real package is missing; both are removed again afterwards."""
+    name = str(module_path).replace("\\", "/").rsplit("/", 1)[-1]
+    if (
+        name not in _REMOTE_RWKV_FILES
+        or "flash_rwkv" in sys.modules
+        or importlib.util.find_spec("flash_rwkv") is not None
+    ):
+        yield
+        return
+    try:
+        real_pkg: Any = importlib.import_module("pkg_resources")
+    except ImportError:
+        real_pkg = None
+    standins = {
+        "flash_rwkv": _make_flash_rwkv_standin(),
+        "pkg_resources": _make_pkg_resources_standin(real_pkg),
+    }
+    saved: dict[str, Any] = {n: sys.modules.get(n, _SENTINEL) for n in standins}
+    sys.modules.update(standins)
+    try:
+        yield
+    finally:
+        for n, prev in saved.items():
+            if sys.modules.get(n) is standins[n]:
+                if prev is _SENTINEL:
+                    del sys.modules[n]
+                else:
+                    sys.modules[n] = prev
+
 
 # Modules whose recurrence is a module-level function: (module, function name, wrapper).
 _TARGET_MODULE_FUNCTIONS: tuple[tuple[str, str, Any], ...] = (
@@ -561,6 +704,9 @@ class TransformersPatchContext:
             if obj.__name__.endswith("ForCausalLM") and not issubclass(obj, GenerationMixin):
                 bases = (*obj.__bases__, GenerationMixin)
                 self._set_mod_attr(obj, "__bases__", bases)  # type: ignore[arg-type]
+            init = obj.__dict__.get("_init_weights")
+            if init is not None and "rwkv6_linear_attention_cpu" in mod.__dict__:
+                self._set_mod_attr(obj, "_init_weights", _fix_rwkv6_init(init))
 
     def _hook_remote_code(self) -> None:
         """Patch remote-code modules already imported, and those loaded while active."""
@@ -577,7 +723,12 @@ class TransformersPatchContext:
 
         @functools.wraps(orig_get)
         def _get_class_in_module(*args: Any, **kwargs: Any) -> Any:
-            cls = orig_get(*args, **kwargs)
+            path = args[1] if len(args) > 1 else kwargs.get("module_path", "")
+            if self._active:
+                with _remote_rwkv_import_standins(path):
+                    cls = orig_get(*args, **kwargs)
+            else:
+                cls = orig_get(*args, **kwargs)
             if self._active:
                 self._patch_remote_module(sys.modules.get(getattr(cls, "__module__", "")))
             return cls
@@ -589,15 +740,18 @@ class TransformersPatchContext:
         if orig_check is None or get_relative is None:
             return
 
-        # The Hub RWKV-5/6 files import ``bitsandbytes`` only for their 4-bit rescale path.
+        # The Hub RWKV-5/6 files import ``bitsandbytes`` only for their 4-bit rescale path, and
+        # ``RWKV/rwkv-5-world-*`` checks for ``flash_rwkv`` through ``pkg_resources``.
         @functools.wraps(orig_check)
         def _check_imports(filename: Any) -> Any:
             try:
                 return orig_check(filename)
             except ImportError as exc:
-                name = str(filename).rsplit("/", 1)[-1]
-                only_bnb = "environment: bitsandbytes." in str(exc)
-                if self._active and only_bnb and name in _REMOTE_RWKV_FILES:
+                name = str(filename).replace("\\", "/").rsplit("/", 1)[-1]
+                match = re.search(r"environment: (.+?)\. Run", str(exc))
+                missing = {m.strip() for m in match.group(1).split(",")} if match else set()
+                optional = missing and missing <= _REMOTE_RWKV_OPTIONAL_IMPORTS
+                if self._active and optional and name in _REMOTE_RWKV_FILES:
                     return get_relative(filename)
                 raise
 
@@ -710,7 +864,7 @@ class TransformersPatchContext:
 def patch_transformers() -> TransformersPatchContext:
     """Patch HuggingFace ``transformers`` RWKV, Mamba models and Qwen3-Next to use the Metal kernels on MPS.
 
-    Covers RWKV-4, the Hub RWKV-5 / RWKV-6 remote-code models (``trust_remote_code``,
+    Covers RWKV-4, the Hub RWKV-5 (Eagle and World) / RWKV-6 remote-code models (``trust_remote_code``,
     whether loaded before or while the patch is active), the ``fla-hub`` RWKV-7 models
     (their ``fla.models.rwkv7`` import resolves to ``metal_ssm.models.rwkv7``), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid and Qwen3-Next.
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer

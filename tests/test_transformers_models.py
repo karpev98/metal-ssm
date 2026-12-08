@@ -276,6 +276,8 @@ def test_model_built_while_patched(name: str) -> None:
 _REMOTE_RWKV = {
     "rwkv5": ("RWKV/v5-Eagle-7B-HF", "bb01ae9434eb9f4934c1ebe486eb7d3e25883d72"),
     "rwkv6": ("RWKV/v6-Finch-1B6-HF", "ba89236d95b2be90e20dcb4779271403e8b1d745"),
+    # needs the flash_rwkv / pkg_resources import stand-ins
+    "rwkv5_world": ("RWKV/rwkv-5-world-1b5", "5e4ae736346d42e5c0fefaad5276271b04957aed"),
 }
 
 
@@ -314,12 +316,11 @@ def test_remote_code_rwkv_models(name: str) -> None:
         cfg.update(small)
         torch.manual_seed(0)
         model = transformers.AutoModelForCausalLM.from_config(cfg, trust_remote_code=True)
+        if name == "rwkv6":  # upstream _init_weights leaves (H, S); the patch restores this
+            assert model.rwkv.blocks[0].attention.time_decay.shape == (1, 1, 256)
         with torch.no_grad():
             for pname, p in model.named_parameters():
-                if pname.endswith("attention.time_decay") and name == "rwkv6":
-                    # upstream _init_weights leaves (H, S); the forward needs (1, 1, C)
-                    p.data = torch.randn(1, 1, 256) * 0.5
-                elif "time_" in pname and "_w1" not in pname and "_w2" not in pname:
+                if "time_" in pname and "_w1" not in pname and "_w2" not in pname:
                     p.copy_(torch.randn_like(p) * 0.5)
         model = model.to("mps").eval()
 
