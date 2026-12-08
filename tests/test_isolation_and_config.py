@@ -41,6 +41,7 @@ def _run_python_subprocess(
 
 
 class TestFrameworkIsolation:
+    @pytest.mark.requires_metal_gpu
     def test_import_metal_ssm_without_torch_or_mlx(self) -> None:
         code = """
         import importlib.abc
@@ -152,6 +153,7 @@ class TestFrameworkIsolation:
 
 
 class TestEnvironmentAndRuntimeConfig:
+    @pytest.mark.requires_metal_gpu
     def test_force_tier_normalization_env_and_override(self) -> None:
         code = """
         import metal_ssm
@@ -173,6 +175,7 @@ class TestEnvironmentAndRuntimeConfig:
         with metal_ssm.override_config(force_tier="TIER_M1"):
             assert ma_config.get_config().force_tier == "TIER_M1"
 
+    @pytest.mark.requires_metal_gpu
     def test_forcing_higher_tier_than_hardware_raises_unsupported(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -322,6 +325,7 @@ class TestEnvironmentAndRuntimeConfig:
         assert other_thread_saw_freeze == [False]
         assert ma_config.get_config().freeze_cache is False
 
+    @pytest.mark.requires_metal_gpu
     def test_is_supported_and_phase_stubs_and_exceptions(self) -> None:
         from conftest import has_mlx, has_torch_mps
 
@@ -543,6 +547,7 @@ class TestShaderCacheInvarianceAndFreeze:
         assert stats_after["training_checkpoint_bytes"] == 0
         assert stats_after["eviction_count"] == 0
 
+    @pytest.mark.requires_metal_gpu
     def test_validation_branches_for_config_exceptions_and_keys(self) -> None:
         with pytest.raises(UnsupportedConfigurationError):
             metal_ssm.CheckpointPolicy(quant_mode="invalid")  # type: ignore[arg-type]
@@ -593,12 +598,14 @@ class TestShaderCacheInvarianceAndFreeze:
         assert "x" in str(e1) and "x" in str(e2) and "k" in str(e3) and "nan" in str(e4)
         _ = ma_device.get_device_info()
 
+    @pytest.mark.requires_metal_gpu
     def test_default_warmup_populates_shader_cache(self) -> None:
         ma_shader_cache.clear_shader_cache()
         count = metal_ssm.warmup()
         assert count >= 0
         assert ma_shader_cache.get_shader_cache_size() == count
 
+    @pytest.mark.requires_metal_gpu
     def test_top_level_lazy_exports_and_device_edge_branches(self) -> None:
         # Exercise src/metal_ssm/__init__.py lazy submodule & symbol exports
         assert metal_ssm.cache is not None

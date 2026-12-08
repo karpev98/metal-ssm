@@ -74,6 +74,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "requires_torch_mps: mark test as requiring PyTorch with MPS GPU support.",
     )
+    config.addinivalue_line(
+        "markers",
+        "requires_metal_gpu: mark test as requiring an Apple-silicon Metal GPU (M1 or newer).",
+    )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -81,12 +85,16 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     torch_ok = has_torch_mps()
     skip_mlx = pytest.mark.skip(reason="MLX with Metal support is not available")
     skip_torch = pytest.mark.skip(reason="PyTorch MPS backend is not available")
+    gpu_ok = _has_live_metal_device()
+    skip_gpu = pytest.mark.skip(reason="Apple-silicon Metal GPU is not available")
 
     for item in items:
         if "requires_mlx" in item.keywords and not mlx_ok:
             item.add_marker(skip_mlx)
         if "requires_torch_mps" in item.keywords and not torch_ok:
             item.add_marker(skip_torch)
+        if "requires_metal_gpu" in item.keywords and not gpu_ok:
+            item.add_marker(skip_gpu)
 
 
 def _supported_tiers_for_host() -> list[str]:

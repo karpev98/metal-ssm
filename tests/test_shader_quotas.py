@@ -725,9 +725,9 @@ class TestOfflineAndRuntimeShaderCompilation:
             )
 
         tier_std = {
-            "TIER_M1": "macos-metal3.0",
-            "TIER_M2_M4": "macos-metal3.1",
-            "TIER_M5": "macos-metal3.1",
+            "TIER_M1": "metal3.0",
+            "TIER_M2_M4": "metal3.1",
+            "TIER_M5": "metal3.1",
         }
         all_perms = _phase1a_permutations() + _ssm_and_deltanet_permutations()
         rep_entries = {
