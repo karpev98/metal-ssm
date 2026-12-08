@@ -157,10 +157,17 @@ def install_import_shims(*, overwrite: bool = False) -> dict[str, types.ModuleTy
                 "fused_recurrent_gated_delta_rule": shim_fla.fused_recurrent_gated_delta_rule,
             },
         )
+        rwkv6_mod = _make_shim_module(
+            "fla.ops.rwkv6",
+            attrs={
+                "chunk_rwkv6": shim_fla.chunk_rwkv6,
+                "fused_recurrent_rwkv6": shim_fla.fused_recurrent_rwkv6,
+            },
+        )
         fla_ops_pkg = _make_shim_module(
             "fla.ops",
             is_pkg=True,
-            attrs={"gated_delta_rule": gdr_mod},
+            attrs={"gated_delta_rule": gdr_mod, "rwkv6": rwkv6_mod},
         )
         fla_modules_pkg = _make_shim_module(
             "fla.modules",
@@ -184,6 +191,7 @@ def install_import_shims(*, overwrite: bool = False) -> dict[str, types.ModuleTy
             ("fla", root_fla),
             ("fla.ops", fla_ops_pkg),
             ("fla.ops.gated_delta_rule", gdr_mod),
+            ("fla.ops.rwkv6", rwkv6_mod),
             ("fla.modules", fla_modules_pkg),
         ):
             sys.modules[mod_name] = mod_obj

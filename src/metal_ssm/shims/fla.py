@@ -1,4 +1,4 @@
-"""Drop-in shim for upstream ``flash-linear-attention (fla) == 0.4.*`` Gated DeltaNet APIs."""
+"""Drop-in shim for upstream ``flash-linear-attention (fla) == 0.4.*`` Gated DeltaNet and RWKV-6 APIs."""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ from typing import Any
 
 __all__ = [
     "chunk_gated_delta_rule",
+    "chunk_rwkv6",
     "fused_recurrent_gated_delta_rule",
+    "fused_recurrent_rwkv6",
 ]
 
 
@@ -205,3 +207,112 @@ def _finish_head_first_recurrent(
     else:
         out, final_state = res, None
     return _transpose_4d_head_first(out), final_state
+
+
+def _rwkv6(
+    name: str,
+    r: Any,
+    k: Any,
+    v: Any,
+    w: Any,
+    u: Any,
+    scale: float | None,
+    initial_state: Any,
+    output_final_state: bool,
+    cu_seqlens: Any,
+    head_first: bool,
+) -> tuple[Any, Any]:
+    ops = importlib.import_module("metal_ssm.ops")
+    if head_first:
+        warnings.warn(
+            f"head_first=True is deprecated in {name}; pass head-last (B, T, H, D) tensors instead.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        r, k, v, w = (_transpose_4d_head_first(t) for t in (r, k, v, w))
+    res = ops.rwkv6(
+        r,
+        w,
+        k,
+        v,
+        u,
+        scale=scale,
+        initial_state=initial_state,
+        return_final_state=output_final_state,
+        cu_seqlens=cu_seqlens,
+    )
+    out, final_state = res if output_final_state else (res, None)
+    if head_first:
+        out = _transpose_4d_head_first(out)
+    return out, final_state
+
+
+def chunk_rwkv6(
+    r: Any,
+    k: Any,
+    v: Any,
+    w: Any,
+    u: Any,
+    scale: float | None = None,
+    initial_state: Any = None,
+    output_final_state: bool = False,
+    cu_seqlens: Any = None,
+    cu_seqlens_cpu: Any = None,
+    head_first: bool = False,
+    **kwargs: Any,
+) -> tuple[Any, Any]:
+    """Drop-in replacement for ``fla.ops.rwkv6.chunk_rwkv6`` (``w`` is the log decay).
+
+    ``cu_seqlens_cpu`` and ``chunk_size`` are accepted and ignored.
+    """
+    del cu_seqlens_cpu, kwargs
+    return _rwkv6(
+        "chunk_rwkv6",
+        r,
+        k,
+        v,
+        w,
+        u,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        head_first,
+    )
+
+
+def fused_recurrent_rwkv6(
+    r: Any,
+    k: Any,
+    v: Any,
+    w: Any,
+    u: Any,
+    scale: float | None = None,
+    initial_state: Any = None,
+    output_final_state: bool = False,
+    reverse: bool = False,
+    cu_seqlens: Any = None,
+    head_first: bool = False,
+) -> tuple[Any, Any]:
+    """Drop-in replacement for ``fla.ops.rwkv6.fused_recurrent_rwkv6`` (``reverse=False`` only)."""
+    if reverse:
+        from metal_ssm.exceptions import UnsupportedConfigurationError
+
+        raise UnsupportedConfigurationError(
+            "fused_recurrent_rwkv6(reverse=True) is not supported.",
+            op="rwkv6",
+            reason="reverse",
+        )
+    return _rwkv6(
+        "fused_recurrent_rwkv6",
+        r,
+        k,
+        v,
+        w,
+        u,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        head_first,
+    )

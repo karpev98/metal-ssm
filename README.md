@@ -120,6 +120,7 @@ Prefill, cached decoding and training (backward) all go through the kernels. The
 | `gated_deltanet`, `gated_deltanet_step` | Gated DeltaNet | yes | `gated_deltanet_step` | yes |
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |
 | `selective_scan`, `selective_scan_step` | Mamba-1 selective scan (S6), `d_state <= 16` | yes | `selective_scan_step` | — |
+| `rwkv6`, `rwkv5` | RWKV-6 / RWKV-5 linear attention with bonus (runs on the `rwkv7` kernels) | yes | — | yes |
 | `mamba2_quant_step`, `gated_deltanet_quant_step` | Decode step fused with a group-64 `uint4` GEMV (opt-in) | — | yes | — |
 
 ### `causal_conv1d` / `causal_conv1d_update`
@@ -169,6 +170,23 @@ y_t     = (C_t . h_t + D * x_t) * silu(z_t)
 y, final_state = ops.selective_scan(
     x, dt, A, B, C, D, z, dt_bias=dt_bias, dt_softplus=True, return_final_state=True
 )
+```
+
+### `rwkv6` / `rwkv5`
+
+RWKV-6 (Finch) recurrence with a per-channel bonus `u`:
+
+```text
+y_t = scale * r_t^T (S_{t-1} + diag(u) k_t v_t^T)
+S_t = diag(exp(w_t)) S_{t-1} + k_t v_t^T
+```
+
+`r, w, k` have shape `(B, T, H, K)`, `v` has shape `(B, T, H, V)`, `u` has shape `(H, K)`, and `w` is the log decay, as in FLA `chunk_rwkv6`. `scale` defaults to `K**-0.5` like FLA; RWKV-6 models use `scale=1.0`. `rwkv5` is the same op with a decay that is constant over time: its `w` is the `(H, K)` log decay.
+
+There is no separate kernel. RWKV-6 is RWKV-7 with `a = b = 0` on `w, k, v` shifted one step in time, plus the bonus term and a last-step update of the final state, so forward and backward run on the `rwkv7` kernels (and K outside {32, 64, 128} falls back to the reference the same way). Supports `initial_state`, `return_final_state` (fp32) and `cu_seqlens` (the shift restarts at each sequence). `install_import_shims()` registers `fla.ops.rwkv6.chunk_rwkv6` and `fused_recurrent_rwkv6` (FLA argument order `r, k, v, w, u`; `reverse=True` is not supported).
+
+```python
+y, final_state = ops.rwkv6(r, w, k, v, u, scale=1.0, return_final_state=True)
 ```
 
 ## Performance
