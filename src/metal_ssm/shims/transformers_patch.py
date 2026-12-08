@@ -58,8 +58,29 @@ def _make_shim_module(
     return mod
 
 
+_RWKV7_MODEL_NAMES = frozenset(
+    {"RWKV7Config", "RWKV7Model", "RWKV7ForCausalLM", "RWKV7PreTrainedModel"}
+)
+
+
+def _lazy_attr(module: str, names: frozenset[str]) -> Any:
+    """Module-level ``__getattr__`` resolving ``names`` from ``module`` on first use."""
+
+    def __getattr__(name: str) -> Any:
+        if name in names:
+            return getattr(importlib.import_module(module), name)
+        raise AttributeError(name)
+
+    return __getattr__
+
+
 def install_import_shims(*, overwrite: bool = False) -> dict[str, types.ModuleType]:
-    """Register ``causal_conv1d``, ``mamba_ssm``, and ``fla`` shims into ``sys.modules``."""
+    """Register ``causal_conv1d``, ``mamba_ssm``, and ``fla`` shims into ``sys.modules``.
+
+    Besides kernels, ``fla.models.rwkv7`` provides ``RWKV7Config``, ``RWKV7Model`` and
+    ``RWKV7ForCausalLM`` (``metal_ssm.models.rwkv7``), so the ``fla-hub`` RWKV-7
+    checkpoints load with ``trust_remote_code=True``.
+    """
     installed: dict[str, types.ModuleType] = {}
 
     # 1. causal_conv1d
@@ -177,12 +198,28 @@ def install_import_shims(*, overwrite: bool = False) -> dict[str, types.ModuleTy
                 "RMSNormGated": shim_mamba.RMSNormGated,
             },
         )
+        # ``fla.models.rwkv7`` (what the ``fla-hub/rwkv7-*`` remote code imports) is the
+        # PyTorch port in ``metal_ssm.models.rwkv7``, imported on first attribute access
+        # since it needs ``torch`` and ``transformers``.
+        rwkv7_model_mod = _make_shim_module(
+            "fla.models.rwkv7",
+            attrs={"__getattr__": _lazy_attr("metal_ssm.models.rwkv7", _RWKV7_MODEL_NAMES)},
+        )
+        fla_models_pkg = _make_shim_module(
+            "fla.models",
+            is_pkg=True,
+            attrs={
+                "rwkv7": rwkv7_model_mod,
+                "__getattr__": _lazy_attr("metal_ssm.models.rwkv7", _RWKV7_MODEL_NAMES),
+            },
+        )
         root_fla = _make_shim_module(
             "fla",
             is_pkg=True,
             attrs={
                 "ops": fla_ops_pkg,
                 "modules": fla_modules_pkg,
+                "models": fla_models_pkg,
                 "chunk_gated_delta_rule": shim_fla.chunk_gated_delta_rule,
                 "fused_recurrent_gated_delta_rule": shim_fla.fused_recurrent_gated_delta_rule,
             },
@@ -193,6 +230,8 @@ def install_import_shims(*, overwrite: bool = False) -> dict[str, types.ModuleTy
             ("fla.ops.gated_delta_rule", gdr_mod),
             ("fla.ops.rwkv6", rwkv6_mod),
             ("fla.modules", fla_modules_pkg),
+            ("fla.models", fla_models_pkg),
+            ("fla.models.rwkv7", rwkv7_model_mod),
         ):
             sys.modules[mod_name] = mod_obj
             _INSTALLED_SHIM_MODULES.add(mod_name)
@@ -672,7 +711,8 @@ def patch_transformers() -> TransformersPatchContext:
     """Patch HuggingFace ``transformers`` RWKV, Mamba models and Qwen3-Next to use the Metal kernels on MPS.
 
     Covers RWKV-4, the Hub RWKV-5 / RWKV-6 remote-code models (``trust_remote_code``,
-    whether loaded before or while the patch is active), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid and Qwen3-Next.
+    whether loaded before or while the patch is active), the ``fla-hub`` RWKV-7 models
+    (their ``fla.models.rwkv7`` import resolves to ``metal_ssm.models.rwkv7``), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid and Qwen3-Next.
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
     classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
     since that model binds its kernels when the layer is constructed.  Falcon-Mamba training
