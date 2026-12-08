@@ -23,6 +23,7 @@ from metal_ssm.reference.pure_ops import (
     ref_mamba2_ssd,
     ref_mamba2_step,
     ref_rmsnorm_gated,
+    ref_rwkv4,
     ref_rwkv7,
     ref_selective_scan,
     ref_selective_scan_step,
@@ -2698,6 +2699,88 @@ def rwkv5(
     )
 
 
+def rwkv4(
+    time_decay: Any,
+    time_first: Any,
+    k: Any,
+    v: Any,
+    *,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """RWKV-4 WKV (time-mixing) recurrence, as in Hugging Face ``transformers`` ``Rwkv``.
+
+    Per channel ``c``, with ``w = -exp(time_decay[c])`` and ``u = time_first[c]``::
+
+        y_t = (A_{t-1} + e^{u + k_t} v_t) / (B_{t-1} + e^{u + k_t})
+        A_t = e^w A_{t-1} + e^{k_t} v_t,    B_t = e^w B_{t-1} + e^{k_t}
+
+    ``k`` and ``v`` are ``(Bt, T, C)`` of one dtype (the output's); ``time_decay`` and
+    ``time_first`` are ``(C,)`` of any float dtype.  The state is fp32 ``(Bt, 3, C)``
+    with rows ``(num, den, max)`` (``A = num * e^max``, ``B = den * e^max``), the
+    numerically stable form ``transformers`` caches; the returned final state uses the
+    same form.  Gradients flow to ``time_decay``, ``time_first``, ``k`` and ``v``, not
+    into ``initial_state`` (as with the RWKV-4 CUDA kernel).
+    """
+    op = "rwkv4"
+    if k is None or v is None:
+        raise UnsupportedConfigurationError(
+            "rwkv4 requires valid tensor arguments.", op=op, reason="none_input"
+        )
+    fw = _detect_framework(k, name="k")
+    io_dt = _validate_io_tensor(k, name="k", framework=fw, op_name=op)
+    _validate_io_tensor(v, name="v", framework=fw, op_name=op, expected_dtype=io_dt)
+    if int(k.ndim) != 3 or _shape(v) != _shape(k):
+        raise InvalidInputLayoutError(
+            f"rwkv4 expects k and v of one shape (Bt, T, C), got {_shape(k)} and {_shape(v)}.",
+            name="v",
+            shape=_shape(v),
+        )
+    batch, _seq_len, channels = _shape(k)
+    for name, t in (("time_decay", time_decay), ("time_first", time_first)):
+        if t is None:
+            raise InvalidInputLayoutError(f"rwkv4 requires {name}.", name=name)
+        _check_param(t, name=name, framework=fw, shape=(channels,))
+    _check_param(initial_state, name="initial_state", framework=fw, shape=(batch, 3, channels))
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled(op, cfg):
+        record_dispatch(
+            op_name=op,
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_rwkv4(
+            time_decay,
+            time_first,
+            k,
+            v,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name=op)
+        return res
+
+    backend = importlib.import_module(
+        "metal_ssm.mlx_backend" if fw == "mlx" else "metal_ssm.torch_backend"
+    )
+    impl = backend.mlx_rwkv4 if fw == "mlx" else backend.torch_rwkv4
+    return impl(
+        time_decay,
+        time_first,
+        k,
+        v,
+        initial_state=initial_state,
+        return_final_state=return_final_state,
+    )
+
+
 __all__ = [
     "ActivationMode",
     "causal_conv1d",
@@ -2709,6 +2792,7 @@ __all__ = [
     "mamba2_ssd",
     "mamba2_step",
     "rmsnorm_gated",
+    "rwkv4",
     "rwkv5",
     "rwkv6",
     "rwkv7",

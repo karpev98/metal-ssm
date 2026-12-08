@@ -59,6 +59,7 @@ _DEFAULT_SHADER_FILES: dict[str, str] = {
     "gated_deltanet_step": "gated_deltanet.metal",
     "gated_deltanet_quant_step": "gated_deltanet.metal",
     "varlen_tile_map": "varlen_tile_map.metal",
+    "rwkv4": "rwkv4.metal",
     "rwkv7": "rwkv7.metal",
     "selective_scan": "selective_scan.metal",
 }
@@ -103,6 +104,8 @@ _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
     ("gated_deltanet_quant_step", "quant_step"): "deltanet_quant_decode_step",
     ("gated_deltanet", "bwd"): "deltanet_recompute_bwd",
     ("varlen_tile_map", "fwd"): "build_varlen_tile_map",
+    ("rwkv4", "fwd"): "rwkv4_fwd",
+    ("rwkv4", "bwd"): "rwkv4_bwd",
     ("rwkv7", "fwd"): "rwkv7_fwd",
     ("rwkv7", "bwd"): "rwkv7_bwd",
     ("selective_scan", "fwd"): "selective_scan_fwd",

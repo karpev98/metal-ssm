@@ -33,6 +33,18 @@ _SSM = {
 _ATTN = {"num_attention_heads": 4, "num_key_value_heads": 2}
 
 
+def _rwkv() -> Any:
+    cfg = transformers.RwkvConfig(
+        vocab_size=512,
+        hidden_size=256,
+        num_hidden_layers=2,
+        attention_hidden_size=256,
+        intermediate_size=512,
+        context_length=256,
+    )
+    return transformers.RwkvForCausalLM(cfg)
+
+
 def _mamba() -> Any:
     cfg = transformers.MambaConfig(
         vocab_size=512, hidden_size=256, state_size=16, num_hidden_layers=2, expand=2
@@ -148,6 +160,8 @@ def _qwen3_next() -> Any:
 
 
 # name -> (builder, prefill ops, decode ops)
+# RWKV-4 decodes through the same op (one token), so its decode step has no "step" pass.
+_RWKV4_OPS: tuple[set[str], set[str]] = ({"rwkv4"}, set())
 _MAMBA1_OPS = ({"causal_conv1d", "selective_scan"}, {"causal_conv1d_update", "selective_scan"})
 _MAMBA2_OPS = ({"causal_conv1d", "mamba2_ssd"}, {"causal_conv1d_update", "mamba2_step"})
 _DELTANET_OPS = (
@@ -155,6 +169,7 @@ _DELTANET_OPS = (
     {"causal_conv1d_update", "gated_deltanet_step"},
 )
 _MODELS: dict[str, tuple[Callable[[], Any], tuple[set[str], set[str]]]] = {
+    "rwkv": (_rwkv, _RWKV4_OPS),
     "mamba": (_mamba, _MAMBA1_OPS),
     "falcon_mamba": (_falcon_mamba, _MAMBA1_OPS),
     "jamba": (_jamba, _MAMBA1_OPS),
@@ -254,3 +269,90 @@ def test_model_built_while_patched(name: str) -> None:
             logits = model(torch.randint(0, 512, (1, 64), device="mps")).logits
         assert prefill_ops <= _ops(decode=False)
     assert bool(torch.isfinite(logits).all())
+
+
+# Hub RWKV-5 / RWKV-6 models run remote code; pin the reviewed revisions. Only the Python
+# files and config are fetched (no weights); the test skips when the Hub is unreachable.
+_REMOTE_RWKV = {
+    "rwkv5": ("RWKV/v5-Eagle-7B-HF", "bb01ae9434eb9f4934c1ebe486eb7d3e25883d72"),
+    "rwkv6": ("RWKV/v6-Finch-1B6-HF", "ba89236d95b2be90e20dcb4779271403e8b1d745"),
+}
+
+
+def _remote_rwkv_dir(name: str) -> str:
+    hub = pytest.importorskip("huggingface_hub")
+    repo, revision = _REMOTE_RWKV[name]
+    try:
+        return str(
+            hub.snapshot_download(repo, revision=revision, allow_patterns=["*.py", "config.json"])
+        )
+    except Exception as exc:  # noqa: BLE001 - offline, rate-limited, ...
+        pytest.skip(f"cannot fetch {repo}: {exc}")
+
+
+@pytest.mark.parametrize("name", list(_REMOTE_RWKV))
+def test_remote_code_rwkv_models(name: str) -> None:
+    """Load the Hub RWKV-5 / RWKV-6 remote code while patched (it needs the compatibility
+    fixes to load and generate on current ``transformers``); compare with its PyTorch path.
+    """
+    import torch
+
+    path = _remote_rwkv_dir(name)
+    small = {
+        "hidden_size": 256,
+        "attention_hidden_size": 256,
+        "num_hidden_layers": 2,
+        "vocab_size": 512,
+        "head_size": 64,
+        "context_length": 256,
+    }
+    if name == "rwkv6":  # RWKV-5's config uses this field for the head size
+        small["num_attention_heads"] = 4
+    ids = torch.randint(0, 512, (2, 80), device="mps")
+    with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+        cfg = transformers.AutoConfig.from_pretrained(path, trust_remote_code=True)
+        cfg.update(small)
+        torch.manual_seed(0)
+        model = transformers.AutoModelForCausalLM.from_config(cfg, trust_remote_code=True)
+        with torch.no_grad():
+            for pname, p in model.named_parameters():
+                if pname.endswith("attention.time_decay") and name == "rwkv6":
+                    # upstream _init_weights leaves (H, S); the forward needs (1, 1, C)
+                    p.data = torch.randn(1, 1, 256) * 0.5
+                elif "time_" in pname and "_w1" not in pname and "_w2" not in pname:
+                    p.copy_(torch.randn_like(p) * 0.5)
+        model = model.to("mps").eval()
+
+        metal_ssm.reset_dispatch_telemetry()
+        with torch.no_grad():
+            out = model(ids).logits
+            pre = model(ids[:, :-1], use_cache=True)
+            step = model(ids[:, -1:], state=pre.state, use_cache=True).logits
+            gen = model.generate(ids, max_new_tokens=3, do_sample=False, pad_token_id=0)
+        assert {"rwkv7"} <= _ops(decode=False), metal_ssm.get_dispatch_telemetry()
+        assert gen.shape == (2, 83)
+
+        model.train()
+        grads = []
+        for disabled in ((), ("rwkv7",)):  # Metal, then the fp32 reference ops
+            model.zero_grad()
+            with override_config(disabled_ops=disabled):
+                model(ids, labels=ids).loss.backward()
+            grads.append(
+                {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+            )
+        model.eval()
+
+    with torch.no_grad():  # unpatched: the remote code's own PyTorch fallback
+        ref = model(ids).logits
+        pre_ref = model(ids[:, :-1], use_cache=True)
+        step_ref = model(ids[:, -1:], state=pre_ref.state, use_cache=True).logits
+    assert _rel(out, ref) < 1e-4
+    assert _rel(step, step_ref) < 1e-4
+    # The remote fallback updates its state under no_grad, so training is compared with the
+    # reference ops instead: the decay parameters get gradients only on these paths.
+    metal, refg = grads
+    assert any("time_decay" in n for n in refg)
+    scale = max(float(g.abs().max()) for g in refg.values())
+    for n, g in refg.items():
+        assert float((metal[n] - g).abs().max()) <= 1e-4 * scale, n

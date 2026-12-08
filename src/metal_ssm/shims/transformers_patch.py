@@ -240,6 +240,159 @@ _DELTANET_INSTANCE_KERNELS: dict[str, Any] = {
 }
 
 
+def _make_rwkv4_attention(orig: Any) -> Any:
+    """``rwkv_linear_attention`` of ``transformers`` RWKV-4 routed to ``ops.rwkv4`` on MPS.
+
+    ``state`` is the per-layer tuple ``(num, den, max)`` of ``(B, C)`` fp32 tensors.
+    """
+
+    @functools.wraps(orig)
+    def _rwkv_linear_attention(
+        time_decay: Any,
+        time_first: Any,
+        key: Any,
+        value: Any,
+        state: Any = None,
+        return_state: bool = False,
+    ) -> Any:
+        if not _is_mps_tensor(key):
+            return orig(time_decay, time_first, key, value, state=state, return_state=return_state)
+        import torch
+
+        ops = importlib.import_module("metal_ssm.ops")
+        want_state = return_state or state is not None
+        init = torch.stack([s.float() for s in state], 1) if state is not None else None
+        res = ops.rwkv4(
+            time_decay,
+            time_first,
+            key,
+            value.to(key.dtype),
+            initial_state=init,
+            return_final_state=want_state,
+        )
+        if not want_state:
+            return res, None
+        out, final = res
+        return out, [final[:, 0], final[:, 1], final[:, 2]]
+
+    return _rwkv_linear_attention
+
+
+def _make_rwkv6_remote_attention(orig: Any) -> Any:
+    """``rwkv6_linear_attention`` of the Hub RWKV-6 (Finch) remote code, on ``ops.rwkv6``.
+
+    The remote fallback computes in fp32 and keeps the state ``(B, H, K, V)``; so does
+    this. Unlike that fallback, gradients flow through the recurrent state.
+    """
+
+    @functools.wraps(orig)
+    def _rwkv6_linear_attention(
+        training: Any,
+        receptance: Any,
+        key: Any,
+        value: Any,
+        time_decay: Any,
+        time_first: Any,
+        state: Any,
+    ) -> Any:
+        if not _is_mps_tensor(key):
+            return orig(training, receptance, key, value, time_decay, time_first, state)
+        import torch
+
+        ops = importlib.import_module("metal_ssm.ops")
+        batch, seq_len, _ = receptance.shape
+        heads, head_size = time_first.shape
+
+        def _heads(t: Any) -> Any:
+            return t.float().reshape(batch, seq_len, heads, head_size)
+
+        out, final = ops.rwkv6(
+            _heads(receptance),
+            -torch.exp(_heads(time_decay)),
+            _heads(key),
+            _heads(value),
+            time_first.float(),
+            scale=1.0,
+            initial_state=state.float().clone() if state is not None else None,
+            return_final_state=True,
+        )
+        return out, (final if state is not None else None)
+
+    return _rwkv6_linear_attention
+
+
+def _make_rwkv5_remote_attention(orig: Any) -> Any:
+    """``rwkv_linear_attention`` of the Hub RWKV-5 (Eagle) remote code, on ``ops.rwkv5``.
+
+    That function also applies the per-head GroupNorm, the gate and the output projection;
+    they are reproduced here as the remote fallback computes them.
+    """
+
+    @functools.wraps(orig)
+    def _rwkv5_linear_attention(
+        B: int,
+        H: int,
+        S: int,
+        T: int,
+        n_head: int,
+        hidden: Any,
+        time_decay: Any,
+        time_first: Any,
+        receptance: Any,
+        key: Any,
+        value: Any,
+        gate: Any,
+        lxw: Any,
+        lxb: Any,
+        ow: Any,
+        state: Any,
+    ) -> Any:
+        if not _is_mps_tensor(key):
+            return orig(
+                B, H, S, T, n_head, hidden, time_decay, time_first, receptance, key, value,
+                gate, lxw, lxb, ow, state,
+            )  # fmt: skip
+        import torch
+        import torch.nn.functional as F
+
+        ops = importlib.import_module("metal_ssm.ops")
+
+        def _heads(t: Any) -> Any:
+            return t.float().reshape(B, T, H, S)
+
+        out, final = ops.rwkv5(
+            _heads(receptance),
+            -torch.exp(time_decay.float().reshape(H, S)),
+            _heads(key),
+            _heads(value),
+            time_first.float().reshape(H, S),
+            scale=1.0,
+            initial_state=state.float().clone() if state is not None else None,
+            return_final_state=True,
+        )
+        out = out.reshape(B * T, H * S)
+        out = F.group_norm(out, num_groups=H, weight=lxw.float(), bias=lxb.float())
+        out = out.reshape(B, T, H * S).to(dtype=hidden.dtype) * gate
+        return out @ ow, (final if state is not None else None)
+
+    return _rwkv5_linear_attention
+
+
+# Hub remote-code modules (``trust_remote_code``), recognised by their PyTorch fallback:
+# (marker attribute, function to replace, wrapper).
+_REMOTE_CODE_FUNCTIONS: tuple[tuple[str, str, Any], ...] = (
+    ("rwkv6_linear_attention_cpu", "rwkv6_linear_attention", _make_rwkv6_remote_attention),
+    ("rwkv_linear_attention_v5_cpu", "rwkv_linear_attention", _make_rwkv5_remote_attention),
+)
+
+_REMOTE_RWKV_FILES = frozenset({"modeling_rwkv5.py", "modeling_rwkv6.py"})
+
+# Modules whose recurrence is a module-level function: (module, function name, wrapper).
+_TARGET_MODULE_FUNCTIONS: tuple[tuple[str, str, Any], ...] = (
+    ("transformers.models.rwkv.modeling_rwkv", "rwkv_linear_attention", _make_rwkv4_attention),
+)
+
+
 class _CudaProxy:
     """``torch.cuda`` whose ``device(...)`` context is a no-op for non-CUDA devices."""
 
@@ -330,12 +483,86 @@ class TransformersPatchContext:
     def __init__(self) -> None:
         self._saved_module_attrs: list[tuple[types.ModuleType, str, Any]] = []
         self._saved_class_forwards: list[tuple[type[Any], Any]] = []
+        self._patched_remote: set[int] = set()
         self._active: bool = False
         self._apply()
 
     @property
     def active(self) -> bool:
         return self._active
+
+    def _patch_remote_module(self, mod: Any) -> None:
+        if not isinstance(mod, types.ModuleType) or id(mod) in self._patched_remote:
+            return
+        for marker, fn_name, make in _REMOTE_CODE_FUNCTIONS:
+            orig_fn = mod.__dict__.get(fn_name)
+            if marker in mod.__dict__ and orig_fn is not None:
+                self._set_mod_attr(mod, fn_name, make(orig_fn))
+                self._patched_remote.add(id(mod))
+                self._fix_remote_rwkv_classes(mod)
+
+    def _fix_remote_rwkv_classes(self, mod: types.ModuleType) -> None:
+        """Let the Hub RWKV-5/6 classes (written for ``transformers`` 4.34) load and generate.
+
+        Their ``_keep_in_fp32_modules`` names ``time_first``, which recent ``transformers``
+        rejects since the parameter is ``time_faaaa``; and their causal-LM classes predate
+        ``GenerationMixin`` becoming opt-in.  Both are restored by ``unpatch()``.
+        """
+        try:
+            from transformers import GenerationMixin
+        except ImportError:  # pragma: no cover
+            return
+        for obj in list(mod.__dict__.values()):
+            if not isinstance(obj, type) or obj.__module__ != mod.__name__:
+                continue
+            keep = obj.__dict__.get("_keep_in_fp32_modules")
+            if isinstance(keep, list) and "time_first" in keep:
+                fixed = ["time_faaaa" if n == "time_first" else n for n in keep]
+                self._set_mod_attr(obj, "_keep_in_fp32_modules", fixed)  # type: ignore[arg-type]
+            if obj.__name__.endswith("ForCausalLM") and not issubclass(obj, GenerationMixin):
+                bases = (*obj.__bases__, GenerationMixin)
+                self._set_mod_attr(obj, "__bases__", bases)  # type: ignore[arg-type]
+
+    def _hook_remote_code(self) -> None:
+        """Patch remote-code modules already imported, and those loaded while active."""
+        for name, mod in list(sys.modules.items()):
+            if name.startswith("transformers_modules."):
+                self._patch_remote_module(mod)
+        try:
+            dmu = importlib.import_module("transformers.dynamic_module_utils")
+        except ImportError:
+            return
+        orig_get = getattr(dmu, "get_class_in_module", None)
+        if orig_get is None:
+            return
+
+        @functools.wraps(orig_get)
+        def _get_class_in_module(*args: Any, **kwargs: Any) -> Any:
+            cls = orig_get(*args, **kwargs)
+            if self._active:
+                self._patch_remote_module(sys.modules.get(getattr(cls, "__module__", "")))
+            return cls
+
+        self._set_mod_attr(dmu, "get_class_in_module", _get_class_in_module)
+
+        orig_check = getattr(dmu, "check_imports", None)
+        get_relative = getattr(dmu, "get_relative_imports", None)
+        if orig_check is None or get_relative is None:
+            return
+
+        # The Hub RWKV-5/6 files import ``bitsandbytes`` only for their 4-bit rescale path.
+        @functools.wraps(orig_check)
+        def _check_imports(filename: Any) -> Any:
+            try:
+                return orig_check(filename)
+            except ImportError as exc:
+                name = str(filename).rsplit("/", 1)[-1]
+                only_bnb = "environment: bitsandbytes." in str(exc)
+                if self._active and only_bnb and name in _REMOTE_RWKV_FILES:
+                    return get_relative(filename)
+                raise
+
+        self._set_mod_attr(dmu, "check_imports", _check_imports)
 
     def _set_mod_attr(self, mod: types.ModuleType, attr: str, value: Any) -> None:
         prev = getattr(mod, attr, _SENTINEL)
@@ -395,7 +622,17 @@ class TransformersPatchContext:
                 else:
                     mixer_cls.forward = _make_mamba_mixer_mps_forward(orig_fwd)
 
+        for mod_path, fn_name, make in _TARGET_MODULE_FUNCTIONS:
+            try:
+                mod = importlib.import_module(mod_path)
+            except ImportError:
+                continue
+            orig_fn = getattr(mod, fn_name, None)
+            if orig_fn is not None:
+                self._set_mod_attr(mod, fn_name, make(orig_fn))
+
         self._active = True
+        self._hook_remote_code()
         _ACTIVE_PATCHES.append(self)
 
     def unpatch(self) -> None:
@@ -412,6 +649,7 @@ class TransformersPatchContext:
             else:
                 setattr(mod, attr, prev)
         self._saved_module_attrs.clear()
+        self._patched_remote.clear()
 
         self._active = False
         if self in _ACTIVE_PATCHES:
@@ -431,9 +669,10 @@ class TransformersPatchContext:
 
 
 def patch_transformers() -> TransformersPatchContext:
-    """Patch HuggingFace ``transformers`` Mamba models and Qwen3-Next to use the Metal kernels on MPS.
+    """Patch HuggingFace ``transformers`` RWKV, Mamba models and Qwen3-Next to use the Metal kernels on MPS.
 
-    Covers Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid and Qwen3-Next.
+    Covers RWKV-4, the Hub RWKV-5 / RWKV-6 remote-code models (``trust_remote_code``,
+    whether loaded before or while the patch is active), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid and Qwen3-Next.
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
     classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
     since that model binds its kernels when the layer is constructed.  Falcon-Mamba training

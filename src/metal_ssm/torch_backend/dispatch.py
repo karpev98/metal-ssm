@@ -5159,6 +5159,241 @@ def torch_selective_scan_step(
     return y, new_state
 
 
+# =============================================================================
+# RWKV-4 WKV (one thread per (batch, channel), sequential in time)
+# =============================================================================
+
+_RK4_CHUNK = 16
+_RK4_THREADS = 256
+_RK4_HAS_STATE = 1
+_RK4_SAVE_CKPT = 2
+
+
+def _torch_rk4_setup(k: torch.Tensor, pass_kind: str) -> tuple[Any, bool]:
+    cfg = get_config()
+    io_dtype = _torch_dtype_to_io_name(k.dtype, "rwkv4")
+    requested_tier, effective_tier = resolve_tier("torch", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+    lib, cache_hit = _get_torch_shader(
+        "rwkv4",
+        pass_kind,
+        "rwkv4.metal",
+        f"rwkv4_{pass_kind}",
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+    )
+    record_dispatch(
+        op_name="rwkv4",
+        pass_kind=pass_kind,
+        framework="torch",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="metal",
+        cache_hit=cache_hit,
+    )
+    return lib, bitcast_bf16
+
+
+def _rk4_grid(channels: int, batch: int) -> dict[str, tuple[int, int, int]]:
+    return {
+        "threads": (channels, batch, 1),
+        "group_size": (min(_RK4_THREADS, channels), 1, 1),
+    }
+
+
+def _run_torch_rk4_fwd(
+    time_decay: torch.Tensor,
+    time_first: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    *,
+    save_ckpt: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, seq_len, channels = (int(s) for s in k.shape)
+    device = k.device
+    n_chunks = _ceil_div(seq_len, _RK4_CHUNK)
+    lib, bitcast_bf16 = _torch_rk4_setup(k, "fwd")
+    k_io, v_io = (
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True) for t in (k, v)
+    )
+    y_k = _alloc_kernel_io(
+        (batch, seq_len, channels), orig_dtype=k.dtype, bitcast_bf16=bitcast_bf16, device=device
+    )
+    final_state = torch.empty((batch, 3, channels), dtype=torch.float32, device=device)
+    ckpt = (
+        torch.empty((batch, n_chunks, 3, channels), dtype=torch.float32, device=device)
+        if save_ckpt
+        else torch.empty((1,), dtype=torch.float32, device=device)
+    )
+    flags = (_RK4_HAS_STATE if initial_state is not None else 0) | (
+        _RK4_SAVE_CKPT if save_ckpt else 0
+    )
+    params = _make_params_tensor([batch, seq_len, channels, flags, n_chunks], device=device)
+    if batch * channels > 0:
+        lib.rwkv4_fwd(
+            k_io,
+            v_io,
+            time_decay.to(torch.float32).contiguous(),
+            time_first.to(torch.float32).contiguous(),
+            _f32_or_dummy(initial_state, device),
+            params,
+            y_k,
+            final_state,
+            ckpt,
+            **_rk4_grid(channels, batch),
+        )
+    y = _from_kernel_io(y_k, orig_dtype=k.dtype, bitcast_bf16=bitcast_bf16)
+    return y, final_state, ckpt
+
+
+def _run_torch_rk4_bwd(
+    time_decay: torch.Tensor,
+    time_first: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dy: torch.Tensor,
+    ckpt: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns fp32 (d_time_decay, d_time_first, dk, dv)."""
+    batch, seq_len, channels = (int(s) for s in k.shape)
+    device = k.device
+    n_chunks = _ceil_div(seq_len, _RK4_CHUNK)
+    lib, bitcast_bf16 = _torch_rk4_setup(k, "bwd")
+    k_io, v_io, dy_io = (
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        for t in (k, v, dy.to(k.dtype))
+    )
+    f32 = torch.float32
+    dk = torch.empty((batch, seq_len, channels), dtype=f32, device=device)
+    dv = torch.empty_like(dk)
+    dtd = torch.zeros((batch, channels), dtype=f32, device=device)
+    dtf = torch.zeros_like(dtd)
+    params = _make_params_tensor([batch, seq_len, channels, 0, n_chunks], device=device)
+    if batch * channels > 0 and seq_len > 0:
+        lib.rwkv4_bwd(
+            k_io,
+            v_io,
+            dy_io,
+            time_decay.to(f32).contiguous(),
+            time_first.to(f32).contiguous(),
+            ckpt,
+            params,
+            dk,
+            dv,
+            dtd,
+            dtf,
+            **_rk4_grid(channels, batch),
+        )
+    else:
+        dk.zero_()
+        dv.zero_()
+    return dtd.sum(0), dtf.sum(0), dk, dv
+
+
+def _rk4_fwd_impl(
+    time_decay: torch.Tensor,
+    time_first: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    save_ckpt: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _run_torch_rk4_fwd(time_decay, time_first, k, v, initial_state, save_ckpt=save_ckpt)
+
+
+def _rk4_fwd_fake(
+    time_decay: torch.Tensor,
+    time_first: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    save_ckpt: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del time_decay, time_first, v, initial_state
+    batch, seq_len, channels = (int(s) for s in k.shape)
+    ckpt_shape = (batch, _ceil_div(seq_len, _RK4_CHUNK), 3, channels) if save_ckpt else (1,)
+    return (
+        torch.empty_like(k),
+        torch.empty((batch, 3, channels), dtype=torch.float32, device=k.device),
+        torch.empty(ckpt_shape, dtype=torch.float32, device=k.device),
+    )
+
+
+_rk4_fwd_op: Any = torch.library.custom_op("metal_ssm::_rwkv4_fwd", mutates_args=())(_rk4_fwd_impl)
+_rk4_fwd_op.register_fake(_rk4_fwd_fake)
+
+
+def _rk4_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    time_decay, time_first, k, v, initial_state, save_ckpt = inputs
+    ctx.save_for_backward(time_decay, time_first, k, v, initial_state, output[2])
+    ctx.has_ckpt = bool(save_ckpt)
+
+
+def _rk4_autograd_bwd_impl(
+    ctx: Any,
+    grad_y: torch.Tensor | None,
+    grad_final: torch.Tensor | None,
+    grad_ckpt: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, ...]:
+    del grad_final, grad_ckpt
+    time_decay, time_first, k, v, initial_state, ckpt = ctx.saved_tensors
+    dy = grad_y if grad_y is not None else torch.zeros_like(k)
+    if not ctx.has_ckpt:
+        _y, _fin, ckpt = _run_torch_rk4_fwd(
+            time_decay, time_first, k, v, initial_state, save_ckpt=True
+        )
+    dtd, dtf, dk, dv = _run_torch_rk4_bwd(time_decay, time_first, k, v, dy, ckpt)
+    return (
+        dtd.to(time_decay.dtype),
+        dtf.to(time_first.dtype),
+        dk.to(k.dtype),
+        dv.to(v.dtype),
+        None,
+        None,
+    )
+
+
+def _rk4_autograd_bwd(
+    ctx: Any,
+    grad_y: torch.Tensor | None,
+    grad_final: torch.Tensor | None,
+    grad_ckpt: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, ...]:
+    with _trace_cpp_autograd_thread():
+        return _rk4_autograd_bwd_impl(ctx, grad_y, grad_final, grad_ckpt)
+
+
+_rk4_fwd_op.register_autograd(_rk4_autograd_bwd, setup_context=_rk4_setup_ctx)
+
+
+def torch_rwkv4(
+    time_decay: torch.Tensor,
+    time_first: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    initial_state: torch.Tensor | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Dispatch the RWKV-4 WKV recurrence on PyTorch MPS."""
+    for name, t in (("time_decay", time_decay), ("time_first", time_first), ("k", k), ("v", v)):
+        _ensure_mps_tensor(t, name)
+    if initial_state is not None:
+        _ensure_mps_tensor(initial_state, "initial_state")
+    save_ckpt = torch.is_grad_enabled() and any(
+        t.requires_grad for t in (time_decay, time_first, k, v)
+    )
+    state = initial_state.to(torch.float32).contiguous() if initial_state is not None else None
+    y, final_state, _ckpt = cast(
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        _rk4_fwd_op(time_decay, time_first, k, v, state, save_ckpt),
+    )
+    if get_config().check_faults:
+        _check_torch_finite((y, final_state), "rwkv4")
+    return (y, final_state) if return_final_state else y
+
+
 __all__ = [
     "torch_causal_conv1d",
     "torch_causal_conv1d_update",
@@ -5169,6 +5404,7 @@ __all__ = [
     "torch_mamba2_ssd",
     "torch_mamba2_step",
     "torch_rmsnorm_gated",
+    "torch_rwkv4",
     "torch_rwkv7",
     "torch_selective_scan",
     "torch_selective_scan_step",

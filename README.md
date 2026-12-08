@@ -1,6 +1,6 @@
 # metal-ssm
 
-Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, Mamba-2, Gated DeltaNet, RWKV-7 and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`).
+Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, Mamba-2, Gated DeltaNet, RWKV-4 to RWKV-7 and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`).
 
 - **Training and inference:** forward, backward, and single-token decode steps.
 - **Variable-length batches:** packed sequences via `cu_seqlens`, with per-sequence initial and final states.
@@ -76,7 +76,7 @@ mx.eval(y)
 
 ## Hugging Face models
 
-`patch_transformers()` routes the Mamba, Mamba-2 and Gated DeltaNet layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code:
+`patch_transformers()` routes the RWKV, Mamba, Mamba-2 and Gated DeltaNet layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code:
 
 ```python
 import torch
@@ -95,6 +95,9 @@ print(tokenizer.decode(out[0]))
 
 | Architecture | Examples | Layers on Metal |
 | :--- | :--- | :--- |
+| `Rwkv` | RWKV-4 (Raven, Pile) | WKV, decode step |
+| Hub remote code `Rwkv5` | `RWKV/v5-Eagle-7B-HF` | WKV with bonus, decode step |
+| Hub remote code `Rwkv6` | `RWKV/v6-Finch-*-HF` | WKV with bonus, decode step |
 | `Mamba` | Mamba | conv, selective scan, decode step |
 | `FalconMamba` | Falcon-Mamba | conv, selective scan, decode step |
 | `Jamba` | Jamba | conv, selective scan, decode step |
@@ -108,6 +111,18 @@ print(tokenizer.decode(out[0]))
 
 Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path, using small random-weight configs (`tests/test_transformers_models.py`, `transformers` 4.57). For Falcon-Mamba training, the patch follows the model's own forward, which RMS-normalizes `time_step` before `dt_proj`. The upstream fused CUDA training kernel normalizes `delta` after `dt_proj` instead, so a patched training step matches the model's PyTorch path but not a CUDA one. RWKV-7 models, which load through `fla`, are not hooked up yet: call `ops.rwkv7` directly.
 
+The RWKV-5 and RWKV-6 checkpoints on the Hub ship their own modeling code (`trust_remote_code=True`). The patch hooks it whether the model was loaded before or while the patch is active. These files were written for `transformers` 4.34, and current versions refuse to load them (an import check for `bitsandbytes`, a `time_first` entry in `_keep_in_fp32_modules`, and no `generate`). If you load the model *while* the patch is active, the patch fixes all three for those classes until `unpatch()`:
+
+```python
+with metal_ssm.patch_transformers():
+    model = AutoModelForCausalLM.from_pretrained(
+        "RWKV/v6-Finch-1B6-HF", trust_remote_code=True, dtype=torch.bfloat16
+    ).to("mps")
+    out = model.generate(**inputs, max_new_tokens=32)
+```
+
+Their PyTorch fallback updates the recurrent state under `no_grad`, so training without the patch gives the decay parameters no gradient at all. With the patch, gradients flow through the full recurrence; the tests compare them with the fp32 reference ops. Their CUDA paths need packages that don't run on macOS (`flash-rwkv` for `RWKV/rwkv-5-world-*`, which therefore can't be loaded; `fla` with Triton for RWKV-6), and the tests pin the reviewed revisions of the two repos above.
+
 `install_import_shims()` alone registers drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules for other code that imports those packages.
 
 ## Operators
@@ -118,6 +133,7 @@ Prefill, cached decoding and training (backward) all go through the kernels. The
 | `rmsnorm_gated` | Group RMSNorm with optional SiLU gate | yes | — | — |
 | `mamba2_ssd`, `mamba2_step` | Mamba-2 SSD | yes | `mamba2_step` | yes |
 | `gated_deltanet`, `gated_deltanet_step` | Gated DeltaNet | yes | `gated_deltanet_step` | yes |
+| `rwkv4` | RWKV-4 WKV (`transformers` `Rwkv` state format) | yes | single-token calls | — |
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |
 | `selective_scan`, `selective_scan_step` | Mamba-1 selective scan (S6), `d_state <= 16` | yes | `selective_scan_step` | — |
 | `rwkv6`, `rwkv5` | RWKV-6 / RWKV-5 linear attention with bonus (runs on the `rwkv7` kernels) | yes | — | yes |
@@ -138,6 +154,21 @@ Chunked Mamba-2 structured state space duality over `(B, L, H, P)` inputs: prefi
 ### `gated_deltanet` / `gated_deltanet_step`
 
 Chunked Gated DeltaNet over head-last inputs, with fp32 WY (Householder) triangular solves, optional in-kernel q/k L2 normalization, a recomputing backward and a single-step decode.
+
+### `rwkv4`
+
+RWKV-4 WKV recurrence per channel, with `w = -exp(time_decay)` and `u = time_first`:
+
+```text
+y_t = (A_{t-1} + e^{u + k_t} v_t) / (B_{t-1} + e^{u + k_t})
+A_t = e^w A_{t-1} + e^{k_t} v_t,    B_t = e^w B_{t-1} + e^{k_t}
+```
+
+`k, v` have shape `(B, T, C)`; `time_decay, time_first` have shape `(C,)`. The state is fp32 `(B, 3, C)` with rows `(num, den, max)`, the overflow-safe form `transformers` caches (`A = num * e^max`), so cached states pass through unchanged. One thread per (batch, channel) runs the recurrence in time; the backward replays 16-token chunks from checkpoints and keeps its adjoints in the same scaled form, so keys far outside the fp32 `exp` range stay finite. Gradients flow to `time_decay`, `time_first`, `k` and `v`, not into `initial_state` (as with the CUDA kernel).
+
+```python
+y, state = ops.rwkv4(time_decay, time_first, k, v, initial_state=state, return_final_state=True)
+```
 
 ### `rwkv7`
 
@@ -257,6 +288,16 @@ bf16, batch 1, `d_state` 16, forward / forward+backward. The last column is the 
 | 5120, 2K | 1.9 / 10 ms | 7.3 / 69 ms | 163 / 235 ms |
 | 5120, 8K | 4.5 / 29 ms | 26 / 264 ms | — |
 
+### RWKV-4 WKV (PyTorch)
+
+bf16, forward / forward+backward. The last column is the per-token PyTorch loop `transformers` runs without its CUDA kernel (forward):
+
+| Batch, tokens, channels | M5 Max | M1 Pro | PyTorch loop (M5 Max / M1 Pro) |
+| :--- | ---: | ---: | ---: |
+| 8, 1K, 2048 | 0.7 / 3.5 ms | 2.8 / 13 ms | 100 / 154 ms |
+| 8, 1K, 4096 | 1.2 / 6.6 ms | 5.3 / 26 ms | 115 / 191 ms |
+| 1, 4K, 4096 | 2.2 / 12 ms | 6.2 / 21 ms | — |
+
 ### Capping memory with `METAL_SSM_CHUNK_BLOCK_MB`
 
 The chunk-parallel `mamba2_ssd` and `gated_deltanet` paths keep the fp32 intermediates of the whole sequence alive by default. A cap processes the chunks in blocks instead, with the same results, trading speed for memory. M5, 32K tokens (Mamba-2: 32 heads, `head_dim` 64, `d_state` 128; DeltaNet: 16 value heads, K = V = 128; varlen: 16 sequences):
@@ -304,7 +345,7 @@ with metal_ssm.override_config(fp32_matmul_precision="high", chunk_block_mb=1024
 
 | Variable | Values | Effect |
 | :--- | :--- | :--- |
-| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv7`, `selective_scan` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
+| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv4`, `rwkv7`, `selective_scan` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
 | `METAL_SSM_FORCE_TIER` | `TIER_M1` (`M1`), `TIER_M2_M4` (`M2_M4`), `TIER_M5` (`M5`) | Use an equal or lower hardware tier; raises `UnsupportedConfigurationError` above the host GPU. |
 | `METAL_SSM_FP32_MATMUL_PRECISION` | `highest` (default), `high` | MLX, fp32 inputs on GPUs with TF32 (M5): `highest` keeps full fp32 accuracy (3×TF32 matmuls, full-fp32 tensor ops); `high` uses one TF32 pass (~1e-3 relative error, faster). bf16 / fp16 inputs always use TF32. The reference fallback honors it too. |
 | `METAL_SSM_CHUNK_BLOCK_MB` | unset / `0` (default), MiB | MLX: cap the fp32 intermediates of the chunk-parallel `mamba2_ssd` and `gated_deltanet` paths (see [the table above](https://github.com/karpev98/metal-ssm#capping-memory-with-metal_ssm_chunk_block_mb)). |

@@ -530,6 +530,22 @@ def _ssm_and_deltanet_permutations() -> list[tuple[SpecializationKey, str, str, 
                                 )
                             )
 
+    if _shader_exists("rwkv4.metal"):
+        for framework in ("mlx", "torch"):
+            for tier in ("TIER_M1", "TIER_M2_M4", "TIER_M5"):
+                for io_dtype in ("fp16", "bf16", "fp32"):
+                    for pass_kind in ("fwd", "bwd"):
+                        key = SpecializationKey(
+                            framework=framework,  # type: ignore[arg-type]
+                            op_name="rwkv4",
+                            pass_kind=pass_kind,
+                            effective_tier=tier,
+                            io_dtype=io_dtype,  # type: ignore[arg-type]
+                        )
+                        items.append(
+                            (key, "rwkv4.metal", f"rwkv4_{pass_kind}", HARD_THREADGROUP_LIMIT_BYTES)
+                        )
+
     if _shader_exists("selective_scan.metal"):
         for framework in ("mlx", "torch"):
             for tier in ("TIER_M1", "TIER_M2_M4", "TIER_M5"):

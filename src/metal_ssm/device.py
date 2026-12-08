@@ -43,6 +43,7 @@ _SUPPORTED_OPS: frozenset[str] = frozenset(
         "mamba2_step",
         "gated_deltanet",
         "gated_deltanet_step",
+        "rwkv4",
         "rwkv7",
         "selective_scan",
         "selective_scan_step",

@@ -6615,6 +6615,205 @@ def mlx_selective_scan_step(
     return y, new_state
 
 
+# =============================================================================
+# RWKV-4 WKV (one thread per (batch, channel), sequential in time)
+# =============================================================================
+
+_RK4_CHUNK = 16
+_RK4_THREADS = 256
+_RK4_HAS_STATE = 1
+_RK4_SAVE_CKPT = 2
+
+_MLX_RK4_IO = {
+    "fwd": (
+        ["k", "v", "time_decay", "time_first", "init_state", "params"],
+        ["y", "final_state", "ckpt"],
+        """
+rwkv4_fwd_impl(
+    MA_IO_CONST_PTR(k), MA_IO_CONST_PTR(v), MA_CONST_PTR(float, time_decay),
+    MA_CONST_PTR(float, time_first), MA_CONST_PTR(float, init_state),
+    MA_CONST_PTR(uint, params), MA_IO_PTR(y), (device float*)(final_state),
+    (device float*)(ckpt), thread_position_in_grid.xy);
+""",
+    ),
+    "bwd": (
+        ["k", "v", "dy", "time_decay", "time_first", "ckpt", "params"],
+        ["dk", "dv", "dtd_part", "dtf_part"],
+        """
+rwkv4_bwd_impl(
+    MA_IO_CONST_PTR(k), MA_IO_CONST_PTR(v), MA_IO_CONST_PTR(dy),
+    MA_CONST_PTR(float, time_decay), MA_CONST_PTR(float, time_first),
+    MA_CONST_PTR(float, ckpt), MA_CONST_PTR(uint, params), (device float*)(dk),
+    (device float*)(dv), (device float*)(dtd_part), (device float*)(dtf_part),
+    thread_position_in_grid.xy);
+""",
+    ),
+}
+
+
+def _mlx_rk4_setup(k: Any, pass_kind: Literal["fwd", "bwd"]) -> tuple[Any, bool, Any]:
+    cfg = get_config()
+    io_dtype = _mlx_dtype_to_io_name(k.dtype, "rwkv4")
+    requested_tier, effective_tier = resolve_tier("mlx", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+    key = SpecializationKey(
+        framework="mlx",
+        op_name="rwkv4",
+        pass_kind=pass_kind,
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+    )
+    inputs, outputs, body = _MLX_RK4_IO[pass_kind]
+
+    def _compile(header_src: str, body_src: str) -> Any:
+        return mx.fast.metal_kernel(
+            name=f"ma_rwkv4_{pass_kind}_{effective_tier.lower()}_{io_dtype}",
+            input_names=inputs,
+            output_names=outputs,
+            source=body_src,
+            header=header_src,
+            ensure_row_contiguous=True,
+        )
+
+    kernel, cache_hit = get_or_compile_shader(
+        key,
+        shader_file="rwkv4.metal",
+        entry_name=f"rwkv4_{pass_kind}",
+        compiler_fn=_compile,
+        mlx_body=body,
+    )
+    record_dispatch(
+        op_name="rwkv4",
+        pass_kind=pass_kind,
+        framework="mlx",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="metal",
+        cache_hit=cache_hit,
+    )
+    return kernel, bitcast_bf16, mx.uint16 if bitcast_bf16 else k.dtype
+
+
+def _run_mlx_rk4_fwd(
+    time_decay: Any, time_first: Any, k: Any, v: Any, initial_state: Any | None
+) -> tuple[Any, Any, Any]:
+    batch, seq_len, channels = (int(s) for s in k.shape)
+    n_chunks = max(1, _ceil_div(seq_len, _RK4_CHUNK))
+    if batch * channels == 0 or seq_len == 0:
+        fin = (
+            initial_state.astype(mx.float32)
+            if initial_state is not None
+            else mx.stack(
+                [
+                    mx.zeros((batch, channels)),
+                    mx.zeros((batch, channels)),
+                    mx.full((batch, channels), -1e38),
+                ],
+                axis=1,
+            )
+        )
+        return mx.zeros(k.shape, k.dtype), fin, mx.zeros((batch, n_chunks, 3, channels))
+    kernel, bitcast_bf16, kernel_dtype = _mlx_rk4_setup(k, "fwd")
+    k_io, v_io = (
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True) for t in (k, v)
+    )
+    flags = _RK4_SAVE_CKPT | (_RK4_HAS_STATE if initial_state is not None else 0)
+    params = mx.array([batch, seq_len, channels, flags, n_chunks], dtype=mx.uint32)
+    raw_y, final_state, ckpt = kernel(
+        inputs=[
+            k_io,
+            v_io,
+            _mlx_f32_or_dummy(time_decay),
+            _mlx_f32_or_dummy(time_first),
+            _mlx_f32_or_dummy(initial_state),
+            params,
+        ],
+        grid=(channels, batch, 1),
+        threadgroup=(min(_RK4_THREADS, channels), 1, 1),
+        output_shapes=[
+            (batch, seq_len, channels),
+            (batch, 3, channels),
+            (batch, n_chunks, 3, channels),
+        ],
+        output_dtypes=[kernel_dtype, mx.float32, mx.float32],
+    )
+    y = _from_kernel_io(raw_y, orig_dtype=k.dtype, bitcast_bf16=bitcast_bf16)
+    return y, final_state, ckpt
+
+
+def _run_mlx_rk4_bwd(
+    time_decay: Any, time_first: Any, k: Any, v: Any, dy: Any, ckpt: Any
+) -> tuple[Any, Any, Any, Any]:
+    """Returns fp32 (d_time_decay, d_time_first, dk, dv)."""
+    batch, seq_len, channels = (int(s) for s in k.shape)
+    if batch * channels == 0 or seq_len == 0:
+        zc = mx.zeros((channels,), mx.float32)
+        zk = mx.zeros(k.shape, mx.float32)
+        return zc, zc, zk, zk
+    n_chunks = _ceil_div(seq_len, _RK4_CHUNK)
+    kernel, bitcast_bf16, _kernel_dtype = _mlx_rk4_setup(k, "bwd")
+    io = [
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        for t in (k, v, dy.astype(k.dtype))
+    ]
+    params = mx.array([batch, seq_len, channels, 0, n_chunks], dtype=mx.uint32)
+    dk, dv, dtd, dtf = kernel(
+        inputs=[
+            *io,
+            _mlx_f32_or_dummy(time_decay),
+            _mlx_f32_or_dummy(time_first),
+            _mlx_f32_or_dummy(ckpt),
+            params,
+        ],
+        grid=(channels, batch, 1),
+        threadgroup=(min(_RK4_THREADS, channels), 1, 1),
+        output_shapes=[k.shape, k.shape, (batch, channels), (batch, channels)],
+        output_dtypes=[mx.float32] * 4,
+    )
+    return dtd.sum(0), dtf.sum(0), dk, dv
+
+
+def mlx_rwkv4(
+    time_decay: Any,
+    time_first: Any,
+    k: Any,
+    v: Any,
+    *,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Dispatch the RWKV-4 WKV recurrence on MLX with a custom VJP.
+
+    No gradient flows into ``initial_state`` (zeros are returned for it).
+    """
+    given = [time_decay, time_first, k, v, initial_state]
+    present = [i for i, t in enumerate(given) if t is not None]
+
+    def _unpack(primals: Any) -> list[Any]:
+        full: list[Any] = [None] * len(given)
+        for slot, i in enumerate(present):
+            full[i] = primals[slot]
+        return full
+
+    def _fn_impl(*primals: Any) -> Any:
+        a = _unpack(primals)
+        return _run_mlx_rk4_fwd(a[0], a[1], a[2], a[3], a[4])
+
+    def _fn_vjp(primals: Any, cotangents: Any, outputs: Any) -> Any:
+        a = _unpack(primals)
+        dy = cotangents[0] if cotangents[0] is not None else mx.zeros_like(outputs[0])
+        dtd, dtf, dk, dv = _run_mlx_rk4_bwd(a[0], a[1], a[2], a[3], dy, outputs[2])
+        grads = [dtd, dtf, dk, dv, mx.zeros_like(a[4]) if a[4] is not None else None]
+        return tuple(grads[i].astype(given[i].dtype) for i in present)
+
+    fn: Any = mx.custom_function(_fn_impl)
+    fn.vjp(_fn_vjp)
+    y, final_state, _ckpt = fn(*[given[i] for i in present])
+    if get_config().check_faults:
+        _check_mlx_finite((y, final_state), "rwkv4")
+    return (y, final_state) if return_final_state else y
+
+
 __all__ = [
     "mlx_causal_conv1d",
     "mlx_causal_conv1d_update",
@@ -6625,6 +6824,7 @@ __all__ = [
     "mlx_mamba2_ssd",
     "mlx_mamba2_step",
     "mlx_rmsnorm_gated",
+    "mlx_rwkv4",
     "mlx_rwkv7",
     "mlx_selective_scan",
     "mlx_selective_scan_step",

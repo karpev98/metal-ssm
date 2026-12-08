@@ -2752,3 +2752,76 @@ def ref_rwkv6(
         return y_cat
     fin_cat = _cat(fins, 0) if fins else _zeros_state(0)
     return y_cat, fin_cat
+
+
+def ref_rwkv4(
+    time_decay: Any,
+    time_first: Any,
+    k: Any,
+    v: Any,
+    *,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Reference RWKV-4 WKV in fp32 (sequential over time; differentiable).
+
+    ``k, v``: ``(Bt, T, C)``; ``time_decay, time_first``: ``(C,)`` with decay
+    ``w = -exp(time_decay)``.  The state is ``(Bt, 3, C)`` fp32 rows ``(num, den, max)``
+    as in Hugging Face ``transformers``; the output has the dtype of ``k``.
+    """
+    fw = _detect_framework(k)
+    batch, seq_len, channels = (int(s) for s in k.shape)
+    if fw == "torch":
+        import torch
+
+        f32 = torch.float32
+        w = -torch.exp(time_decay.to(f32))
+        u = time_first.to(f32)
+        if initial_state is not None:
+            st = initial_state.to(f32)
+            aa, bb, pp = st[:, 0], st[:, 1], st[:, 2]
+        else:
+            aa = torch.zeros((batch, channels), dtype=f32, device=k.device)
+            bb = torch.zeros_like(aa)
+            pp = torch.full_like(aa, -1e38)
+        ys = []
+        for t in range(seq_len):
+            kk = k[:, t].to(f32)
+            vv = v[:, t].to(f32)
+            ww = u + kk
+            p = torch.maximum(pp, ww)
+            e1, e2 = torch.exp(pp - p), torch.exp(ww - p)
+            ys.append((e1 * aa + e2 * vv) / (e1 * bb + e2))
+            ww = w + pp
+            p = torch.maximum(ww, kk)
+            e1, e2 = torch.exp(ww - p), torch.exp(kk - p)
+            aa, bb, pp = e1 * aa + e2 * vv, e1 * bb + e2, p
+        y = (torch.stack(ys, 1) if ys else torch.zeros_like(k, dtype=f32)).to(k.dtype)
+        return (y, torch.stack([aa, bb, pp], 1)) if return_final_state else y
+
+    import mlx.core as mx
+
+    f32m = mx.float32
+    wm = -mx.exp(time_decay.astype(f32m))
+    um = time_first.astype(f32m)
+    if initial_state is not None:
+        stm = initial_state.astype(f32m)
+        am, bm, pm = stm[:, 0], stm[:, 1], stm[:, 2]
+    else:
+        am = mx.zeros((batch, channels), dtype=f32m)
+        bm = mx.zeros_like(am)
+        pm = mx.full((batch, channels), -1e38, dtype=f32m)
+    ys_m = []
+    for t in range(seq_len):
+        kk_m = k[:, t].astype(f32m)
+        vv_m = v[:, t].astype(f32m)
+        ww_m = um + kk_m
+        p_m = mx.maximum(pm, ww_m)
+        e1_m, e2_m = mx.exp(pm - p_m), mx.exp(ww_m - p_m)
+        ys_m.append((e1_m * am + e2_m * vv_m) / (e1_m * bm + e2_m))
+        ww_m = wm + pm
+        p_m = mx.maximum(ww_m, kk_m)
+        e1_m, e2_m = mx.exp(ww_m - p_m), mx.exp(kk_m - p_m)
+        am, bm, pm = e1_m * am + e2_m * vv_m, e1_m * bm + e2_m, p_m
+    y_m = (mx.stack(ys_m, axis=1) if ys_m else mx.zeros(k.shape, dtype=f32m)).astype(k.dtype)
+    return (y_m, mx.stack([am, bm, pm], axis=1)) if return_final_state else y_m
