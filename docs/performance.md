@@ -1,0 +1,157 @@
+# Performance
+
+Part of the [metal-ssm](https://github.com/karpev98/metal-ssm) documentation: [Hugging Face models](huggingface.md) · [Operators](operators.md) · [Performance](performance.md) · [How it works](how-it-works.md)
+
+Unless noted: Apple M5, bf16 inputs, one sequence, forward+backward timed as a training step (`value_and_grad` on MLX). "Peak" is peak GPU memory during the step.
+
+## Training step at 32K tokens, same per-head state size
+
+| Op (MLX) | State | Forward | Fwd + bwd | Peak |
+| :--- | :--- | ---: | ---: | ---: |
+| `rwkv7` | 32 heads, 64×64 | 21 ms | 97 ms | 4.5 GB |
+| `gated_deltanet` | 32 heads, 64×64 | 30 ms | 106 ms | 7.7 GB |
+| `mamba2_ssd` | 32 heads, 64×64 | 25 ms | 44 ms | 3.3 GB |
+| `rwkv7` | 16 heads, 128×128 | 33 ms | 137 ms | 6.2 GB |
+| `gated_deltanet` | 16 heads, 128×128 | 28 ms | 96 ms | 8.5 GB |
+| `mamba2_ssd` | 16 heads, 128×128 | 24 ms | 48 ms | 3.8 GB |
+
+`gated_deltanet` uses in-kernel q/k L2 normalization; `mamba2_ssd` uses `ngroups = 1` and P = N. With packed batches (16 sequences in 32K tokens), forward+backward takes 102 / 124 / 53 ms (rwkv7 / gated_deltanet / mamba2_ssd) with 64×64 state and 140 / 119 / 59 ms with 128×128.
+
+## Gated DeltaNet: tensor-op path vs recompute kernels (MLX)
+
+16 value heads, K = V = 128.
+
+| Case | Recompute kernels | Tensor-op path |
+| :--- | ---: | ---: |
+| M5 forward, 4K | 50 ms | 5 ms |
+| M5 fwd + bwd, 4K | ≈160 ms | 18 ms |
+| M5 fwd + bwd, 32K | 1.35 s, 2.8 GB | 0.15 s, 6.3 GB |
+| M5 varlen, 8 sequences in 8K | ≈400 ms, 1.1 GB | 45 ms, 2.0 GB |
+| M5 varlen, 16 sequences in 32K | ≈1.55 s, 2.8 GB | 0.15 s, 5.3 GB |
+| M1 fwd + bwd, 4K | 1.2 s | 0.1 s, 1.45 GB |
+| M1 varlen fwd + bwd, 8K | 4.6 s | 0.21 s |
+
+On M1 the forward alone is about 8× faster at 4K.
+
+## Mamba-2 (MLX)
+
+The chunk-parallel backward on M5 tensor ops is about 1.5× faster than the recompute kernel at 8K–32K tokens, with a 4.4 GB peak at 32K (32 heads, `head_dim` 64, `d_state` 128). Packed batches on the same path:
+
+| Case | Varlen kernels | Chunk-parallel path |
+| :--- | ---: | ---: |
+| 8 sequences in 8K | ≈580 ms, 0.4 GB | 36 ms, 1.5 GB |
+| 16 sequences in 32K | ≈740 ms, 1.6 GB | ≈130 ms, 3.7 GB |
+
+## RWKV-7: chunked vs recurrent backward
+
+Forward+backward, chunked / recurrent backward:
+
+| Case | MLX | PyTorch |
+| :--- | ---: | ---: |
+| 32 heads, 64×64, 4K | 13 / 20 ms | 17 / 21 ms |
+| 32 heads, 64×64, 32K | 97 / 163 ms (4.5 / 4.7 GB) | 117 / 172 ms |
+| 16 heads, 128×128, 4K | 16 / 34 ms | 20 / 35 ms |
+| 16 heads, 128×128, 32K | 137 / 274 ms (6.2 / 4.9 GB) | 162 / 278 ms |
+| 64×64, 16 sequences in 32K | 102 / 130 ms | 127 / 138 ms |
+| 128×128, 16 sequences in 32K | 140 / 228 ms | 167 / 251 ms |
+
+The forward takes 2.7 ms at 4K and 21 ms at 32K with 64×64 state (4.3 and 33 ms with 128×128). That matches mlx-lm's forward-only `wkv7_kernel` with K = 128 (33 vs 31 ms at 32K) and is about 25% faster with K = 64 (20 vs 27 ms). On M1 Pro (recurrent backward), the forward takes 84 ms and forward+backward 0.79 s at 32K (32 heads, K = V = 64).
+
+## Mamba-1 selective scan (PyTorch)
+
+bf16, batch 1, `d_state` 16, forward / forward+backward. The last column is the per-token PyTorch loop that `transformers` runs without CUDA kernels (forward, 2K tokens):
+
+| `d_inner`, tokens | M5 Max | M1 Pro | PyTorch loop (M5 Max / M1 Pro) |
+| :--- | ---: | ---: | ---: |
+| 1536, 2K | 0.8 / 6.4 ms | 2.9 / 22 ms | 92 / 120 ms |
+| 1536, 8K | 3.1 / 12 ms | 8.5 / 83 ms | — |
+| 5120, 2K | 1.9 / 10 ms | 7.3 / 69 ms | 163 / 235 ms |
+| 5120, 8K | 4.5 / 29 ms | 26 / 264 ms | — |
+
+## RWKV-4 WKV (PyTorch)
+
+bf16, forward / forward+backward. The last column is the per-token PyTorch loop `transformers` runs without its CUDA kernel (forward):
+
+| Batch, tokens, channels | M5 Max | M1 Pro | PyTorch loop (M5 Max / M1 Pro) |
+| :--- | ---: | ---: | ---: |
+| 8, 1K, 2048 | 0.7 / 3.5 ms | 2.8 / 13 ms | 100 / 154 ms |
+| 8, 1K, 4096 | 1.2 / 6.6 ms | 5.3 / 26 ms | 115 / 191 ms |
+| 1, 4K, 4096 | 2.2 / 12 ms | 6.2 / 21 ms | — |
+
+## mLSTM (PyTorch, fp32)
+
+mLSTM on PyTorch at the xLSTM-7B head size (8 heads, 256×512), `mlstm` / chunkwise PyTorch. "Chunkwise PyTorch" is the `chunkwise--native_autograd` kernel of the `xlstm` package (`mlstm_kernels` 2.0.6) on `mps`, timed through the unpatched and patched backend module:
+
+| Batch, tokens | M5 Max | M1 Pro |
+| :--- | ---: | ---: |
+| Forward: 1, 512 | 1.0 / 4.3 ms | 9.4 / 10 ms |
+| Forward: 1, 2K | 1.9 / 7.5 ms | 20 / 32 ms |
+| Forward: 4, 1K | 3.2 / 12 ms | 36 / 46 ms |
+| Fwd + bwd: 2, 256 | 4.1 / 6.4 ms | 17 / 23 ms |
+| Fwd + bwd: 2, 1K | 16 / 31 ms | 65 / 114 ms |
+
+On M5 a forward without a gradient runs on the tensor-op kernels (the matmul route takes 2.6, 4.7 and 8.2 ms). Everywhere else both sides are batched matmuls, and the gain comes from forming fewer intermediates. A decode step costs the same as the unpatched one (0.21 ms on M5 Max, 0.7 ms on M1 Pro). Small heads run on the Metal kernels: 16 heads of 32×32 at 2K tokens take 2.2 ms forward on the kernels and 2.6 ms on the matmul route on M5 Max (6.4 and 10.7 ms on M1 Pro).
+
+## xLSTM-7B checkpoint
+
+In the whole xLSTM-7B checkpoint (`benchmarks/check_xlstm_7b.py`, M5 Max) the dense layers dominate. In fp32 the recurrence is about 3% of a patched prefill, which takes 0.37 s for 319 tokens and 2.1 s for 1.9K tokens (890 tokens/s), against 0.40 s and 2.1 s on the `xlstm` package's native kernels; greedy decoding runs at 16 tokens/s either way. With `fp32_matmul_precision="high"` the dense layers run on the tensor-op kernel and the fp32 prefill takes 0.25 s and 0.84 s (2300 tokens/s), with logits within 3e-3 of the fp32 ones; decoding stays at 16 tokens/s, since a single token gains nothing from the kernel. In bf16 a prefill takes 0.11 s and 0.57 s (3400 tokens/s), about a tenth of it in the recurrence, and decoding runs at 24 tokens/s. The built-in `transformers` backend has no prefill to compare with: it fails from 64 tokens on.
+
+## mLSTM on MLX
+
+On MLX on M5 at the 7B head size, a forward on the tensor-op kernels takes 0.5 ms for 512 tokens, 1.6 ms for 2K and 2.8 ms for 4×1K in full fp32, and bf16 inputs take about the same. That is within 20% either way of the kernels of [xLSTM-Metal](https://github.com/MLXPorts/xLSTM-metal) 0.4.0 in its own layout (0.5–0.7, 1.6 and 2.8 ms; it is slower on lengths that are not a multiple of 64, 2.2 against 1.7 ms at 1909 tokens), and the two agree to 4e-6. The matmul route, which a gradient goes through, follows `METAL_SSM_FP32_MATMUL_PRECISION`: at 2K tokens `highest` takes 8.1 ms forward and 30 ms forward+backward, `high` (TF32, 2e-3 relative difference) 3.0 and 15 ms, the same as bf16 inputs.
+
+## Hybrid checkpoints: Granite 4.0 H and Falcon-H1
+
+Two hybrid checkpoints unpatched, patched, and patched with `fp32_matmul_precision="high"` (`benchmarks/check_hf_dense.py`, M5 Max, `transformers` 4.57.6, prefill of one prompt in ms; "patched" is the default precision):
+
+| Model, dtype | Tokens | Unpatched | Patched | Patched, `high` | Logits, `high` vs fp32 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Granite 4.0 H Micro, fp32 | 512 | 3327 | 300 | 193 | 1.3e-3, same argmax |
+| Granite 4.0 H Micro, fp32 | 2048 | fails | 1087 | 555 | 1.3e-3, same argmax |
+| Granite 4.0 H Micro, bf16 | 2048 | fails | 367 | 369 | — |
+| Falcon-H1 1.5B Instruct, fp32 | 512 | 1960 | 157 | 137 | 2.0e-3, same argmax |
+| Falcon-H1 1.5B Instruct, fp32 | 2048 | 10256 | 556 | 379 | 7.6e-3, same argmax |
+| Falcon-H1 1.5B Instruct, bf16 | 2048 | 9918 | 214 | 214 | — |
+
+Granite 4.0 H Micro (`ibm-granite/granite-4.0-h-micro`, 3.19 B parameters) has 36 Mamba-2 and 4 attention layers; Falcon-H1 (`tiiuae/Falcon-H1-1.5B-Instruct`, 1.55 B) has a Mamba-2 mixer and attention in each of its 24 layers. The logits column is the largest difference over the largest logit; at the default precision that figure is 3e-6 to 5e-6 against the unpatched model. The next-token loss changes by at most 3e-4 nats and 32 greedy tokens are the same as the unpatched model's. The setting does nothing in bf16, where PyTorch's product already uses the tensor ops, and nothing for decoding (19 tokens/s for Granite and 30 for Falcon-H1 in fp32, against 11 and 23 unpatched). In bf16 the patched logits differ from the unpatched ones by 2–3% whatever the setting (rounding of the whole model, 99.2–99.9% same argmax), which is also how far each of them is from the fp32 model, and 32 greedy tokens part ways at a near-tie in both models (fp32 logits 27.63 against 27.59 in Granite, where the patched model keeps the fp32 token and the unpatched one does not; 1.377 against 1.374 in Falcon-H1, the other way round). The unpatched Granite model cannot run 2048 tokens on `mps` at all: its PyTorch Mamba-2 scan builds a tensor past the 32-bit indexing limit of MPS.
+
+Where the 2048-token fp32 prefill goes, default precision → `high`: in Granite, dense layers 77% → 64%, the SSD scan 4% → 8%, the convolution 3%, attention product 0.5% → 1%; in Falcon-H1, dense layers 68% → 58%, the SSD scan (256 states per head) 6% → 7%, attention product 4% → 6%, the convolution 2.5%. The rest (15–26%) is norms, activations and tensor reshuffling in the model code. The SSD scan takes 1.4 ms per layer in both models on the [tensor-op forward](how-it-works.md#chunk-parallel-paths); the kernels a training step uses take 6.8 ms per layer in Granite and 17 ms in Falcon-H1, whose 256 states are outside the fused kernel's sizes.
+
+## Dense layers (`ops.linear`)
+
+`ops.linear` on PyTorch, fp32, M5 Max, 1909 rows unless noted (ms):
+
+| Layer | PyTorch fp32 | `high` (tensor ops) | Speedup |
+| :--- | ---: | ---: | ---: |
+| 4096 → 10944 | 11.7 | 4.0 | 2.9x |
+| 10944 → 4096 | 12.3 | 4.6 | 2.7x |
+| 4096 → 4096 | 4.5 | 1.8 | 2.6x |
+| 4096 → 2048 | 2.4 | 1.1 | 2.2x |
+| 4096 → 50304 (LM head) | 56.9 | 16.6 | 3.4x |
+| 4096 → 10944, 319 rows | 2.1 | 1.3 | 1.6x |
+| 4096 → 10944, 8192 rows | 51.1 | 17.0 | 3.0x |
+
+The relative error against float64 is 5e-4 to 8e-4, against 1e-6 for PyTorch's fp32 product. For comparison, the same 4096 → 10944 layer takes 2.7 ms in bf16 on PyTorch and 4.8 ms in fp32 on MLX.
+
+## sLSTM
+
+4 heads, forward / forward+backward (PyTorch; MLX is equal on M5 Max and 5–20% faster on M1 Pro). "PyTorch loop" is the fp32 reference:
+
+| Batch, tokens, `D` | M5 Max | M1 Pro | PyTorch loop (M5 Max / M1 Pro) |
+| :--- | ---: | ---: | ---: |
+| 8, 1K, 64 | 2.3 / 8.2 ms | 8.3 / 27 ms | 100 / 523 ms, 286 / 1752 ms |
+| 8, 1K, 256 | 20 / 63 ms | 57 / 254 ms | 178 ms / —, 810 ms / — |
+| 1, 4K, 256 | 78 / 231 ms | 106 / 380 ms | — |
+
+## Capping memory with `METAL_SSM_CHUNK_BLOCK_MB`
+
+The chunk-parallel `mamba2_ssd` and `gated_deltanet` paths keep the fp32 intermediates of the whole sequence alive by default. A cap processes the chunks in blocks instead, with the same results, trading speed for memory. M5, 32K tokens (Mamba-2: 32 heads, `head_dim` 64, `d_state` 128; DeltaNet: 16 value heads, K = V = 128; varlen: 16 sequences):
+
+| Cap | Mamba-2 dense | Mamba-2 varlen | DeltaNet dense | DeltaNet varlen |
+| :--- | ---: | ---: | ---: | ---: |
+| unset | 90 ms, 4.4 GB | 132 ms, 3.7 GB | 122 ms, 6.3 GB | 151 ms, 5.3 GB |
+| 1024 | 106 ms, 2.7 GB | 168 ms, 2.7 GB | 168 ms, 4.9 GB | 179 ms, 4.4 GB |
+| 512 | 163 ms, 2.4 GB | 188 ms, 2.5 GB | 178 ms, 3.5 GB | 211 ms, 3.7 GB |
+| 256 | 235 ms, 2.0 GB | 286 ms, 2.4 GB | 195 ms, 3.6 GB | 235 ms, 3.2 GB |
+
+For comparison, the recompute kernels take 0.7–1.6 s at 1.6–2.8 GB. Sequences of about 8K tokens or fewer rarely need a cap.

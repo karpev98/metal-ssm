@@ -1,0 +1,57 @@
+# Hugging Face models: details
+
+Part of the [metal-ssm](https://github.com/karpev98/metal-ssm) documentation: [Hugging Face models](huggingface.md) · [Operators](operators.md) · [Performance](performance.md) · [How it works](how-it-works.md)
+
+`metal_ssm.patch_hf_models()` routes the recurrent layers of the supported `transformers` architectures to the Metal kernels on `mps`; the [README](https://github.com/karpev98/metal-ssm#hugging-face-models) has the usage example and the table of architectures. This page has the details per model family.
+
+## What goes through the kernels
+
+Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path, using small random-weight configs (`tests/test_transformers_models.py`, `transformers` 4.57). For Falcon-Mamba training, the patch follows the model's own forward, which RMS-normalizes `time_step` before `dt_proj`. The upstream fused CUDA training kernel normalizes `delta` after `dt_proj` instead, so a patched training step matches the model's PyTorch path but not a CUDA one.
+
+## Dense layers
+
+The recurrent layers are only part of these models: the projections, MLPs and the LM head around them are `nn.Linear` layers, and they take a large part of a patched fp32 prefill (68% and 77% in the two [hybrid checkpoints measured](performance.md#hybrid-checkpoints-granite-40-h-and-falcon-h1), more in xLSTM-7B). For the architectures that `transformers` itself provides (every row of the table except the Hub remote-code RWKV-5, RWKV-6 and RWKV-7 models) the patch therefore also sends the model's `nn.Linear` layers through [`ops.linear`](operators.md#linear). By default that is PyTorch's own product and nothing changes. With `fp32_matmul_precision="high"` on M5, fp32 layers run on a Metal 4 tensor-op kernel when no gradient is needed, at TF32 accuracy: a long fp32 prefill gets 1.2 to 2.5 times faster, depending on how much of the model is dense layers ([measurements](performance.md)). The layers are switched to an `nn.Linear` subclass with the same parameters on the model's first patched forward and switched back by `unpatch()`. Attention layers of the hybrid models keep PyTorch's `scaled_dot_product_attention`, which is 0.5–6% of a prefill; their query, key, value and output projections are dense layers and take the fast path. In a mixture-of-experts model a TF32-sized difference can send a token to another expert, and its logits then differ by more than the rounding itself: in the random-weight Qwen3-Next test model that happens at 10 of 192 positions.
+
+## RWKV-5 and RWKV-6 (Hub remote code)
+
+The RWKV-5 and RWKV-6 checkpoints on the Hub ship their own modeling code (`trust_remote_code=True`). The patch hooks it whether the model was loaded before or while the patch is active. These files were written for `transformers` 4.34, and current versions refuse to load them: an import check for `bitsandbytes`, a `time_first` entry in `_keep_in_fp32_modules`, and no `generate`. `RWKV/rwkv-5-world-*` also requires the CUDA-only `flash-rwkv` package (checked through `pkg_resources`), and RWKV-6's `_init_weights` gives `time_decay` the wrong shape for models built with `from_config`. If you load the model *while* the patch is active, the patch fixes these for those classes until `unpatch()`:
+
+```python
+with metal_ssm.patch_hf_models():
+    model = AutoModelForCausalLM.from_pretrained(
+        "RWKV/v6-Finch-1B6-HF", trust_remote_code=True, dtype=torch.bfloat16
+    ).to("mps")
+    out = model.generate(**inputs, max_new_tokens=32)
+```
+
+Their PyTorch fallback updates the recurrent state under `no_grad`, so training without the patch gives the decay parameters no gradient at all. With the patch, gradients flow through the full recurrence; the tests compare them with the fp32 reference ops. For `RWKV/rwkv-5-world-*`, the patch provides stand-in `flash_rwkv` and `pkg_resources` modules only while that file is imported, and removes them afterwards; the CUDA function they stand in for is replaced by the Metal kernel, so it is never called. The tests pin the reviewed revisions of `RWKV/v5-Eagle-7B-HF`, `RWKV/v6-Finch-1B6-HF` and `RWKV/rwkv-5-world-1b5`.
+
+## RWKV-7 (`fla-hub`)
+
+The `fla-hub/rwkv7-*` checkpoints (RWKV-7 "Goose") have a `modeling_rwkv7.py` that only re-exports `fla.models.rwkv7`, and `fla` needs Triton. `metal_ssm.models.rwkv7` is a PyTorch port of that model with `fla`'s class names, config fields and parameter names, so the checkpoints load unchanged; `patch_hf_models()` (or `install_import_shims()`) registers it as `fla.models.rwkv7` when `fla` isn't installed:
+
+```python
+with metal_ssm.patch_hf_models():
+    model = AutoModelForCausalLM.from_pretrained(
+        "fla-hub/rwkv7-1.5B-world", trust_remote_code=True, dtype=torch.bfloat16
+    ).to("mps")
+    out = model.generate(**inputs, max_new_tokens=32)
+```
+
+The recurrence runs on `ops.rwkv7` on `mps` (the fp32 reference elsewhere) for prefill, cached decoding (`generate`, a per-layer cache with the two token-shift states and the fp32 wkv state), packed sequences (`cu_seqlens`), left padding and training. `fla`'s fused Triton helpers are plain PyTorch here, and its fused cross-entropy is the unfused one (the `use_l2warp` gradient term is kept). Hybrid configs with attention layers (`config.attn`) are not supported. The tests (`tests/test_rwkv7_model.py`) compare the forward with an independent per-token implementation of the official RWKV-7 recurrence, decoding and packing with full forwards, Metal gradients with the reference ops, and load the pinned `fla-hub/rwkv7-0.1B-g1` modeling file and config (no weights); they don't compare against `fla` itself or a real checkpoint.
+
+## xLSTM
+
+For xLSTM, the patch replaces the forward of the mLSTM backend: the one built into `transformers`, and the one of the `xlstm` package (`mlstm_kernels`) that `transformers` prefers when it is installed. It applies on `mps` whatever kernels the config names, and leaves `train_with_padding` and the `siging` kernels alone. The result is the exact recurrence, whatever `chunk_size` says. The xLSTM-7B config names Triton kernels: the built-in backend ignores the names, while the `xlstm` package cannot build the model on a Mac until you pass its `native` kernel names, as the model card shows. In `transformers` 4.57 the built-in backend fails on sequences of `chunk_size` (64) or more tokens, with a `TypeError` or a reshape error depending on the length and mode, on CPU as well as on `mps`; the patched model runs them.
+
+The recurrence is a small part of an xLSTM forward next to the projections around it, so the [dense path](#dense-layers) matters most here: with `fp32_matmul_precision="high"` a long fp32 prefill is about 2.5 times faster.
+
+The tests cover a small random-weight model. `benchmarks/check_xlstm_7b.py` checks the xLSTM-7B checkpoint itself (`NX-AI/xLSTM-7b`, 6.87 B parameters); on M5 Max with `transformers` 4.57.6:
+
+- **fp32:** on a 319-token prompt the patched logits agree to 3e-6 (largest difference over largest logit) with unpatched token-by-token decoding and to 7e-6 with the full forward of the `xlstm` package; the next-token loss is 1.8666 nats in all three. 64 greedy tokens are identical, a prompt fed in two halves through the cache matches one call to 3e-6, and the gradients of a 48-token training step (first and last block) agree to 2e-6 with the built-in backend and 4e-6 with the `xlstm` package.
+- **fp32 with `fp32_matmul_precision="high"`** (`--matmul-precision high`): the dense layers and the recurrence use TF32 products. On the 319-token prompt the logits differ from the fp32 ones by 2.7e-3 (0.011 mean absolute logit difference, every argmax the same), the next-token loss is still 1.8666 nats and 64 greedy tokens are identical.
+- **bf16:** greedy generation is still identical, but logits are only comparable up to bf16 rounding of the whole model. Measured against the fp32 logits, the patched full forward differs by 3.0% (0.08 mean absolute logit difference, 99.4% same argmax), unpatched token-by-token decoding by 4.2% (0.12, 98.4%) and the full forward of the `xlstm` package by 9.7% (0.12, 99.1%); the next-token losses are 1.870, 1.867 and 1.867 nats. The recurrence keeps its state and sums in fp32; on M5 the products of bf16 inputs are TF32. The `xlstm` package's native chunkwise kernel fails on bf16 inputs on `mps` when it starts without a state (prefill with `use_cache=False`, training); the patched model runs those.
+
+## Import shims
+
+`install_import_shims()` alone registers drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules for other code that imports those packages.
