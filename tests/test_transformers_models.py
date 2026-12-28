@@ -406,6 +406,56 @@ def test_cached_decode_needing_gradients_keeps_separate_kernels() -> None:
     assert _rel(fused, separate) < 1e-5
 
 
+@pytest.mark.parametrize("name", ["mamba", "falcon_mamba"])
+def test_mamba1_cached_decode_skips_position_waits(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One-token cached Mamba-1 calls bypass the model's branch, which asks the GPU for the
+    cache position twice per layer, and give the same outputs."""
+    import torch
+
+    from metal_ssm.shims import transformers_patch as tp
+
+    torch.manual_seed(0)
+    model = _MODELS[name][0]().to("mps").eval()
+    mixers = [m for m in model.modules() if type(m).__name__ in _MIXERS]
+    ids = torch.randint(1, 512, (2, 48), device="mps")
+    mask = torch.ones_like(ids)
+    mask[0, :9] = 0
+    forced = torch.randint(1, 512, (5, 2), device="mps")
+    tok = torch.randint(1, 512, (2, 1), device="mps")
+    pos = torch.tensor([48], device="mps")
+
+    def run() -> tuple[list[Any], int, Any]:
+        with metal_ssm.patch_hf_models():
+            branch = type(mixers[0]).cuda_kernels_forward
+            with mock.patch.object(
+                type(mixers[0]), "cuda_kernels_forward", autospec=True, side_effect=branch
+            ) as spy:
+                with torch.no_grad():
+                    outs = _forced_decode(model, ids, mask, forced)
+                    cache = model(ids, use_cache=True).cache_params
+                calls = spy.call_count
+            # With gradients enabled the step runs the same kernels.
+            logits = model(tok, cache_params=cache, cache_position=pos, use_cache=True).logits
+        return outs, calls, logits.detach()
+
+    got, got_calls, got_logits = run()
+    monkeypatch.setattr(tp, "_MAMBA1_DECODE_SPECS", {})
+    want, want_calls, want_logits = run()
+
+    # Two prefills in each run (the first one gives the first token); the model's branch
+    # also takes the remaining decode steps.
+    steps = len(forced) - 1
+    assert got_calls == 2 * len(mixers)
+    assert want_calls == (2 + steps) * len(mixers)
+    assert len(got) == len(want) == (1 + steps) * len(mixers)
+    for g, w in zip(got, want, strict=True):
+        assert torch.equal(g, w)
+    assert bool(torch.isfinite(got_logits).all())
+    assert torch.equal(got_logits, want_logits)
+
+
 @pytest.mark.parametrize("name", list(_MODELS))
 def test_patched_training_step_matches(name: str) -> None:
     import torch

@@ -1064,6 +1064,84 @@ def _mamba2_fused_decode(
     return self.out_proj(y)[:, None]
 
 
+@dataclasses.dataclass(frozen=True)
+class _Mamba1DecodeSpec:
+    """What a Mamba-1 mixer class does to the projected step parameters."""
+
+    normalizes_parameters: bool = False  # FalconMamba ``rms_forward`` on dt, B and C
+
+
+_MAMBA1_DECODE_SPECS: dict[str, _Mamba1DecodeSpec] = {
+    "MambaMixer": _Mamba1DecodeSpec(),
+    "FalconMambaMixer": _Mamba1DecodeSpec(normalizes_parameters=True),
+}
+
+
+def _mamba1_decode(
+    self: Any,
+    spec: _Mamba1DecodeSpec,
+    mod: types.ModuleType,
+    hidden_states: Any,
+    cache_params: Any,
+    cache_position: Any,
+    attention_mask: Any,
+) -> Any:
+    """The cached one-token branch of a Mamba-1 mixer without its waits for the GPU.
+
+    The model asks ``cache_position[0] > 0`` twice in every layer; here the answer is read
+    once per token (:func:`_past_first_position`) and the same kernels then run on it.
+    """
+    if (
+        cache_params is None
+        or cache_position is None
+        or hidden_states.ndim != 3
+        or hidden_states.shape[1] != 1
+        or (spec.normalizes_parameters and hasattr(self.config, "_pre_quantization_dtype"))
+        or not _past_first_position(cache_position)
+    ):
+        return _NOT_FUSED
+
+    torch = sys.modules["torch"]
+    x, gate = self.in_proj(hidden_states).transpose(1, 2).chunk(2, dim=1)
+    if attention_mask is not None:
+        x = x * attention_mask.unsqueeze(1)
+    weight = self.conv1d.weight
+    x = shim_conv1d.causal_conv1d_update(
+        x.squeeze(-1),
+        cache_params.conv_states[self.layer_idx],
+        weight.view(weight.size(0), weight.size(2)),
+        self.conv1d.bias,
+        self.activation,
+    ).unsqueeze(-1)
+    if attention_mask is not None:
+        x = x * attention_mask.unsqueeze(1)
+
+    time_step, B, C = torch.split(
+        self.x_proj(x.transpose(1, 2)),
+        [self.time_step_rank, self.ssm_state_size, self.ssm_state_size],
+        dim=-1,
+    )
+    if spec.normalizes_parameters:
+        B = mod.rms_forward(B, variance_epsilon=self.rms_eps)
+        C = mod.rms_forward(C, variance_epsilon=self.rms_eps)
+        time_step = mod.rms_forward(time_step, variance_epsilon=self.rms_eps)
+    dt = self.dt_proj.weight @ time_step.transpose(1, 2)
+    dt_bias = self.dt_proj.bias.float() if hasattr(self.dt_proj, "bias") else None
+    y = shim_mamba.selective_state_update(
+        cache_params.ssm_states[self.layer_idx],
+        x[..., 0],
+        dt[..., 0],
+        -torch.exp(self.A_log.float()),
+        B[:, 0],
+        C[:, 0],
+        self.D,
+        gate[..., 0],
+        dt_bias,
+        dt_softplus=True,
+    ).unsqueeze(-1)
+    return self.out_proj(y.transpose(1, 2))
+
+
 def _forward_arg(names: tuple[str, ...], name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
     if name in kwargs:
         return kwargs[name]
@@ -1078,6 +1156,7 @@ def _make_mamba_mixer_mps_forward(
     orig_forward: Any,
     spec: _Mamba2DecodeSpec | None = None,
     mod: types.ModuleType | None = None,
+    mamba1_spec: _Mamba1DecodeSpec | None = None,
 ) -> Any:
     names = tuple(inspect.signature(orig_forward).parameters)[1:]
 
@@ -1090,6 +1169,18 @@ def _make_mamba_mixer_mps_forward(
                 out = _mamba2_fused_decode(
                     self,
                     spec,
+                    mod,
+                    hidden_states,
+                    _forward_arg(names, "cache_params", args, kwargs),
+                    _forward_arg(names, "cache_position", args, kwargs),
+                    _forward_arg(names, "attention_mask", args, kwargs),
+                )
+                if out is not _NOT_FUSED:
+                    return out
+            elif mamba1_spec is not None and mod is not None:
+                out = _mamba1_decode(
+                    self,
+                    mamba1_spec,
                     mod,
                     hidden_states,
                     _forward_arg(names, "cache_params", args, kwargs),
@@ -1395,7 +1486,10 @@ class TransformersPatchContext:
                     mixer_cls.forward = _make_deltanet_mps_forward(orig_fwd, mod)
                 else:
                     mixer_cls.forward = _make_mamba_mixer_mps_forward(
-                        orig_fwd, _MAMBA2_DECODE_SPECS.get(cls_name), mod
+                        orig_fwd,
+                        _MAMBA2_DECODE_SPECS.get(cls_name),
+                        mod,
+                        _MAMBA1_DECODE_SPECS.get(cls_name),
                     )
 
         for mod_path, fn_name, make in _TARGET_MODULE_FUNCTIONS:
@@ -1505,7 +1599,9 @@ def patch_hf_models() -> TransformersPatchContext:
     A cached one-token call of the Mamba-2 models (Mamba-2, Falcon-H1, Bamba, Zamba2, Granite
     4.0 hybrid) and of Qwen3-Next runs on the fused ``ops.mamba2_block_step`` /
     ``ops.gated_deltanet_block_step`` when no gradient is needed; disabling that op
-    (``disabled_ops``) keeps the separate conv-update, state-update and norm kernels.
+    (``disabled_ops``) keeps the separate conv-update, state-update and norm kernels.  A
+    cached one-token call of Mamba and Falcon-Mamba runs the model's branch with the cache
+    position read once per token instead of twice per layer.
 
     The sparse mixture-of-experts MLP of Qwen3-Next reads the chosen experts once per call
     (up to 64 token rows, no gradient needed) instead of waiting for the GPU for every
