@@ -183,6 +183,118 @@ def _qwen3_next(**overrides: Any) -> Any:
     )
 
 
+_DELTANET: dict[str, Any] = {
+    **_BASE,
+    **_ATTN,
+    "num_hidden_layers": 2,
+    "head_dim": 64,
+    "linear_num_key_heads": 4,
+    "linear_num_value_heads": 4,
+    "linear_key_head_dim": 64,
+    "linear_value_head_dim": 64,
+    "layer_types": ["linear_attention", "full_attention"],
+}
+_MOE = {
+    "num_experts": 4,
+    "num_experts_per_tok": 2,
+    "moe_intermediate_size": 128,
+    "shared_expert_intermediate_size": 128,
+}
+_QWEN4 = {
+    "layer_types": ["linear_attention", "indexed_attention"],
+    "hc_count": 2,
+    "hc_lowrank": 16,
+    "indexer_n_heads": 2,
+    "indexer_kv_heads": 1,
+    "indexer_head_dim": 64,
+    "indexer_budget": 64,
+    "indexer_compress_ratio": 4,
+}
+
+
+def _v5_model(config: str, model: str, *parts: dict[str, Any]) -> Callable[..., Any]:
+    """Builder of a model that only ``transformers`` 5 has."""
+
+    def _build(**overrides: Any) -> Any:
+        kwargs = {k: v for part in (*parts, overrides) for k, v in part.items()}
+        cfg = getattr(transformers, config)(**kwargs)
+        return getattr(transformers, model)(cfg)
+
+    return _build
+
+
+_ZAMBA = {
+    **_BASE,
+    "num_hidden_layers": 3,  # the hybrid layers share a transformer, tied from the second on
+    "num_attention_heads": 4,
+    "num_key_value_heads": 4,
+    "n_mamba_heads": 2,
+    "layers_block_type": ["mamba", "hybrid", "hybrid"],
+}
+_V5_DELTANET = {
+    "qwen3_5": _v5_model("Qwen3_5TextConfig", "Qwen3_5ForCausalLM", _DELTANET),
+    "qwen3_5_moe": _v5_model("Qwen3_5MoeTextConfig", "Qwen3_5MoeForCausalLM", _DELTANET, _MOE),
+    "qwen4": _v5_model("Qwen4TextConfig", "Qwen4ForCausalLM", _DELTANET, _QWEN4),
+    "qwen4_moe": _v5_model("Qwen4MoeTextConfig", "Qwen4MoeForCausalLM", _DELTANET, _MOE, _QWEN4),
+    "qwen4_exp": _v5_model("Qwen4ExpTextConfig", "Qwen4ExpForCausalLM", _DELTANET, _MOE, _QWEN4),
+    "lara_mini": _v5_model("LaraMiniConfig", "LaraMiniForCausalLM", _DELTANET, _MOE),
+}
+
+
+_KDA = {
+    **_BASE,
+    **_ATTN,
+    "num_hidden_layers": 2,
+    "layer_types": ["linear_attention", "full_attention"],
+    "mlp_layer_types": ["dense", "sparse"],
+    "linear_num_heads": 4,
+    "linear_head_dim": 64,
+    "kv_lora_rank": 32,
+    "qk_rope_head_dim": 32,
+    "qk_nope_head_dim": 32,
+    "v_head_dim": 64,
+    "num_experts": 4,
+    "num_experts_per_token": 2,
+    "moe_intermediate_size": 128,
+    "num_expert_group": 1,
+    "topk_group": 1,
+    "pad_token_id": 0,
+}
+
+
+def _glm5_next(**overrides: Any) -> Any:
+    text: dict[str, Any] = {
+        **_KDA,
+        "layer_types": ["linear_attention", "indexed_attention"],
+        "num_key_value_heads": 4,
+        "qk_rope_head_dim": 0,
+        "qk_nope_head_dim": 64,
+        "q_lora_rank": 32,
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "n_group": 1,
+        "index_n_heads": 2,
+        "index_head_dim": 64,
+        "index_topk": 64,
+        "index_kpool": 4,
+        "indexer_types": ["full", "full"],
+        **overrides,
+    }
+    del text["num_experts"], text["num_experts_per_token"], text["num_expert_group"]
+    vision = {"depth": 1, "hidden_size": 64, "num_heads": 2, "intermediate_size": 64}
+    cfg = transformers.Glm5NextConfig(
+        text_config=text, vision_config={**vision, "out_hidden_size": text["hidden_size"]}
+    )
+    return transformers.Glm5NextForConditionalGeneration(cfg)
+
+
+_V5_KDA = {
+    "kimi_linear": _v5_model("KimiLinearConfig", "KimiLinearForCausalLM", _KDA),
+    "glm5_next": _glm5_next,
+    "bailing_hybrid": _v5_model("BailingHybridConfig", "BailingHybridForCausalLM", _KDA),
+}
+
+
 def _xlstm(chunk_size: int = 256) -> Any:
     # chunk_size above the test lengths: the unpatched reference then runs the
     # token-by-token kernel (see test_xlstm_default_chunk_size).
@@ -201,10 +313,11 @@ def _xlstm(chunk_size: int = 256) -> Any:
 # name -> (builder, prefill ops, decode ops)
 # RWKV-4 decodes through the same op (one token), so its decode step has no "step" pass.
 _RWKV4_OPS: tuple[set[str], set[str]] = ({"rwkv4"}, set())
-_MAMBA1_OPS = ({"causal_conv1d", "selective_scan"}, {"causal_conv1d_update", "selective_scan"})
-# Mamba-2 and Gated DeltaNet models decode one token on the fused block step.
+# Mamba and Gated DeltaNet models decode one token on the fused block step.
+_MAMBA1_OPS = ({"causal_conv1d", "selective_scan"}, {"mamba1_block_step"})
 _MAMBA2_OPS = ({"causal_conv1d", "mamba2_ssd"}, {"mamba2_block_step"})
 _DELTANET_OPS = ({"causal_conv1d", "gated_deltanet"}, {"gated_deltanet_block_step"})
+_KDA_OPS = ({"causal_conv1d", "kimi_delta_attention"}, {"kimi_delta_attention_block_step"})
 _MODELS: dict[str, tuple[Callable[[], Any], tuple[set[str], set[str]]]] = {
     "rwkv": (_rwkv, _RWKV4_OPS),
     "mamba": (_mamba, _MAMBA1_OPS),
@@ -219,6 +332,14 @@ _MODELS: dict[str, tuple[Callable[[], Any], tuple[set[str], set[str]]]] = {
 }
 if hasattr(transformers, "NemotronHConfig"):
     _MODELS["nemotron_h"] = (_nemotron_h, _MAMBA2_OPS)
+if _V5:
+    _MODELS.update((name, (build, _DELTANET_OPS)) for name, build in _V5_DELTANET.items())
+    _MODELS.update((name, (build, _KDA_OPS)) for name, build in _V5_KDA.items())
+    _MODELS["olmo_hybrid"] = (
+        _v5_model("OlmoHybridConfig", "OlmoHybridForCausalLM", _DELTANET, {"pad_token_id": 0}),
+        ({"causal_conv1d", "gated_deltanet"}, {"causal_conv1d_update", "gated_deltanet_step"}),
+    )
+    _MODELS["zamba"] = (_v5_model("ZambaConfig", "ZambaForCausalLM", _ZAMBA), _MAMBA1_OPS)
 if hasattr(transformers, "xLSTMConfig"):
     _MODELS["xlstm"] = (_xlstm, ({"mlstm"}, {"mlstm"}))
 
@@ -300,11 +421,26 @@ _MIXERS = (
     "GraniteMoeHybridMambaLayer",
     "NemotronHMamba2Mixer",
     "Qwen3NextGatedDeltaNet",
+    "Qwen3_5GatedDeltaNet",
+    "Qwen3_5MoeGatedDeltaNet",
+    "Qwen4TextGatedDeltaNet",
+    "Qwen4MoeTextGatedDeltaNet",
+    "Qwen4ExpTextGatedDeltaNet",
+    "LaraMiniGatedDeltaNet",
+    "OlmoHybridGatedDeltaNet",
+    "ZambaMambaMixer",
+    "KimiLinearDeltaAttention",
+    "Glm5NextTextLinearAttention",
+    "BailingHybridDeltaAttention",
 )
 _MAMBA2_SEPARATE = {"causal_conv1d_update", "mamba2_step"}
+_MAMBA1_SEPARATE = {"causal_conv1d_update", "selective_scan"}
 _DELTANET_SEPARATE = {"causal_conv1d_update", "gated_deltanet_step"}
 # name -> (builder, config overrides, fused op, the separate decode ops it replaces)
 _FUSED_DECODE: dict[str, tuple[Callable[..., Any], dict[str, Any], str, set[str]]] = {
+    "mamba": (_mamba, {}, "mamba1_block_step", _MAMBA1_SEPARATE),
+    "falcon_mamba": (_falcon_mamba, {}, "mamba1_block_step", _MAMBA1_SEPARATE),
+    "jamba": (_jamba, {}, "mamba1_block_step", _MAMBA1_SEPARATE),
     "mamba2": (_mamba2, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
     "mamba2_groups": (_mamba2, {"n_groups": 2}, "mamba2_block_step", _MAMBA2_SEPARATE),
     # Falcon-H1 has no RMSNorm in the mixer by default; its norm is per group and may
@@ -336,6 +472,29 @@ _FUSED_DECODE: dict[str, tuple[Callable[..., Any], dict[str, Any], str, set[str]
 }
 if hasattr(transformers, "NemotronHConfig"):
     _FUSED_DECODE["nemotron_h"] = (_nemotron_h, {}, "mamba2_block_step", _MAMBA2_SEPARATE)
+if _V5:
+    _FUSED_DECODE.update(
+        (name, (build, {}, "gated_deltanet_block_step", _DELTANET_SEPARATE))
+        for name, build in _V5_DELTANET.items()
+    )
+    _FUSED_DECODE["zamba"] = (_MODELS["zamba"][0], {}, "mamba1_block_step", _MAMBA1_SEPARATE)
+    _FUSED_DECODE["qwen3_5_value_heads"] = (
+        _V5_DELTANET["qwen3_5"],
+        {"linear_num_value_heads": 8},
+        "gated_deltanet_block_step",
+        _DELTANET_SEPARATE,
+    )
+    # The recurrence of a non-fused step stays the model's own.
+    _FUSED_DECODE.update(
+        (name, (build, overrides, "kimi_delta_attention_block_step", {"causal_conv1d_update"}))
+        for name, build, overrides in (
+            ("kimi_linear", _V5_KDA["kimi_linear"], {}),
+            ("glm5_next", _V5_KDA["glm5_next"], {}),
+            ("glm5_next_unbounded", _V5_KDA["glm5_next"], {"linear_lower_bound": None}),
+            ("bailing_hybrid", _V5_KDA["bailing_hybrid"], {}),
+            ("bailing_hybrid_unbounded", _V5_KDA["bailing_hybrid"], {"kda_safe_gate": False}),
+        )
+    )
 # Largest difference of a mixer output from the separate kernels, relative to its largest
 # entry: accumulation order in fp32, one rounding per fused stage in the half dtypes.
 _FUSED_DECODE_TOL = {"float32": 1e-5, "bfloat16": 5e-2, "float16": 1e-2}
@@ -421,6 +580,29 @@ def test_cached_decode_runs_on_fused_block_step(name: str, dtype: str) -> None:
     assert worst <= _FUSED_DECODE_TOL[dtype], worst
 
 
+def test_mamba1_decode_runs_hooked_projections() -> None:
+    """The fused step multiplies with the weights of ``x_proj`` and ``dt_proj`` itself, so it
+    leaves a layer alone when one of them is more than its weight (an adapter, a hook)."""
+    import torch
+
+    torch.manual_seed(0)
+    model = _mamba().to("mps").eval()
+    layers = model.backbone.layers
+    layers[0].mixer.x_proj.register_forward_hook(lambda _m, _inp, out: 2 * out)
+    ids = torch.randint(1, 512, (2, 12), device="mps")
+    forced = torch.randint(1, 512, (4, 2), device="mps")
+    mask = torch.ones_like(ids)
+    with torch.no_grad(), metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+        with override_config(disabled_ops=("mamba1_block_step",)):
+            want = _forced_decode(model, ids, mask, forced)
+        metal_ssm.reset_dispatch_telemetry()
+        got = _forced_decode(model, ids, mask, forced)
+    ops_seen = {key[0] for key in metal_ssm.get_dispatch_telemetry()}
+    assert {"mamba1_block_step", "causal_conv1d_update"} <= ops_seen
+    for g, w in zip(got, want, strict=True):
+        assert float((g - w).abs().max() / w.abs().max()) < 1e-5
+
+
 def test_cached_decode_needing_gradients_keeps_separate_kernels() -> None:
     """The fused step has no backward: a cached call that needs gradients keeps the model's
     own branch, and gives the same output."""
@@ -450,7 +632,7 @@ def test_cached_decode_needing_gradients_keeps_separate_kernels() -> None:
 
 
 @_v5_only
-@pytest.mark.parametrize("name", ["mamba", "mamba2", "qwen3_next"])
+@pytest.mark.parametrize("name", ["mamba", "mamba2", "qwen3_next", "kimi_linear"])
 def test_cache_recording_past_states_can_be_cropped(name: str) -> None:
     """A cache that records its past (assisted decoding) keeps the model's own branch, so a
     rolled-back cache continues like the unpatched one."""
@@ -477,7 +659,9 @@ def test_cache_recording_past_states_can_be_cropped(name: str) -> None:
         metal_ssm.reset_dispatch_telemetry()
         got = run()
         ops = _ops(decode=True)
-    assert ops and not ops & {"mamba2_block_step", "gated_deltanet_block_step"}
+    # Kimi Delta Attention has no kernel for a separate step.
+    assert not {op for op in ops if op.endswith("_block_step")}
+    assert ops or name == "kimi_linear"
     for g, w in zip(got, want, strict=True):
         assert _rel(g, w) < 1e-4
 
@@ -506,6 +690,29 @@ def test_v5_cache_filled_by_the_unpatched_model() -> None:
     assert _rel(got, want) < 5e-2
 
 
+@_v5_only
+def test_qwen4_sigmoid_output_gate_keeps_separate_kernels() -> None:
+    """The fused step gates with SiLU only."""
+    import torch
+
+    torch.manual_seed(0)
+    model = _V5_DELTANET["qwen4"](output_gate_type="sigmoid").to("mps").eval()
+    ids = torch.randint(0, 512, (2, 33), device="mps")
+
+    def decode() -> Any:
+        with torch.no_grad():
+            cache = model(ids[:, :-1], use_cache=True).cache
+            metal_ssm.reset_dispatch_telemetry()
+            return model(ids[:, -1:], cache=cache, use_cache=True).logits
+
+    want = decode()
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+        got = decode()
+        assert _ops(decode=True) >= _DELTANET_SEPARATE
+        assert "gated_deltanet_block_step" not in _ops(decode=True)
+    assert _rel(got, want) < 1e-4
+
+
 def test_older_v5_models_stay_on_pytorch(monkeypatch):
     """The 5.x releases before the supported layout are left alone, with a warning."""
     from transformers.models.mamba2 import modeling_mamba2 as mod
@@ -526,8 +733,8 @@ def test_older_v5_models_stay_on_pytorch(monkeypatch):
 def test_mamba1_cached_decode_skips_position_waits(
     name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One-token cached Mamba-1 calls bypass the model's branch, which asks the GPU for the
-    cache position twice per layer, and give the same outputs."""
+    """Without the fused step, one-token cached Mamba-1 calls bypass the model's branch, which
+    asks the GPU for the cache position twice per layer, and give the same outputs."""
     import torch
 
     from metal_ssm.shims import transformers_patch as tp
@@ -543,7 +750,7 @@ def test_mamba1_cached_decode_skips_position_waits(
     pos = torch.tensor([48], device="mps")
 
     def run() -> tuple[list[Any], int, Any]:
-        with metal_ssm.patch_hf_models():
+        with metal_ssm.patch_hf_models(), override_config(disabled_ops=("mamba1_block_step",)):
             branch = type(mixers[0]).cuda_kernels_forward
             with mock.patch.object(
                 type(mixers[0]), "cuda_kernels_forward", autospec=True, side_effect=branch
@@ -695,9 +902,14 @@ def test_patched_under_autocast(name: str) -> None:
 
     build, (prefill_ops, _) = _MODELS[name]
     torch.manual_seed(0)
-    # Every token takes every expert: half rounding decides a near-tied choice, which the
-    # unpatched model does not repeat in fp32 either.
-    overrides = {"num_experts_per_tok": 4} if name == "granitemoehybrid" else {}
+    # Every token takes every expert, and GLM-5-Next attends to every token: half rounding
+    # decides a near-tied choice, which the unpatched model does not repeat in fp32 either.
+    overrides = {
+        "granitemoehybrid": {"num_experts_per_tok": 4},
+        "glm5_next": {"num_experts_per_tok": 4, "index_topk": 128},
+        "kimi_linear": {"num_experts_per_token": 4},
+        "bailing_hybrid": {"num_experts_per_token": 4},
+    }.get(name, {})
     model = build(**overrides).to("mps").eval()
     ids = torch.randint(0, 512, (2, 96), device="mps")
     forced = torch.randint(1, 512, (3, 2), device="mps")
@@ -822,11 +1034,14 @@ def test_dense_layers(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
         expect_tc = tier in dispatch._TORCH_LINEAR_TC_TIERS and dispatch._linear_tc_verify()
     assert on_tensor_ops == expect_tc
     if expect_tc:
-        # TF32 layers.  With random weights a mixture-of-experts model (Qwen3-Next) sends a
-        # few tokens to another expert, so only the typical position is bounded there.
+        # TF32 layers.  With random weights a mixture-of-experts model sends a few tokens to
+        # another expert, and the indexed attention of Qwen4 picks a few other ones, so only
+        # the typical position is bounded there.
         per_position = (fast - ref).abs().amax(-1) / ref.abs().max()
         assert float(per_position.median()) < 1e-2
-        assert name == "qwen3_next" or float(per_position.max()) < 2e-2
+        discrete = name in ("qwen3_next", "lara_mini") or name.startswith("qwen4")
+        discrete = discrete or name.endswith("_moe")
+        assert discrete or float(per_position.max()) < 2e-2
         assert float((fast.argmax(-1) == ref.argmax(-1)).float().mean()) > 0.95
     else:
         assert _rel(fast, ref) < 1e-4

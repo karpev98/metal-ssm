@@ -630,6 +630,21 @@ def _ssm_and_deltanet_permutations() -> list[tuple[SpecializationKey, str, str, 
                                     HARD_THREADGROUP_LIMIT_BYTES,
                                 )
                             )
+                        for pass_kind, entry in (
+                            ("conv", "mamba1_step_conv"),
+                            ("block_step", "mamba1_step_ssm"),
+                        ):
+                            key = SpecializationKey(
+                                framework=framework,  # type: ignore[arg-type]
+                                op_name="mamba1_block_step",
+                                pass_kind=pass_kind,
+                                effective_tier=tier,
+                                io_dtype=io_dtype,  # type: ignore[arg-type]
+                                d_state=d_state,
+                            )
+                            items.append(
+                                (key, "mamba1_step.metal", entry, HARD_THREADGROUP_LIMIT_BYTES)
+                            )
     return items
 
 

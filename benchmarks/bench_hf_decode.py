@@ -1,10 +1,11 @@
-"""Hugging Face Mamba-2 / Nemotron-H / Qwen3-Next cached decode: separate kernels vs the fused block step.
+"""Hugging Face Mamba / Nemotron-H / Qwen3-Next cached decode: separate kernels vs the fused block step.
 
 Builds a randomly initialized ``transformers`` model on ``mps``, patches it with
 ``metal_ssm.patch_hf_models()`` and lets ``generate`` decode fixed tokens (batch 1, one
 synchronization per token) after a short prefill.  Every state-space layer then runs its
 one-token step as the separate conv-update, state-update and norm calls (the block step
-disabled) or as one ``mamba2_block_step`` / ``gated_deltanet_block_step`` (the default).
+disabled) or as one ``mamba1_block_step`` / ``mamba2_block_step`` /
+``gated_deltanet_block_step`` (the default).
 The unpatched model is timed on the same tokens.  Nemotron-H needs ``transformers`` 5.
 
 The time per token is what ``generate`` takes between two tokens: embedding, the layers'
@@ -42,6 +43,8 @@ from metal_ssm.shims import transformers_patch
 
 _DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 _FUSED_OP = {
+    "mamba": "mamba1_block_step",
+    "falcon_mamba": "mamba1_block_step",
     "mamba2": "mamba2_block_step",
     "nemotron_h": "mamba2_block_step",
     "qwen3_next": "gated_deltanet_block_step",
@@ -50,6 +53,12 @@ _V5 = int(transformers.__version__.split(".")[0]) >= 5
 
 
 def _build(arch: str, d_model: int, layers: int, vocab: int, experts: int = 0) -> Any:
+    if arch in ("mamba", "falcon_mamba"):
+        name = "Mamba" if arch == "mamba" else "FalconMamba"
+        cfg = getattr(transformers, f"{name}Config")(
+            vocab_size=vocab, hidden_size=d_model, num_hidden_layers=layers, expand=2, state_size=16
+        )
+        return getattr(transformers, f"{name}ForCausalLM")(cfg)
     if arch == "mamba2":
         cfg = transformers.Mamba2Config(
             vocab_size=vocab,

@@ -17,6 +17,112 @@ Unless noted: Apple M5, bf16 inputs, one sequence, forward+backward timed as a t
 
 `gated_deltanet` uses in-kernel q/k L2 normalization; `mamba2_ssd` uses `ngroups = 1` and P = N. With packed batches (16 sequences in 32K tokens), forward+backward takes 102 / 124 / 53 ms (rwkv7 / gated_deltanet / mamba2_ssd) with 64×64 state and 140 / 119 / 59 ms with 128×128.
 
+## Gated DeltaNet: dense sequences on PyTorch
+
+`ops.gated_deltanet` as matmuls and a triangular solve (the default for dense sequences) against the recompute kernels (`checkpoint_policy=CheckpointPolicy()`). bf16, batch 1, in-kernel q/k normalization; forward / forward+backward, and the memory held between the two:
+
+| Heads (q/k, v), size, tokens | M5 Max, matmuls | M5 Max, kernels | M1 Pro, matmuls | M1 Pro, kernels | Memory, matmuls / kernels |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 16, 32, 128, 256 | 1.5 / 5.1 ms | 4.4 / 14.7 ms | 6.1 / 24 ms | 25 / 179 ms | 69 / 12 MB |
+| 16, 32, 128, 2048 | 9.3 / 37 ms | 29 / 117 ms | 45 / 185 ms | 201 / 1473 ms | 554 / 100 MB |
+| 16, 32, 128, 8192 | 38 / 147 ms | 92 / 450 ms | 175 / 742 ms | 815 / 5830 ms | 2219 / 403 MB |
+| 8, 8, 64, 2048 | 4.1 / 13 ms | 13 / 25 ms | 14 / 38 ms | 35 / 99 ms | 90 / 16 MB |
+
+The forward+backward and memory columns above, and the training steps below, were measured while the intermediates were kept for the backward. The backward now recomputes them, which makes a training step slower and keeps far less memory. On M1 Pro, forward+backward and the memory held between the two, on top of the inputs:
+
+| Heads (q/k, v), size, tokens | Kept intermediates | Recomputed (current) | Kernels |
+| :--- | ---: | ---: | ---: |
+| 16, 32, 128, 256 | 27 ms, 69 MB | 34 ms, 2 MB | 187 ms, 13 MB |
+| 16, 32, 128, 2048 | 196 ms, 555 MB | 256 ms, 17 MB | 1521 ms, 101 MB |
+| 16, 32, 128, 8192 | 781 ms, 2220 MB | 1086 ms, 67 MB | 5820 ms, 404 MB |
+| 8, 8, 64, 2048 | 64 ms, 91 MB | 84 ms, 2 MB | 100 ms, 17 MB |
+
+A stack of 8 layers (`d_model` 2048, 16 heads of 128, 2048 tokens, bf16) takes 1.44 / 1.80 / 6.73 s per training step and adds 3.7 / 1.2 / 1.1 GB at its peak, in the same order.
+
+In a whole model (`Qwen3Next`, `d_model` 2048, 3 Gated DeltaNet layers and 1 attention layer, dense MLPs, random weights) on M5 Max, unpatched / patched:
+
+| dtype, tokens | Prefill, 4.57.6 | Training step, 4.57.6 | Prefill, 5.27.1 | Training step, 5.27.1 |
+| :--- | ---: | ---: | ---: | ---: |
+| fp32, 256 | 23.2 / 17.1 ms | 76 / 52 ms | 17.5 / 17.0 ms | 60 / 52 ms |
+| fp32, 2048 | 132 / 113 ms | 624 / 399 ms | 116 / 106 ms | 545 / 389 ms |
+| bf16, 256 | 16.7 / 10.0 ms | 68 / 30 ms | 10.1 / 10.0 ms | 43 / 30 ms |
+| bf16, 2048 | 83 / 64 ms | 454 / 221 ms | 60 / 58 ms | 361 / 210 ms |
+
+`transformers` 5 has a triangular solve of its own, so its prefill is about as fast unpatched; the gain there is in training.
+
+## Kimi Delta Attention on PyTorch
+
+`ops.kimi_delta_attention` against the PyTorch code `transformers` 5.27.1 runs for Kimi Linear. 32 heads, K = V = 128, bf16, batch 1, in-kernel q/k normalization; unpatched / ours. "Held" is the memory kept between forward and backward.
+
+| Tokens | M5 Max, forward | M5 Max, fwd + bwd | M1 Pro, forward | M1 Pro, fwd + bwd | Held |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 5.5 / 0.3 ms | 17.8 / 1.7 ms | 23.5 / 0.4 ms | 66 / 6.2 ms | 0.23 / 0.02 GB |
+| 256 | 16.4 / 0.4 ms | 59 / 5.0 ms | 137 / 1.6 ms | 376 / 30 ms | 0.93 / 0.08 GB |
+| 2048 | 163 / 2.0 ms | 1087 / 39 ms | 1197 / 10.4 ms | out of memory (16 GB) / 184 ms | 7.43 / 0.67 GB |
+| 4096 | 348 / 3.7 ms | — | — / 21 ms | — | — |
+
+"Forward" is without a gradient (`torch.no_grad()`), where a kernel scans the tokens. The forward of a training step runs in chunks and takes 11 / 60 ms (M5 Max / M1 Pro) for 2048 tokens.
+
+Whole models with random weights: 3 Kimi Delta Attention layers and 1 attention layer, dense MLPs, vocabulary of 32768, bf16, batch 1. `KimiLinear` has `d_model` 2304, `BailingHybrid` 2560 (both 32 heads of 128), `Glm5Next` 4096 (64 heads of 128). Unpatched / patched:
+
+| Model | Prefill 512, M5 Max | Prefill 2048, M5 Max | Training step 512, M5 Max | Prefill 512, M1 Pro | Prefill 2048, M1 Pro |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `KimiLinear` | 114 / 13 ms | 536 / 56 ms | 444 / 59 ms | 1014 / 161 ms | — / 658 ms |
+| `Glm5Next` | 257 / 47 ms | 1193 / 184 ms | — | 2360 / 593 ms | — / 2565 ms |
+| `BailingHybrid` | 112 / 15 ms | 544 / 64 ms | 444 / 65 ms | 997 / 214 ms | — / 849 ms |
+
+A dash is a case that was not run. The released checkpoints have mixture-of-experts MLPs, which take a larger share of the time and were not measured in PyTorch. For cached decoding see [the fused steps](#block-decode-fused-steps).
+
+## Kimi Delta Attention on MLX
+
+`ops.kimi_delta_attention` against the reference recurrence in MLX ops (`disabled_ops=("kimi_delta_attention",)`). 32 heads, K = V = 128, bf16, batch 1, in-kernel q/k normalization; reference / kernels. "Peak" is the peak memory of a training step on M5 Max, above the inputs.
+
+| Tokens | M5 Max, forward | M5 Max, fwd + bwd | M1 Pro, forward | M1 Pro, fwd + bwd | Peak |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1.0 / 0.3 ms | 2.6 / 2.9 ms | 3.3 / 0.4 ms | 9.5 / 4.3 ms | 0.25 / 0.07 GB |
+| 256 | 11.9 / 0.5 ms | 56 / 3.2 ms | 47 / 1.4 ms | 241 / 14.7 ms | 2.48 / 0.36 GB |
+| 2048 | — / 2.0 ms | — / 21 ms | — / 10.2 ms | — / 115 ms | — / 1.64 GB |
+| 8192 | — / 7.5 ms | — / 84 ms | — / 36 ms | — / 421 ms | — / 4.91 GB |
+| 32768 | — / 30 ms | — / 367 ms | — | — | — / 18.5 GB |
+
+A dash is a case that was not run. The gradient pads to whole chunks of 64 tokens, so very short sequences gain nothing in training on M5. fp32 inputs take 1.7 / 40 ms (forward / forward and backward) for 2048 tokens on M5 Max, where the gradient needs three TF32 products for each fp32 one, and about the time of bf16 on M1 Pro.
+
+The forward is a scan over the tokens in one kernel; the gradient runs the forward again in chunks. MLX does not tell an op whether a gradient will follow, so a training step pays for both: measured in alternation with a chunked forward, 5 to 7% on M5 Max from 256 tokens on, for a forward 2.5 to 3.7 times faster. Long sequences with few or wide heads (`B * H * K * V` below 65536, or `K` above 192) stay on the chunks in both directions, which are up to 4.7 times faster there on M5 Max.
+
+`mlx-lm` 0.32.2 has a forward kernel for this recurrence too. Against it, including the decay and beta activations, with 32 heads of 128 in bf16; `mlx-lm` / ours:
+
+| Tokens | M5 Max | M1 Pro |
+| ---: | ---: | ---: |
+| 1 | 0.23 / 0.27 ms | 0.30 / 0.37 ms |
+| 16 | 0.23 / 0.25 ms | 0.47 / 0.49 ms |
+| 256 | 0.47 / 0.50 ms | 2.3 / 1.6 ms |
+| 2048 | 3.0 / 2.3 ms | 40 / 11 ms |
+| 8192 | 13.3 / 8.9 ms | 241 / 44 ms |
+
+That kernel has no gradient. Training through its loop of MLX ops takes 54 / 3.4 ms on M5 Max and 214 / 17 ms on M1 Pro for forward and backward over 256 tokens.
+
+In the released Kimi Linear 48B checkpoint, quantized to 4 bits (`mlx-community/Kimi-Linear-48B-A3B-Instruct-4bit`), the recurrence is a small part of the time and the kernels make no difference to speed. M5 Max, `mlx-lm` 0.32.2 as is / with its Kimi Delta Attention layers on our ops, prefill in steps of 2048 tokens:
+
+| | `mlx-lm` | Our ops |
+| :--- | ---: | ---: |
+| Prefill 512 | 134 ms | 133 ms |
+| Prefill 2048 | 378 ms | 376 ms |
+| Prefill 8192 | 1654 ms | 1642 ms |
+| Prefill 16384 | 3778 ms | 3754 ms |
+| Decode after 512, per token | 6.50 ms | 6.60 ms |
+| Decode after 8192, per token | 6.79 ms | 6.95 ms |
+
+Decoding, ms per token, for 4 layers with the projections of Kimi Linear (width 2304), a two-matrix MLP each and random weights:
+
+| dtype | Chip | Plain MLX | `mx.compile` | Fused step | Fused step in `mx.compile` | Without the block body |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| fp32 | M5 Max | 3.17 | 2.95 | 2.78 | 2.71 | 2.55 |
+| bf16 | M5 Max | 2.39 | 2.08 | 1.93 | 1.92 | 1.77 |
+| fp32 | M1 Pro | 9.23 | 8.09 | 8.58 | 8.22 | 7.63 |
+| bf16 | M1 Pro | 6.33 | 5.52 | 5.59 | 5.17 | 4.69 |
+
+The projections take most of the token, so the whole loop gains 8 to 24% over plain MLX. `mx.compile` alone gets close to the fused step, and on M1 Pro it is slightly faster, except in bf16 when the fused step is compiled too.
+
 ## Gated DeltaNet: tensor-op path vs recompute kernels (MLX)
 
 16 value heads, K = V = 128.
@@ -45,6 +151,17 @@ The chunk-parallel backward on M5 tensor ops is about 1.5× faster than the reco
 ## Block decode: fused steps
 
 Per-token decode of a stack of blocks (batch 1, one synchronization per token), with the block body as separate ops or as one fused block step. Both figures include the projection matmuls and the input RMSNorm, which are not fused. Best of 540 tokens, in ms: separate ops / fused step (speedup).
+
+Mamba-1 (`d_model` 1024, `d_inner` 2048, `d_state` 16, dt rank 64, conv width 4, 4 layers), `mamba1_block_step`. Here `x_proj` and `dt_proj` are part of the block and of the fused step:
+
+| Framework, dtype | M5 Max | M1 Pro |
+| :--- | ---: | ---: |
+| MLX, fp32 | 0.69 / 0.60 (1.2×) | 1.59 / 1.42 (1.1×) |
+| MLX, bf16 | 0.60 / 0.49 (1.2×) | 1.38 / 1.16 (1.2×) |
+| PyTorch, fp32 | 0.72 / 0.55 (1.3×) | 1.69 / 1.45 (1.2×) |
+| PyTorch, bf16 | 0.66 / 0.46 (1.4×) | 1.48 / 1.17 (1.3×) |
+
+On MLX most of that is also there without a kernel: the same block written in plain MLX ops under `mx.compile` takes 0.54 ms in fp32 and 0.42 ms in bf16 on M5 Max, about as long as the fused step (0.55 and 0.45 ms in that comparison; 0.50 and 0.38 ms with the model around the step compiled too). At `d_model` 2560 all of them are within 10% of each other, because `in_proj` and `out_proj` take most of the token. The step pays off mainly on PyTorch.
 
 Mamba-2 (`d_model` 1024, 32 heads of 64, `d_state` 64, conv width 4), `mamba2_block_step`:
 
@@ -111,10 +228,37 @@ The figures above are for `transformers` 4.57. Version 5 no longer reads the cac
 | `NemotronH`, bf16 | 1.88 | 1.88 | 1.50 | 1.25× |
 | `Qwen3Next`, bf16 | 3.36 | 3.17 | 2.82 | 1.19× |
 | `Qwen3Next`, 8 experts, bf16 | 3.76 | 3.61 | 3.23 | 1.16× |
+| `Qwen3_5` (`d_model` 2048, 4 layers), fp32 | 4.07 | 3.88 | 3.59 | 1.13× |
+| `Qwen3_5`, bf16 | 3.29 | 3.11 | 2.75 | 1.20× |
+| `Qwen3_5Moe`, 64 experts, fp32 | 4.45 | 4.29 | 3.95 | 1.13× |
+| `Qwen3_5Moe`, 64 experts, bf16 | 3.83 | 3.63 | 3.26 | 1.17× |
 
 Reproduce with `benchmarks/bench_hf_decode.py` (`--arch mamba2`, `--arch nemotron_h` or `--arch qwen3_next`).
 
-The gain is CPU-side dispatch overhead; the kernels themselves were already cheap. What remains is mostly the projections: the same loop with the block body removed takes 1.16 ms (M5 Max) and 3.56 ms (M1 Pro) for Gated DeltaNet in MLX fp32, and 0.44 and 1.02 ms for Mamba-2, so the Gated DeltaNet block has little left to fuse. Not measured on M2–M4. Reproduce with `benchmarks/bench_block_decode.py` (`--arch mamba2`, `--arch gated_deltanet` or `--arch rwkv7`).
+The Mamba-1 models on the same setup (`d_model` 1024, 4 layers, no MLPs), M5 Max, median ms per token:
+
+| Model, dtype | `transformers` | Unpatched | Separate kernels | Fused step | Fused vs unpatched |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `Mamba`, fp32 | 4.57 | 1.88 | 2.10 | 1.87 | 1.00× |
+| `Mamba`, bf16 | 4.57 | 1.76 | 1.94 | 1.63 | 1.08× |
+| `FalconMamba`, fp32 | 4.57 | 2.06 | 2.31 | 1.87 | 1.10× |
+| `FalconMamba`, bf16 | 4.57 | 2.00 | 2.29 | 1.64 | 1.22× |
+| `Mamba`, fp32 | 5.27.1 | 1.83 | 1.98 | 1.59 | 1.15× |
+| `Mamba`, bf16 | 5.27.1 | 1.76 | 1.89 | 1.35 | 1.30× |
+| `FalconMamba`, fp32 | 5.27.1 | 1.98 | 2.15 | 1.61 | 1.23× |
+| `FalconMamba`, bf16 | 5.27.1 | 1.94 | 2.11 | 1.37 | 1.41× |
+
+The state of Mamba-1 is small, so the model's own ops are already cheap for one token and the separate kernels lose to them; only the fused step gains. On M1 Pro the `generate` timings varied too much between runs for a table. `Jamba` and `Zamba` are tested but not timed. Reproduce with `benchmarks/bench_hf_decode.py` (`--arch mamba` or `--arch falcon_mamba`).
+
+The Kimi Delta Attention models of [the section above](#kimi-delta-attention-on-pytorch), bf16, median ms per token. "Conv kernel only" is the patch with `kimi_delta_attention_block_step` disabled, where the recurrence stays the model's own:
+
+| Model | M5 Max: unpatched | Conv kernel only | Fused step | M1 Pro: unpatched | Conv kernel only | Fused step |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `KimiLinear` | 3.63 | 3.84 | 3.09 (1.17×) | 12.10 | 12.55 | 10.26 (1.18×) |
+| `Glm5Next` | 10.57 | 10.77 | 9.93 (1.06×) | 34.02 | 34.60 | 31.39 (1.08×) |
+| `BailingHybrid` | 4.10 | 4.34 | 3.61 (1.14×) | 14.43 | 14.82 | 12.47 (1.16×) |
+
+The gain is CPU-side dispatch overhead; the kernels themselves were already cheap. What remains is mostly the projections: the same loop with the block body removed takes 1.16 ms (M5 Max) and 3.56 ms (M1 Pro) for Gated DeltaNet in MLX fp32, and 0.44 and 1.02 ms for Mamba-2, so the Gated DeltaNet block has little left to fuse. Not measured on M2–M4. Reproduce with `benchmarks/bench_block_decode.py` (`--arch mamba1`, `--arch mamba2`, `--arch gated_deltanet` or `--arch rwkv7`).
 
 On PyTorch the separate decode ops (`causal_conv1d_update`, `mamba2_step`, `gated_deltanet_step`, `selective_scan_step`, single-token `rwkv7`, ...) reuse their kernel parameter buffers between calls: uploading a fresh one from the host costs about 0.2 ms per call on MPS, several times the kernel itself. With the buffers cached, the three-op PyTorch Mamba-2 rows above went from 4.83 / 4.76 / 14.65 ms to the figures shown on M1 Pro and from 2.16 / 2.16 / 6.40 ms on M5 Max, and a Mamba-1 block step (`d_model` 768, M1 Pro) from 0.85 to 0.38 ms per layer.
 

@@ -252,9 +252,18 @@ class TestGatedDeltaNetForwardAndDecode:
         b_t = torch.tensor(data["beta"], device="mps", dtype=tdtype)
         s0_t = torch.tensor(data["s0"], device="mps", dtype=tdtype)
 
+        # A checkpoint policy keeps the call on the kernels.
+        policy = metal_ssm.CheckpointPolicy()
         with metal_ssm.override_config(disable_fused_tiles=False):
             out_fused, st_fused = metal_ssm.ops.gated_deltanet(
-                q_t, k_t, v_t, g_t, b_t, initial_state=s0_t, return_final_state=True
+                q_t,
+                k_t,
+                v_t,
+                g_t,
+                b_t,
+                initial_state=s0_t,
+                return_final_state=True,
+                checkpoint_policy=policy,
             )
         with metal_ssm.override_config(disable_fused_tiles=True):
             out_hybrid, st_hybrid = metal_ssm.ops.gated_deltanet(
@@ -1208,3 +1217,57 @@ class TestGatedDeltaNetReferenceFallbackAndValidation:
             metal_ssm.ops.gated_deltanet_quant_step(
                 u_t, qw_t, sc_t, zp_t, qt_q, kt_q[:, :1], gt_q, bt_q, stt_q
             )
+
+
+@pytest.mark.requires_torch_mps
+@pytest.mark.parametrize("scale", [None, 0.3])
+@pytest.mark.parametrize("l2norm", [False, True])
+@pytest.mark.parametrize("seq_len", [1, 64, 150])
+def test_torch_matmul_path_matches_kernels(seq_len: int, l2norm: bool, scale: float | None) -> None:
+    """Dense calls run as matmuls; outputs, final state and gradients equal the kernels'."""
+    import torch
+
+    rng = np.random.default_rng(77)
+    data = _sample_deltanet_np(rng, batch=2, seq_len=seq_len, h_k=2, h_v=4, k_dim=64, v_dim=128)
+    names = ("q", "k", "v", "g", "beta", "s0")
+    results = []
+    for policy, path in ((None, True), (metal_ssm.CheckpointPolicy(), False)):
+        args = [torch.tensor(data[n], device="mps", requires_grad=True) for n in names]
+        metal_ssm.reset_dispatch_telemetry()
+        with metal_ssm.override_config(profile_dispatch=True):
+            out, state = metal_ssm.ops.gated_deltanet(
+                *args[:5],
+                initial_state=args[5],
+                return_final_state=True,
+                use_qk_l2norm_in_kernel=l2norm,
+                scale=scale,
+                checkpoint_policy=policy,
+            )
+        ran = {key[5] for key in metal_ssm.get_dispatch_telemetry()}
+        assert ("matmul" in ran) is path, ran
+        ((out**2).sum() + (state**2).sum()).backward()
+        results.append([out, state, *(a.grad for a in args)])
+    for name, got, want in zip(("out", "state", *names), *results, strict=True):
+        err = float((got - want).abs().max() / want.abs().max().clamp_min(1e-12))
+        assert err < 2e-5, (name, err)
+
+
+@pytest.mark.requires_torch_mps
+def test_torch_matmul_training_holds_no_intermediates() -> None:
+    """Between forward and backward the dense path keeps little more than its output."""
+    import torch
+
+    rng = np.random.default_rng(78)
+    data = _sample_deltanet_np(rng, batch=1, seq_len=1024, h_k=4, h_v=4, k_dim=64, v_dim=64)
+    args = [
+        torch.tensor(data[n], device="mps", requires_grad=True)
+        for n in ("q", "k", "v", "g", "beta")
+    ]
+    metal_ssm.ops.gated_deltanet(*args).sum().backward()
+    torch.mps.synchronize()
+    before = torch.mps.current_allocated_memory()
+    out = metal_ssm.ops.gated_deltanet(*args)
+    torch.mps.synchronize()
+    held = torch.mps.current_allocated_memory() - before
+    assert held < 3 * out.numel() * out.element_size(), held
+    out.sum().backward()

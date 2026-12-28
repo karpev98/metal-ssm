@@ -10,6 +10,7 @@ from metal_ssm.shims._dtypes import as_dtype_of
 
 __all__ = [
     "chunk_gated_delta_rule",
+    "chunk_kimi_delta_attention",
     "chunk_rwkv6",
     "fused_recurrent_gated_delta_rule",
     "fused_recurrent_rwkv6",
@@ -85,6 +86,34 @@ def chunk_gated_delta_rule(
         out = _transpose_4d_head_first(out)
 
     return out, final_state
+
+
+def chunk_kimi_delta_attention(
+    query: Any,
+    key: Any,
+    value: Any,
+    g: Any,
+    beta: Any,
+    initial_state: Any = None,
+    output_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> tuple[Any, Any]:
+    """Stand-in for the ``chunk_kimi_delta_attention`` of the ``transformers`` models.
+
+    The decay ``g`` has one value per head and channel, ``(B, T, H, K)``.  The state is fp32.
+    """
+    ops = importlib.import_module("metal_ssm.ops")
+    out, state = ops.kimi_delta_attention(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        initial_state=initial_state,
+        return_final_state=True,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+    return out, (state if output_final_state else None)
 
 
 def fused_recurrent_gated_delta_rule(

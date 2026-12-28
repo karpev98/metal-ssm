@@ -60,11 +60,14 @@ _DEFAULT_SHADER_FILES: dict[str, str] = {
     "gated_deltanet_step": "gated_deltanet.metal",
     "gated_deltanet_quant_step": "gated_deltanet.metal",
     "gated_deltanet_block_step": "gated_deltanet.metal",
+    "kimi_delta_attention": "kimi_delta.metal",
+    "kimi_delta_attention_block_step": "kimi_delta.metal",
     "varlen_tile_map": "varlen_tile_map.metal",
     "rwkv4": "rwkv4.metal",
     "rwkv7": "rwkv7.metal",
     "rwkv7_block_step": "rwkv7.metal",
     "selective_scan": "selective_scan.metal",
+    "mamba1_block_step": "mamba1_step.metal",
     "mlstm": "mlstm.metal",
     "slstm": "slstm.metal",
 }
@@ -116,6 +119,11 @@ _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
     ("gated_deltanet_block_step", "step"): "deltanet_block_decode_step",
     ("gated_deltanet_block_step", "block_step"): "deltanet_block_decode_step",
     ("gated_deltanet", "bwd"): "deltanet_recompute_bwd",
+    ("kimi_delta_attention", "fwd"): "kda_gram_fwd",
+    ("kimi_delta_attention", "bwd"): "kda_gram_bwd",
+    ("kimi_delta_attention", "scan_fwd"): "kda_scan_fwd",
+    ("kimi_delta_attention", "block_step"): "kda_block_decode_step",
+    ("kimi_delta_attention_block_step", "block_step"): "kda_block_decode_step",
     ("varlen_tile_map", "fwd"): "build_varlen_tile_map",
     ("rwkv4", "fwd"): "rwkv4_fwd",
     ("rwkv4", "bwd"): "rwkv4_bwd",
@@ -128,6 +136,8 @@ _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
     ("selective_scan", "fwd"): "selective_scan_fwd",
     ("selective_scan", "bwd"): "selective_scan_bwd",
     ("selective_scan", "step"): "selective_scan_step",
+    ("mamba1_block_step", "conv"): "mamba1_step_conv",
+    ("mamba1_block_step", "block_step"): "mamba1_step_ssm",
     ("mlstm", "scan_fwd"): "mlstm_scan_fwd",
     ("mlstm", "scan_bwd"): "mlstm_scan_bwd",
     ("slstm", "fwd"): "slstm_fwd",
@@ -364,6 +374,23 @@ def _is_blocked(mod_name: str) -> bool:
     return mod_name in sys.modules and sys.modules[mod_name] is None
 
 
+def _mamba1_step_shapes(d_state: int, conv_width: int) -> list[tuple[int, ...]]:
+    """Shapes of the positional arguments of ``ops.mamba1_block_step`` for one channel."""
+    kw = max(2, conv_width)
+    return [
+        (1, 2),
+        (1, 1, kw - 1),
+        (1, 1, d_state),
+        (1, kw),
+        (1,),
+        (1 + 2 * d_state, 1),
+        (1, 1),
+    ] + [
+        (1, d_state),
+        (1,),
+    ]
+
+
 def _warmup_mlx_single(
     ops_mod: Any,
     mx: Any,
@@ -502,6 +529,36 @@ def _warmup_mlx_single(
                 mx.zeros((qkv_ch, 4), dtype=mx_dtype),
             )
             mx.eval(blk_d)
+        except UnsupportedConfigurationError:
+            pass
+
+    if op_filter in (None, "mamba1_block_step"):
+        m1_shapes = _mamba1_step_shapes(min(d_state, 16), conv_width)
+        try:
+            mx.eval(ops_mod.mamba1_block_step(*(mx.zeros(s, dtype=mx_dtype) for s in m1_shapes)))
+        except UnsupportedConfigurationError:
+            pass
+
+    if op_filter in (None, "kimi_delta_attention", "kimi_delta_attention_block_step"):
+        try:
+
+            def _kda_loss(*args: Any) -> Any:
+                return mx.sum(ops_mod.kimi_delta_attention(*args))
+
+            shapes = [(1, 64, 1, d) for d in (d_state, d_state, head_dim, d_state)]
+            seqs = [mx.zeros(s, dtype=mx_dtype) for s in (*shapes, (1, 64, 1))]
+            mx.eval(mx.value_and_grad(_kda_loss, argnums=(0, 1, 2, 3, 4))(*seqs))
+            kda_ch = 2 * d_state + head_dim
+            mx.eval(
+                ops_mod.kimi_delta_attention_block_step(
+                    mx.zeros((1, kda_ch), dtype=mx_dtype),
+                    mx.zeros((1, d_state), dtype=mx_dtype),
+                    mx.zeros((1, 1), dtype=mx_dtype),
+                    mx.zeros((1, kda_ch, 3), dtype=mx_dtype),
+                    mx.zeros((1, 1, d_state, head_dim)),
+                    mx.zeros((kda_ch, 4), dtype=mx_dtype),
+                )
+            )
         except UnsupportedConfigurationError:
             pass
 
@@ -654,6 +711,45 @@ def _warmup_torch_single(
         except UnsupportedConfigurationError:
             pass
 
+    if op_filter in (None, "mamba1_block_step"):
+        m1_shapes = _mamba1_step_shapes(min(d_state, 16), conv_width)
+        try:
+            ops_mod.mamba1_block_step(
+                *(torch_mod.zeros(s, dtype=t_dtype, device="mps") for s in m1_shapes)
+            )
+        except UnsupportedConfigurationError:
+            pass
+
+    if op_filter in (None, "kimi_delta_attention", "kimi_delta_attention_block_step"):
+        try:
+
+            def _zeros(*shape: int, grad: bool = False, dtype: Any = t_dtype) -> Any:
+                return torch_mod.zeros(shape, dtype=dtype, device="mps", requires_grad=grad)
+
+            y_kda = ops_mod.kimi_delta_attention(
+                _zeros(1, 64, 1, d_state, grad=True),
+                _zeros(1, 64, 1, d_state, grad=True),
+                _zeros(1, 64, 1, head_dim, grad=True),
+                _zeros(1, 64, 1, d_state, grad=True),
+                _zeros(1, 64, 1, grad=True),
+            )
+            y_kda.sum().backward()
+            ops_mod.kimi_delta_attention(
+                *(_zeros(1, 64, 1, d) for d in (d_state, d_state, head_dim, d_state)),
+                _zeros(1, 64, 1),
+            )
+            ch = 2 * d_state + head_dim
+            ops_mod.kimi_delta_attention_block_step(
+                _zeros(1, ch),
+                _zeros(1, d_state),
+                _zeros(1, 1),
+                _zeros(1, ch, 3),
+                _zeros(1, 1, d_state, head_dim, dtype=torch_mod.float32),
+                _zeros(ch, 4),
+            )
+        except UnsupportedConfigurationError:
+            pass
+
 
 def warmup(configs: Iterable[SpecializationKey] | None = None) -> int:
     """Pre-compile and cache shaders for ``configs`` (or canonical ``chunk_size=64`` shapes).
@@ -766,9 +862,12 @@ def warmup(configs: Iterable[SpecializationKey] | None = None) -> int:
             "mamba2_ssd",
             "mamba2_step",
             "mamba2_block_step",
+            "mamba1_block_step",
             "gated_deltanet",
             "gated_deltanet_step",
             "gated_deltanet_block_step",
+            "kimi_delta_attention",
+            "kimi_delta_attention_block_step",
         ):
             with override_config(
                 disabled_ops=frozenset(),

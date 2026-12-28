@@ -1,6 +1,6 @@
 # metal-ssm
 
-Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, Mamba-2, Gated DeltaNet, RWKV-4 to RWKV-7, xLSTM (mLSTM and sLSTM) and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`).
+Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, Mamba-2, Gated DeltaNet, Kimi Delta Attention, RWKV-4 to RWKV-7, xLSTM (mLSTM and sLSTM) and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`).
 
 - **Training and inference:** forward, backward, and single-token decode steps.
 - **Variable-length batches:** packed sequences via `cu_seqlens`, with per-sequence initial and final states.
@@ -100,7 +100,7 @@ model = keras.Model(inputs, keras.layers.Dense(1000)(h))
 
 ## Hugging Face models
 
-`patch_hf_models()` routes the RWKV, Mamba, Mamba-2, Gated DeltaNet and xLSTM layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code. Only the architectures in the table below are affected: attention models are left alone, and in hybrid models the attention layers stay on PyTorch.
+`patch_hf_models()` routes the RWKV, Mamba, Mamba-2, Gated DeltaNet, Kimi Delta Attention and xLSTM layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code. Only the architectures in the table below are affected: attention models are left alone, and in hybrid models the attention layers stay on PyTorch.
 
 > `patch_hf_models()` and `unpatch_hf_models()` were called `patch_transformers()` and `unpatch_transformers()` up to version 0.1.3. The old names still work and emit a `FutureWarning`; they will be removed in a future release.
 
@@ -128,16 +128,24 @@ print(tokenizer.decode(out[0]))
 | Hub remote code `Rwkv5` (World) | `RWKV/rwkv-5-world-*` | WKV with bonus, decode step |
 | Hub remote code `Rwkv6` | `RWKV/v6-Finch-*-HF` | WKV with bonus, decode step |
 | Hub remote code `RWKV7` (`fla`) | `fla-hub/rwkv7-*` (e.g. `rwkv7-0.1B-g1`, `rwkv7-1.5B-world`) | whole model ported to PyTorch; generalized delta rule, decode step |
-| `Mamba` | Mamba | conv, selective scan, decode step |
-| `FalconMamba` | Falcon-Mamba | conv, selective scan, decode step |
-| `Jamba` | Jamba | conv, selective scan, decode step |
+| `Mamba` | Mamba | conv, selective scan, fused decode step |
+| `FalconMamba` | Falcon-Mamba | conv, selective scan, fused decode step |
+| `Jamba` | Jamba | conv, selective scan, fused decode step |
 | `Mamba2` | Mamba-2, Codestral Mamba | conv, SSD scan, fused decode step |
 | `FalconH1` | Falcon-H1 | conv, SSD scan, fused decode step |
 | `Bamba` | Bamba | conv, SSD scan, fused decode step |
 | `Zamba2` | Zamba2 | conv, SSD scan, fused decode step |
 | `GraniteMoeHybrid` | Granite 4.0 hybrid (H) | conv, SSD scan, fused decode step |
 | `NemotronH` | Nemotron-H (`transformers` 5) | conv, SSD scan, fused decode step |
+| `Zamba` | Zamba (`transformers` 5) | conv, selective scan, fused decode step |
 | `Qwen3Next` | Qwen3-Next | conv, Gated DeltaNet, fused decode step |
+| `Qwen3_5`, `Qwen3_5Moe` | Qwen3.5 (`transformers` 5) | conv, Gated DeltaNet, fused decode step |
+| `Qwen4`, `Qwen4Moe`, `Qwen4Exp` | Qwen4 (`transformers` 5) | conv, Gated DeltaNet, fused decode step |
+| `LaraMini` | Lara 4 Mini (`transformers` 5) | conv, Gated DeltaNet, fused decode step |
+| `OlmoHybrid` | OLMo Hybrid (`transformers` 5) | conv, Gated DeltaNet, decode step |
+| `KimiLinear` | Kimi Linear (`transformers` 5) | conv, Kimi Delta Attention, fused decode step |
+| `Glm5Next` | GLM-5-Next (`transformers` 5) | conv, Kimi Delta Attention, fused decode step |
+| `BailingHybrid` | Bailing Hybrid (`transformers` 5) | conv, Kimi Delta Attention, fused decode step |
 | `xLSTM` | xLSTM-7B (`NX-AI/xLSTM-7b`) | mLSTM recurrence, decode step |
 
 - Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path on small random-weight configs (`transformers` 4.57, 5.26 and 5.27). `transformers` 4.48 to 4.57 and 5.26 or newer are supported; on 5.0 to 5.25 these models stay on PyTorch, with a warning. The Hub remote-code RWKV-5 and RWKV-6 models are not tested on `transformers` 5.
@@ -157,10 +165,13 @@ Per-family notes, the remote-code details and the checks on the xLSTM-7B, Granit
 | `mamba2_block_step` | Mamba-2 block decode: conv update, SSD step, gate and RMSNorm in one call | — | yes | — |
 | `gated_deltanet`, `gated_deltanet_step` | Gated DeltaNet | yes | `gated_deltanet_step` | yes |
 | `gated_deltanet_block_step` | Gated DeltaNet block decode: conv update, decay and beta activations, delta-rule step, gate and per-head RMSNorm in one call | — | yes | — |
+| `kimi_delta_attention` | Kimi Delta Attention: Gated DeltaNet with a decay per key channel | yes | — | — |
+| `kimi_delta_attention_block_step` | Kimi Delta Attention block decode: conv update, decay and beta activations, delta-rule step, per-head RMSNorm and gate in one call | — | yes | — |
 | `rwkv4` | RWKV-4 WKV (`transformers` `Rwkv` state format) | yes | single-token calls | — |
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |
 | `rwkv7_block_step` | RWKV-7 time-mixing decode: decay, learning-rate and value-mix activations, key normalization, state update, per-head GroupNorm, output correction and gate in one call | — | yes | — |
 | `selective_scan`, `selective_scan_step` | Mamba-1 selective scan (S6), `d_state <= 16` | yes | `selective_scan_step` | — |
+| `mamba1_block_step` | Mamba-1 block decode: conv update, `x_proj`, `dt_proj`, selective-scan step and gate in one call | — | yes | — |
 | `rwkv6`, `rwkv5` | RWKV-6 / RWKV-5 linear attention with bonus (runs on the `rwkv7` kernels) | yes | — | yes |
 | `mlstm` | xLSTM mLSTM (matrix memory with exponential gating) | yes | single-token calls | — |
 | `slstm` | xLSTM sLSTM (scalar memory with recurrent memory mixing), `D <= 1024` | yes | single-token calls | — |
@@ -202,7 +213,7 @@ with metal_ssm.override_config(fp32_matmul_precision="high", chunk_block_mb=1024
 
 | Variable | Values | Effect |
 | :--- | :--- | :--- |
-| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv4`, `rwkv7`, `selective_scan`, `mlstm`, `slstm`, `linear` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
+| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `kimi_delta_attention`, `rwkv4`, `rwkv7`, `selective_scan`, `mlstm`, `slstm`, `linear` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
 | `METAL_SSM_FORCE_TIER` | `TIER_M1` (`M1`), `TIER_M2_M4` (`M2_M4`), `TIER_M5` (`M5`) | Use an equal or lower hardware tier; raises `UnsupportedConfigurationError` above the host GPU. |
 | `METAL_SSM_FP32_MATMUL_PRECISION` | `highest` (default), `high` | MLX, fp32 inputs on GPUs with TF32 (M5): `highest` keeps full fp32 accuracy (3×TF32 matmuls, full-fp32 tensor ops); `high` uses one TF32 pass (~1e-3 relative error, faster). bf16 / fp16 inputs always use TF32. The reference fallback honors it too. PyTorch on M5: `high` also runs the `mlstm` and `mamba2_ssd` tensor-op forwards in TF32 and moves fp32 `ops.linear` (the dense layers of a patched `transformers` model) from PyTorch's matmul to a TF32 tensor-op kernel, about 3x faster. |
 | `METAL_SSM_CHUNK_BLOCK_MB` | unset / `0` (default), MiB | MLX: cap the fp32 intermediates of the chunk-parallel `mamba2_ssd` and `gated_deltanet` paths (see [the measurements](https://github.com/karpev98/metal-ssm/blob/main/docs/performance.md#capping-memory-with-metal_ssm_chunk_block_mb)). |
@@ -218,9 +229,9 @@ The RWKV-7 chunked backward can be switched off with the module flags `metal_ssm
 
 - `benchmarks/bench_state_space.py`: compares `mamba2_ssd`, `gated_deltanet` and `rwkv7` (MLX or PyTorch, dense or packed; `--rwkv7-both` times both RWKV-7 backwards).
 - `benchmarks/profile_rwkv7.py`: splits an RWKV-7 training step into stages.
-- `benchmarks/bench_block_decode.py`: per-token Mamba-2, Gated DeltaNet or RWKV-7 block decode, separate ops vs the fused block step.
+- `benchmarks/bench_block_decode.py`: per-token Mamba-1, Mamba-2, Gated DeltaNet or RWKV-7 block decode, separate ops vs the fused block step.
 - `benchmarks/bench_rwkv7_decode.py`: per-token decode of the whole RWKV-7 model (`metal_ssm.models.rwkv7`), separate ops vs the fused block step.
-- `benchmarks/bench_hf_decode.py`: per-token `generate` of a patched `transformers` Mamba-2 or Qwen3-Next model, separate ops vs the fused block step.
+- `benchmarks/bench_hf_decode.py`: per-token `generate` of a patched `transformers` Mamba, Falcon-Mamba, Mamba-2, Nemotron-H or Qwen3-Next model, separate ops vs the fused block step.
 - `benchmarks/check_xlstm_7b.py`: compares the patched xLSTM-7B checkpoint with unpatched `transformers` (logits, generation, cache, gradients, prefill speed; 27.5 GB download); `--matmul-precision high` checks the TF32 dense path.
 - `benchmarks/check_hf_dense.py`: times the prefill and greedy decoding of any supported `transformers` checkpoint unpatched, patched and patched with `fp32_matmul_precision="high"`, and compares the logits (`--model`, `--dtype`, `--tokens`; `--profile` splits the time into dense layers, attention product and the Metal ops).
 - `benchmarks/run_benchmarks.py`: performance, unified-memory and release-gate benchmarks.

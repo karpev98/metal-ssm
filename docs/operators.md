@@ -31,7 +31,9 @@ h = h + out_proj(y)
 
 Chunked Gated DeltaNet over head-last inputs, with fp32 WY (Householder) triangular solves, optional in-kernel q/k L2 normalization, a recomputing backward and a single-step decode.
 
-`gated_deltanet_block_step` is the fused decode path for a whole Gated DeltaNet block (the Qwen3-Next layout): it takes the projections before the short convolution, `qkv` of shape `(B, 2 * H_k * K + H_v * V)` laid out `[q | k | v]`, together with the per-head decay input `a` and beta input `b` (both `(B, H_v)`), and does everything up to `o_proj`. One kernel runs the causal-conv update over `[q | k | v]`, the decay `A * softplus(a + dt_bias)` and `beta = sigmoid(b)`, the optional q/k L2 normalization and the delta-rule state update with its readout; the per-head RMSNorm and `SiLU(gate)` follow in the same call. It replaces `causal_conv1d_update` + `gated_deltanet_step` + `rmsnorm_gated` and the framework activations between them, keeps intermediate values in fp32, and returns new state tensors (inputs are not modified). Conv widths 2 to 4, `H_k` dividing `H_v`, norm weight of shape `(V,)` or `(H_v * V,)`, decode only (no gradients). Without `A`, `a` is taken as the log decay itself. `patch_hf_models()` uses it for the cached one-token call of Qwen3-Next ([details](huggingface.md#cached-decoding)).
+On PyTorch, dense sequences (no `cu_seqlens`) run as fp32 matmuls and one batched triangular solve per chunk of 64 tokens. The backward recomputes that forward and differentiates it with autograd, so between forward and backward a layer keeps little more than its inputs and output ([measurements](performance.md#gated-deltanet-dense-sequences-on-pytorch)). Packed sequences always use the recompute kernels; `checkpoint_policy=metal_ssm.CheckpointPolicy()` selects them for dense ones.
+
+`gated_deltanet_block_step` is the fused decode path for a whole Gated DeltaNet block (the Qwen3-Next layout): it takes the projections before the short convolution, `qkv` of shape `(B, 2 * H_k * K + H_v * V)` laid out `[q | k | v]`, together with the per-head decay input `a` and beta input `b` (both `(B, H_v)`), and does everything up to `o_proj`. One kernel runs the causal-conv update over `[q | k | v]`, the decay `A * softplus(a + dt_bias)` and `beta = sigmoid(b)`, the optional q/k L2 normalization and the delta-rule state update with its readout; the per-head RMSNorm and `SiLU(gate)` follow in the same call. It replaces `causal_conv1d_update` + `gated_deltanet_step` + `rmsnorm_gated` and the framework activations between them, keeps intermediate values in fp32, and returns new state tensors (inputs are not modified). Conv widths 2 to 4, `H_k` dividing `H_v`, norm weight of shape `(V,)` or `(H_v * V,)`, decode only (no gradients). Without `A`, `a` is taken as the log decay itself. `patch_hf_models()` uses it for the cached one-token call of Qwen3-Next and Qwen3.5 ([details](huggingface.md#cached-decoding)).
 
 ```python
 out, conv_state, state = ops.gated_deltanet_block_step(
@@ -39,6 +41,33 @@ out, conv_state, state = ops.gated_deltanet_block_step(
     A=A, dt_bias=dt_bias, norm_weight=norm_weight, norm_eps=1e-6,
 )
 h = h + o_proj(out)
+```
+
+## `kimi_delta_attention` / `kimi_delta_attention_block_step`
+
+Kimi Delta Attention, the linear attention of Kimi Linear, GLM-5-Next and Bailing Hybrid: Gated DeltaNet with one decay per key channel instead of one per head.
+
+```text
+S'  = diag(exp(g_t)) S_{t-1}
+S_t = S' + beta_t k_t (v_t - S'^T k_t)^T,    out_t = S_t^T (scale * q_t)
+```
+
+`q, k, g` have shape `(B, L, H, K)`, `v` `(B, L, H, V)`, `beta` `(B, L, H)` and the state `(B, H, K, V)`; `g` is the log decay, at most 0, and `scale` defaults to `K ** -0.5`. Everything runs in fp32 and the state stays fp32 whatever the inputs are.
+
+Without a gradient one kernel scans the sequence token by token. For the gradient, and for the long sequences with few or wide heads where it is faster, each chunk of 64 tokens is one triangular solve, as for `gated_deltanet` on PyTorch. A decay per channel does not factor out of the key products of the solve, so one kernel computes them token by token and another their gradient; nothing of size 64 × 64 × `K` is formed. Packed sequences (`cu_seqlens`) are not supported. See the measurements for [PyTorch](performance.md#kimi-delta-attention-on-pytorch) and [MLX](performance.md#kimi-delta-attention-on-mlx).
+
+On MLX the products of matrices in the chunks follow `fp32_matmul_precision` like the other matmul paths: on M5 half inputs use TF32, which leaves the final state accurate to about 1e-3 instead of 1e-6. fp32 inputs keep full precision by default.
+
+`kimi_delta_attention_block_step` decodes one token of a whole block, from the projections before the short convolution to `o_proj`. The decay input `f` `(B, H * K)` becomes `-decay_rate * softplus(f + dt_bias)`, or with `decay_lower_bound` `bound * sigmoid(decay_rate * (f + dt_bias))`, the form of GLM-5-Next. The output is RMS-normalized per head and multiplied by `sigmoid(gate)`. Conv widths 2 to 4, decode only (no gradients).
+
+```python
+out, state = ops.kimi_delta_attention(
+    q, k, v, g, beta, use_qk_l2norm_in_kernel=True, return_final_state=True
+)
+out, conv_state, state = ops.kimi_delta_attention_block_step(
+    qkv, f, b, conv_state, state, conv_weight, None, gate,
+    decay_rate=A_log.exp(), dt_bias=dt_bias, norm_weight=norm_weight,
+)
 ```
 
 ## `rwkv4`
@@ -93,7 +122,7 @@ out, state = ops.rwkv7_block_step(
 h = h + o_proj(out)
 ```
 
-## `selective_scan` / `selective_scan_step`
+## `selective_scan` / `selective_scan_step` / `mamba1_block_step`
 
 Mamba-1 selective scan with a per-channel fp32 state of `N` entries:
 
@@ -109,6 +138,16 @@ y_t     = (C_t . h_t + D * x_t) * silu(z_t)
 y, final_state = ops.selective_scan(
     x, dt, A, B, C, D, z, dt_bias=dt_bias, dt_softplus=True, return_final_state=True
 )
+```
+
+`mamba1_block_step` is the fused decode path for a whole Mamba-1 block. It takes the `in_proj` output `xz` of shape `(B, 2 * D)`, laid out `[x | z]`, and does everything up to `out_proj`: the causal-conv update with its activation, `x_proj`, the split into `dt`, `B` and `C`, `dt_proj` with its bias and softplus, the state update and the `silu(z)` gate. The two small projections are part of the kernels, so it takes their weights in the layout of `nn.Linear`: `x_proj` `(R + 2N, D)` and `dt_proj` `(D, R)`. An `x_proj` of shape `(G, R + 2N, D / G)` gives every group of consecutive channels its own projection (the heads of Zamba). `param_norm_eps` RMS-normalizes `dt`, `B` and `C`, each on its own, before they are used (Falcon-Mamba and Jamba; `param_norm_weight` holds the weights of the three norms one after the other). Intermediate values stay in fp32, and new states are returned (the SSM state in fp32; inputs are not modified). Conv widths 2 to 4, decode only (no gradients); `N > 16` or `R + 2N > 1024` runs the reference. `patch_hf_models()` uses it for the cached one-token call of the Mamba-1 models ([details](huggingface.md#cached-decoding)).
+
+```python
+y, conv_state, ssm_state = ops.mamba1_block_step(
+    in_proj(h), conv_state, ssm_state, conv_weight, conv_bias,
+    x_proj.weight, dt_proj.weight, A_log, D, dt_bias=dt_proj.bias,
+)
+h = h + out_proj(y)
 ```
 
 ## `rwkv6` / `rwkv5`
