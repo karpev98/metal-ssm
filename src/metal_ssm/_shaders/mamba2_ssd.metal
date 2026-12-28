@@ -13,6 +13,7 @@
 //     3) mamba2_decode_step           (L = 1 multi-head/group decode update)
 //     4) mamba2_recompute_bwd         (<= 24 KB SRAM; reverse-chunk state-recompute bwd)
 //     5) mamba2_quant_decode_step     (L = 1 group-64 quantized projection + step)
+//     6) mamba2_block_decode_step     (L = 1 conv update + step + SiLU gate in one dispatch)
 //
 // Parameter buffer `params` (uint32s; [16..18] are read by the backward kernels only):
 //   [0]  = batch              (B)
@@ -3298,6 +3299,150 @@ inline void mamba2_quant_decode_step_impl(
 }
 
 // -----------------------------------------------------------------------------
+// 6. Fused Block Decode Step (mamba2_block_decode_step_impl, L = 1)
+//    One dispatch for the kernel part of a Mamba-2 block decode step:
+//      causal-conv update over [x | B | C]  ->  SSD state update  ->  y  ->  SiLU(z) gate.
+//    zxbcdt:     (B, 2 * Dm + 2 * G * N + H)   laid out [z | x | B | C | dt], Dm = H * HEAD_DIM
+//    conv_state: (B, Dm + 2 * G * N, KW - 1)   conv_weight: (Dm + 2 * G * N, KW)
+//    state:      (B, H, P, N)
+//    -> out: (B, Dm), next_conv: (B, Dm + 2 * G * N, KW - 1), next_state: (B, H, P, N)
+//    Launch: threadgroup_size = (32, 8, 1), threadgroups = (ceil_div(HEAD_DIM, 8), nheads, batch)
+//    Row 0 of each threadgroup evaluates the convolved B / C of its group and the head's
+//    dt / decay once into threadgroup memory (2 * D_STATE + 2 floats); every thread then
+//    reads them from there.
+//    Parameter slots that differ from the table at the top of this file:
+//      [1] = conv_width (2..4), [2] = has_conv_bias, [3] = conv_activation (1 = SiLU)
+//      [7] = apply the SiLU(z) gate to the output
+//    Offsets are 32-bit here (64-bit index math is measurably slower on the GPU for a
+//    kernel this small); the dispatchers route B * Dm * N >= 2^32 to the reference path.
+// -----------------------------------------------------------------------------
+
+template <
+    typename ZxPtr,
+    typename CStPtr,
+    typename CWPtr,
+    typename CBPtr,
+    typename APtr,
+    typename StPtr,
+    typename DPtr,
+    typename DtBiasPtr,
+    typename ParamsPtr>
+inline void mamba2_block_decode_step_impl(
+    ZxPtr zxbcdt,
+    CStPtr conv_state,
+    CWPtr conv_weight,
+    CBPtr conv_bias,
+    APtr A,
+    StPtr state_in,
+    DPtr D_ptr,
+    DtBiasPtr dt_bias,
+    ParamsPtr params,
+    device IOStorageT* out,
+    device IOStorageT* next_conv,
+    device IOStorageT* next_state,
+    uint3 tgid,
+    uint3 tid,
+    threadgroup float* s_bc)
+{
+    const uint batch = params[0];
+    const uint conv_width = metal::clamp(params[1], 1u, 4u);
+    const uint has_conv_bias = params[2];
+    const uint conv_act = params[3];
+    const uint nheads = params[4];
+    const uint heads_per_group = metal::max(params[5], 1u);
+    const uint d_mode = params[6];
+    const uint gate_z = params[7];
+    const uint has_dt_bias = params[8];
+    const uint dt_softplus = params[9];
+    const float dt_min = as_type<float>(params[10]);
+    const float dt_max = as_type<float>(params[11]);
+
+    const uint lane = tid.x;
+    const uint row = tid.y;
+    const uint p = tgid.x * 8u + row;
+    const uint h = tgid.y;
+    const uint b = tgid.z;
+    const bool live = (b < batch) && (h < nheads);
+
+    const uint ngroups = nheads / heads_per_group;
+    const uint g = h / heads_per_group;
+    const uint d_inner = nheads * uint(HEAD_DIM);
+    const uint bc_width = ngroups * uint(D_STATE);
+    const uint conv_ch = d_inner + 2u * bc_width;
+    const uint state_len = conv_width - 1u;
+    const uint zx_row = b * (d_inner + conv_ch + nheads);
+    const uint cs_row = b * conv_ch;
+
+    if (live && row == 0u) {
+        // One threadgroup per group advances the conv state of the shared B / C channels.
+        const bool owner = (tgid.x == 0u) && (h == g * heads_per_group);
+        for (uint n = lane; n < uint(D_STATE); n += 32u) {
+            for (uint q = 0u; q < 2u; ++q) {
+                const uint ch = d_inner + q * bc_width + g * uint(D_STATE) + n;
+                s_bc[q * uint(D_STATE) + n] = block_conv_step_tap(
+                    conv_state, conv_weight, conv_bias, zxbcdt, next_conv,
+                    (cs_row + ch) * state_len, ch * conv_width,
+                    zx_row + d_inner + ch, ch, state_len, has_conv_bias, conv_act, owner);
+            }
+        }
+    }
+    if (live && row == 0u && lane == 0u) {
+        // dt and the decay are per head: evaluate them once per threadgroup.
+        const float dt_bias_h = (has_dt_bias != 0u) ? dt_bias[h] : 0.0f;
+        float raw_tmp = 0.0f;
+        float sp_tmp = 0.0f;
+        const float dt_h = _mamba2_eval_dt(
+            io_to_float(zxbcdt[zx_row + d_inner + conv_ch + h]),
+            dt_bias_h, has_dt_bias, dt_softplus, dt_min, dt_max, raw_tmp, sp_tmp);
+        s_bc[2u * uint(D_STATE)] = dt_h;
+        s_bc[2u * uint(D_STATE) + 1u] = safe_exp(dt_h * A[h]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!live || p >= uint(HEAD_DIM)) {
+        return;
+    }
+
+    const uint c = h * uint(HEAD_DIM) + p;
+    float x_v = 0.0f;
+    if (lane == 0u) {
+        x_v = block_conv_step_tap(
+            conv_state, conv_weight, conv_bias, zxbcdt, next_conv,
+            (cs_row + c) * state_len, c * conv_width,
+            zx_row + d_inner + c, c, state_len, has_conv_bias, conv_act, true);
+    }
+    x_v = simd_broadcast_first(x_v);
+
+    const float dt_v = s_bc[2u * uint(D_STATE)];
+    const float decay = s_bc[2u * uint(D_STATE) + 1u];
+    const float dtx = dt_v * x_v;
+    const uint st_base = (b * d_inner + c) * uint(D_STATE);
+
+    float partial_y = 0.0f;
+    for (uint n = lane; n < uint(D_STATE); n += 32u) {
+        const float h_prev = io_to_float(state_in[st_base + n]);
+        const float h_new = fma(dtx, s_bc[n], decay * h_prev);
+        next_state[st_base + n] = float_to_io(h_new);
+        partial_y = fma(h_new, s_bc[uint(D_STATE) + n], partial_y);
+    }
+
+    const float dot_hc = simd_sum(partial_y);
+    if (lane == 0u) {
+        float d_v = 0.0f;
+        if (d_mode == 1u) {
+            d_v = D_ptr[h];
+        } else if (d_mode == 2u) {
+            d_v = D_ptr[c];
+        }
+        float y_v = fma(d_v, x_v, dot_hc);
+        if (gate_z != 0u) {
+            y_v *= silu_f32(io_to_float(zxbcdt[zx_row + c]));
+        }
+        out[b * d_inner + c] = float_to_io(y_v);
+    }
+}
+
+// -----------------------------------------------------------------------------
 // MLX Body Helper Macros (METAL_SSM_TORCH_KERNEL == 0)
 // -----------------------------------------------------------------------------
 
@@ -3380,6 +3525,15 @@ inline void mamba2_quant_decode_step_impl(
         MA_CONST_PTR(float, D_ptr), MA_IO_CONST_PTR(z_in), MA_CONST_PTR(float, dt_bias), \
         MA_CONST_PTR(uint, params), MA_IO_PTR(out), MA_IO_PTR(next_state), \
         threadgroup_position_in_grid, thread_position_in_threadgroup, _ma_s_bc_dt)
+
+#define METAL_SSM_MLX_MAMBA2_BLOCK_DECODE_STEP_CALL(zxbcdt, conv_state, conv_weight, conv_bias, A, state_in, D_ptr, dt_bias, params, out, next_conv, next_state) \
+    threadgroup float _ma_s_blk_bc[2 * D_STATE + 2]; \
+    mamba2_block_decode_step_impl( \
+        MA_IO_CONST_PTR(zxbcdt), MA_IO_CONST_PTR(conv_state), MA_IO_CONST_PTR(conv_weight), \
+        MA_IO_CONST_PTR(conv_bias), MA_CONST_PTR(float, A), MA_IO_CONST_PTR(state_in), \
+        MA_CONST_PTR(float, D_ptr), MA_CONST_PTR(float, dt_bias), MA_CONST_PTR(uint, params), \
+        MA_IO_PTR(out), MA_IO_PTR(next_conv), MA_IO_PTR(next_state), \
+        threadgroup_position_in_grid, thread_position_in_threadgroup, _ma_s_blk_bc)
 
 // -----------------------------------------------------------------------------
 // PyTorch MPS Kernel Entry Wrappers (METAL_SSM_TORCH_KERNEL == 1)
@@ -3568,6 +3722,28 @@ kernel void mamba2_quant_decode_step(
     mamba2_quant_decode_step_impl(
         u_in, qweight, w_scales, w_zeros, dt_in, A, B_mat, C_mat, state_in,
         D_ptr, z_in, dt_bias, params, out, next_state, tgid, tid, s_bc_dt);
+}
+
+kernel void mamba2_block_decode_step(
+    const device IOStorageT* zxbcdt [[buffer(0)]],
+    const device IOStorageT* conv_state [[buffer(1)]],
+    const device IOStorageT* conv_weight [[buffer(2)]],
+    const device IOStorageT* conv_bias [[buffer(3)]],
+    const device float* A [[buffer(4)]],
+    const device IOStorageT* state_in [[buffer(5)]],
+    const device float* D_ptr [[buffer(6)]],
+    const device float* dt_bias [[buffer(7)]],
+    const device uint* params [[buffer(8)]],
+    device IOStorageT* out [[buffer(9)]],
+    device IOStorageT* next_conv [[buffer(10)]],
+    device IOStorageT* next_state [[buffer(11)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]])
+{
+    threadgroup float s_bc[2 * D_STATE + 2];
+    mamba2_block_decode_step_impl(
+        zxbcdt, conv_state, conv_weight, conv_bias, A, state_in, D_ptr, dt_bias,
+        params, out, next_conv, next_state, tgid, tid, s_bc);
 }
 
 #endif  // METAL_SSM_TORCH_KERNEL

@@ -2182,6 +2182,107 @@ def _dequant_uint4_asym_g64_gemv(
     return mx.matmul(u_in.astype(mx.float32), mx.swapaxes(w_mx, -1, -2))
 
 
+def ref_mamba2_block_step(
+    zxbcdt: Any,
+    conv_state: Any,
+    ssm_state: Any,
+    conv_weight: Any,
+    conv_bias: Any | None,
+    A: Any,
+    D: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = True,
+    dt_limit: tuple[float, float] = (0.0, math.inf),
+    conv_activation: ActivationMode = "silu",
+    rmsnorm: bool = True,
+    norm_weight: Any | None = None,
+    norm_eps: float = 1e-5,
+    norm_group_size: int | None = None,
+    norm_before_gate: bool = False,
+) -> tuple[Any, Any, Any]:
+    """Reference Mamba-2 block decode step: conv update, SSD step, SiLU(z) gate and RMSNorm.
+
+    ``zxbcdt`` is the ``in_proj`` output ``[z | x | B | C | dt]`` of shape
+    ``(B, 2 * Dm + 2 * G * N + H)``. Returns ``(y, next_conv_state, next_ssm_state)``.
+    Intermediates stay in fp32, as they do in the fused kernel.
+    """
+    fw = _detect_framework(zxbcdt)
+    batch = int(zxbcdt.shape[0])
+    nheads, head_dim, d_state = (int(d) for d in ssm_state.shape[1:])
+    d_inner = nheads * head_dim
+    bc_width = (int(zxbcdt.shape[-1]) - 2 * d_inner - nheads) // 2
+    ngroups = bc_width // d_state
+    conv_ch = d_inner + 2 * bc_width
+
+    if fw == "torch":
+        import torch
+
+        def f32(t: Any) -> Any:
+            return t.to(torch.float32)
+
+        def cast(t: Any, like: Any) -> Any:
+            return t.to(like.dtype)
+
+        def silu(t: Any) -> Any:
+            return t * torch.sigmoid(t)
+
+    else:
+        import mlx.core as mx
+
+        def f32(t: Any) -> Any:
+            return t.astype(mx.float32)
+
+        def cast(t: Any, like: Any) -> Any:
+            return t.astype(like.dtype)
+
+        def silu(t: Any) -> Any:
+            return _mlx_silu(t)
+
+    z = f32(zxbcdt[:, :d_inner])
+    xbc = zxbcdt[:, d_inner : d_inner + conv_ch]
+    dt = f32(zxbcdt[:, d_inner + conv_ch :])
+    # State bits roll forward in the I/O dtype; the convolved values stay in fp32.
+    _, next_conv = ref_causal_conv1d_update(
+        xbc, conv_state, conv_weight, conv_bias, activation=conv_activation
+    )
+    xbc_c, _ = ref_causal_conv1d_update(
+        f32(xbc),
+        f32(conv_state),
+        f32(conv_weight),
+        f32(conv_bias) if conv_bias is not None else None,
+        activation=conv_activation,
+    )
+    x = xbc_c[:, :d_inner].reshape(batch, nheads, head_dim)
+    b_mat = xbc_c[:, d_inner : d_inner + bc_width].reshape(batch, ngroups, d_state)
+    c_mat = xbc_c[:, d_inner + bc_width :].reshape(batch, ngroups, d_state)
+    y, next_state = ref_mamba2_step(
+        x,
+        dt,
+        A,
+        b_mat,
+        c_mat,
+        f32(ssm_state),
+        D,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+    y = y.reshape(batch, d_inner)
+    if rmsnorm:
+        y = ref_rmsnorm_gated(
+            y,
+            z,
+            norm_weight,
+            eps=norm_eps,
+            group_size=norm_group_size,
+            norm_before_gate=norm_before_gate,
+        )
+    else:
+        y = y * silu(z)
+    return cast(y, zxbcdt), next_conv, cast(next_state, ssm_state)
+
+
 def ref_mamba2_quant_step(
     u_in: Any,
     qweight: Any,
@@ -2325,6 +2426,7 @@ __all__ = [
     "ref_gated_deltanet",
     "ref_gated_deltanet_quant_step",
     "ref_gated_deltanet_step",
+    "ref_mamba2_block_step",
     "ref_mamba2_quant_step",
     "ref_mamba2_ssd",
     "ref_mamba2_step",

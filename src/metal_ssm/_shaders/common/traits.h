@@ -184,13 +184,11 @@ inline float safe_exp(float x) {
     return metal::exp(metal::clamp(x, -88.0f, 0.0f));
 }
 
-// Overflow-free sigmoid in fp32 (avoids exp(+large) == +Inf under fast-math)
+// Overflow-free sigmoid in fp32 (avoids exp(+large) == +Inf under fast-math). Written with
+// a single exp: the two-branch form is flattened by the compiler and evaluates both.
 inline float sigmoid_f32(float x) {
-    if (x >= 0.0f) {
-        return 1.0f / (1.0f + metal::exp(-x));
-    }
-    float e = metal::exp(x);
-    return e / (1.0f + e);
+    const float e = metal::exp(-metal::abs(x));
+    return ((x >= 0.0f) ? 1.0f : e) / (1.0f + e);
 }
 
 // SiLU / Swish activation: x / (1 + exp(-x))
@@ -202,6 +200,46 @@ inline float silu_f32(float x) {
 inline float silu_bwd_f32(float x, float dy) {
     float s = sigmoid_f32(x);
     return dy * s * (1.0f + x * (1.0f - s));
+}
+
+// -----------------------------------------------------------------------------
+// Single-token depthwise causal-conv tap for the fused block decode steps
+// -----------------------------------------------------------------------------
+
+// Convolves channel `ch` over its rolling window (conv_state[st_base .. st_base + state_len))
+// and the new sample x_in[x_off], with weights conv_weight[w_base .. w_base + state_len].
+// With `write_state` the window shifted by one sample is stored to next_conv (raw bits, so
+// the state stays exact in the I/O dtype). Offsets are 32-bit.
+template <typename StPtr, typename WPtr, typename BPtr, typename XPtr>
+inline float block_conv_step_tap(
+    StPtr conv_state,
+    WPtr conv_weight,
+    BPtr conv_bias,
+    XPtr x_in,
+    device IOStorageT* next_conv,
+    uint st_base,
+    uint w_base,
+    uint x_off,
+    uint ch,
+    uint state_len,
+    uint has_bias,
+    uint conv_act,
+    bool write_state)
+{
+    float acc = (has_bias != 0u) ? io_to_float(conv_bias[ch]) : 0.0f;
+    for (uint s = 0u; s < state_len; ++s) {
+        const IOStorageT s_raw = conv_state[st_base + s];
+        acc = fma(io_to_float(conv_weight[w_base + s]), io_to_float(s_raw), acc);
+        if (write_state && s > 0u) {
+            next_conv[st_base + s - 1u] = s_raw;
+        }
+    }
+    const IOStorageT x_raw = x_in[x_off];
+    acc = fma(io_to_float(conv_weight[w_base + state_len]), io_to_float(x_raw), acc);
+    if (write_state && state_len > 0u) {
+        next_conv[st_base + state_len - 1u] = x_raw;
+    }
+    return (conv_act != 0u) ? silu_f32(acc) : acc;
 }
 
 // -----------------------------------------------------------------------------

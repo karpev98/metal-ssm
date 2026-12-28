@@ -16,7 +16,7 @@ from metal_ssm import _mamba2_bwd as mamba2_bwd
 from metal_ssm import _rwkv7_tc as rwkv7_tc
 from metal_ssm._mlx_precision import mlx_matmul as _mlx_matmul
 from metal_ssm._mlx_precision import use_exact_fp32_matmul as _use_exact_fp32_matmul
-from metal_ssm.config import get_config, should_use_fused_tiles
+from metal_ssm.config import RuntimeConfig, get_config, should_use_fused_tiles
 from metal_ssm.device import ensure_framework_probed, resolve_tier
 from metal_ssm.exceptions import (
     InvalidInputLayoutError,
@@ -180,6 +180,16 @@ mamba2_decode_step_impl(
     MA_CONST_PTR(float, D_ptr), MA_IO_CONST_PTR(z_in), MA_CONST_PTR(float, dt_bias),
     MA_CONST_PTR(uint, params), MA_IO_PTR(out), MA_IO_PTR(next_state),
     threadgroup_position_in_grid, thread_position_in_threadgroup);
+"""
+
+_MLX_MAMBA2_BLOCK_STEP_BODY = """
+threadgroup float _ma_s_blk_bc[2 * D_STATE + 2];
+mamba2_block_decode_step_impl(
+    MA_IO_CONST_PTR(zxbcdt), MA_IO_CONST_PTR(conv_state), MA_IO_CONST_PTR(conv_weight),
+    MA_IO_CONST_PTR(conv_bias), MA_CONST_PTR(float, A), MA_IO_CONST_PTR(state_in),
+    MA_CONST_PTR(float, D_ptr), MA_CONST_PTR(float, dt_bias), MA_CONST_PTR(uint, params),
+    MA_IO_PTR(out), MA_IO_PTR(next_conv), MA_IO_PTR(next_state),
+    threadgroup_position_in_grid, thread_position_in_threadgroup, _ma_s_blk_bc);
 """
 
 _MLX_MAMBA2_BWD_DH_BODY = """
@@ -3710,6 +3720,222 @@ def mlx_mamba2_step(
     if cfg.check_faults:
         _check_mlx_finite((out_3d, next_st), "mamba2_step")
     return (mx.expand_dims(out_3d, axis=1) if squeeze_seq else out_3d), next_st
+
+
+_MLX_MAMBA2_BLOCK_STEP_INPUTS = [
+    "zxbcdt",
+    "conv_state",
+    "conv_weight",
+    "conv_bias",
+    "A",
+    "state_in",
+    "D_ptr",
+    "dt_bias",
+    "params",
+]
+
+# Parameter buffers of the fused block step, keyed by everything that goes into them. A decode
+# loop calls the op with the same configuration every token, so the buffer is built once.
+_MLX_BLOCK_STEP_PARAMS: dict[tuple[Any, ...], Any] = {}
+
+
+def mlx_mamba2_block_step(
+    zxbcdt: Any,
+    conv_state: Any,
+    ssm_state: Any,
+    conv_weight: Any,
+    conv_bias: Any | None,
+    A: Any,
+    D: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = True,
+    dt_limit: tuple[float, float] = (0.0, math.inf),
+    conv_activation: str = "silu",
+    rmsnorm: bool = True,
+    norm_weight: Any | None = None,
+    norm_eps: float = 1e-5,
+    norm_group_size: int | None = None,
+    norm_before_gate: bool = False,
+    cfg: RuntimeConfig | None = None,
+) -> tuple[Any, Any, Any]:
+    """Dispatch the fused Mamba-2 block decode step (conv update + SSD step + gate) on MLX.
+
+    One kernel replaces ``causal_conv1d_update`` + ``mamba2_step`` and the ``SiLU(z)`` gate;
+    the group RMSNorm follows as a second dispatch in the same call.
+    """
+    if cfg is None:
+        cfg = get_config()
+    orig_dtype = zxbcdt.dtype
+    io_dtype = _mlx_dtype_to_io_name(orig_dtype, "mamba2_block_step")
+    requested_tier, effective_tier = resolve_tier("mlx", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+    kernel_dtype = mx.uint16 if bitcast_bf16 else orig_dtype
+
+    batch, nheads, head_dim, d_state = (int(d) for d in ssm_state.shape)
+    d_inner = nheads * head_dim
+    conv_ch, conv_width = int(conv_weight.shape[0]), int(conv_weight.shape[1])
+    ngroups = (conv_ch - d_inner) // (2 * d_state)
+    d_mode = 0 if D is None else (1 if int(D.ndim) == 1 else 2)
+    gate_in_kernel = not (rmsnorm and norm_before_gate)
+
+    kernel, cache_hit = _get_mlx_mamba2_kernel(
+        "block_step",
+        "mamba2_block_decode_step",
+        _MLX_MAMBA2_BLOCK_STEP_BODY,
+        _MLX_MAMBA2_BLOCK_STEP_INPUTS,
+        ["out", "next_conv", "next_state"],
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+        head_dim=head_dim,
+        d_state=d_state,
+        state_quant_mode="none",
+        has_varlen=False,
+    )
+    if cfg.profile_dispatch:
+        record_dispatch(
+            op_name="mamba2_block_step",
+            pass_kind="block_step",
+            framework="mlx",
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="metal",
+            cache_hit=cache_hit,
+        )
+
+    if batch == 0:
+        return (
+            mx.zeros((0, d_inner), dtype=orig_dtype),
+            mx.zeros_like(conv_state),
+            mx.zeros_like(ssm_state),
+        )
+
+    params_key = (
+        batch,
+        conv_width,
+        conv_bias is not None,
+        conv_activation != "none",
+        nheads,
+        ngroups,
+        d_mode,
+        gate_in_kernel,
+        dt_bias is not None,
+        dt_softplus,
+        dt_limit,
+    )
+    params = _MLX_BLOCK_STEP_PARAMS.get(params_key)
+    if params is None:
+        params = mx.array(
+            [
+                batch,
+                conv_width,
+                1 if conv_bias is not None else 0,
+                1 if conv_activation != "none" else 0,
+                nheads,
+                nheads // ngroups,
+                d_mode,
+                1 if gate_in_kernel else 0,
+                1 if dt_bias is not None else 0,
+                1 if dt_softplus else 0,
+                _f32_to_u32_bits(dt_limit[0]),
+                _f32_to_u32_bits(dt_limit[1]),
+            ],
+            dtype=mx.uint32,
+        )
+        mx.eval(params)
+        if len(_MLX_BLOCK_STEP_PARAMS) >= 64:
+            _MLX_BLOCK_STEP_PARAMS.clear()
+        _MLX_BLOCK_STEP_PARAMS[params_key] = params
+
+    f32 = mx.float32
+    if bitcast_bf16:
+        zx_k = _to_kernel_io(zxbcdt, bitcast_bf16=True, force_contiguous=True)
+        cs_k = _to_kernel_io(conv_state, bitcast_bf16=True, force_contiguous=True)
+        cw_k = _to_kernel_io(conv_weight, bitcast_bf16=True, force_contiguous=True)
+        cb_k = (
+            _to_kernel_io(conv_bias, bitcast_bf16=True, force_contiguous=True)
+            if conv_bias is not None
+            else mx.zeros((1,), dtype=kernel_dtype)
+        )
+        st_k = _to_kernel_io(ssm_state, bitcast_bf16=True, force_contiguous=True)
+    else:
+        # The kernel is built with ensure_row_contiguous, so views are compacted by MLX.
+        zx_k, cs_k, cw_k, st_k = zxbcdt, conv_state, conv_weight, ssm_state
+        cb_k = conv_bias if conv_bias is not None else mx.zeros((1,), dtype=kernel_dtype)
+    A_f32 = A if A.dtype == f32 else A.astype(f32)
+    if D is None:
+        D_f32 = mx.zeros((1,), dtype=f32)
+    else:
+        D_f32 = D if D.dtype == f32 else D.astype(f32)
+    if dt_bias is None:
+        dtb_f32 = mx.zeros((1,), dtype=f32)
+    else:
+        dtb_f32 = dt_bias if dt_bias.dtype == f32 else dt_bias.astype(f32)
+
+    raw_out, raw_conv, raw_state = kernel(
+        inputs=[zx_k, cs_k, cw_k, cb_k, A_f32, st_k, D_f32, dtb_f32, params],
+        grid=(_ceil_div(head_dim, 8) * 32, nheads * 8, batch),
+        threadgroup=(32, 8, 1),
+        output_shapes=[
+            (batch, d_inner),
+            (batch, conv_ch, conv_width - 1),
+            (batch, nheads, head_dim, d_state),
+        ],
+        output_dtypes=[kernel_dtype, kernel_dtype, kernel_dtype],
+    )
+    if rmsnorm:
+        # The norm reduces over a whole group, which spans threadgroups of the step kernel,
+        # so it runs as a second dispatch of the rmsnorm_gated forward kernel.
+        group = d_inner if norm_group_size is None else int(norm_group_size)
+        norm_kernel, _ = _get_rmsnorm_fwd_kernel(effective_tier, io_dtype, norm_before_gate)
+        norm_key = ("norm", batch, d_inner, group, norm_eps, norm_before_gate, norm_weight is None)
+        norm_params = _MLX_BLOCK_STEP_PARAMS.get(norm_key)
+        if norm_params is None:
+            norm_params = mx.array(
+                [
+                    batch,
+                    d_inner,
+                    group,
+                    _f32_to_u32_bits(norm_eps),
+                    1 if norm_before_gate else 0,
+                    1 if norm_weight is not None else 0,
+                ],
+                dtype=mx.uint32,
+            )
+            mx.eval(norm_params)
+            _MLX_BLOCK_STEP_PARAMS[norm_key] = norm_params
+        dummy_io = mx.zeros((1,), dtype=kernel_dtype)
+        if norm_before_gate:
+            z_k = _to_kernel_io(
+                zxbcdt[:, :d_inner], bitcast_bf16=bitcast_bf16, force_contiguous=True
+            )
+        else:
+            z_k = dummy_io  # already gated by the step kernel
+        if norm_weight is None:
+            w_k = dummy_io
+        else:
+            w_io = (
+                norm_weight if norm_weight.dtype == orig_dtype else norm_weight.astype(orig_dtype)
+            )
+            w_k = w_io.view(mx.uint16) if bitcast_bf16 else w_io
+        raw_out, _rstd = norm_kernel(
+            inputs=[raw_out, z_k, w_k, norm_params],
+            grid=((d_inner // group) * _RMSNORM_TG_SIZE, batch, 1),
+            threadgroup=(_RMSNORM_TG_SIZE, 1, 1),
+            output_shapes=[(batch, d_inner), (batch, d_inner // group)],
+            output_dtypes=[kernel_dtype, mx.float32],
+        )
+
+    if bitcast_bf16:
+        y = raw_out.view(mx.bfloat16)
+        next_conv = raw_conv.view(mx.bfloat16)
+        next_state = raw_state.view(mx.bfloat16)
+    else:
+        y, next_conv, next_state = raw_out, raw_conv, raw_state
+
+    if cfg.check_faults:
+        _check_mlx_finite((y, next_state), "mamba2_block_step")
+    return y, next_conv, next_state
 
 
 # =============================================================================
@@ -7712,6 +7938,7 @@ __all__ = [
     "mlx_gated_deltanet_quant_step",
     "mlx_gated_deltanet_step",
     "mlx_linear",
+    "mlx_mamba2_block_step",
     "mlx_mamba2_quant_step",
     "mlx_mamba2_ssd",
     "mlx_mamba2_step",

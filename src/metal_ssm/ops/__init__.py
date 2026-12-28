@@ -19,6 +19,7 @@ from metal_ssm.reference.pure_ops import (
     ref_gated_deltanet,
     ref_gated_deltanet_quant_step,
     ref_gated_deltanet_step,
+    ref_mamba2_block_step,
     ref_mamba2_quant_step,
     ref_mamba2_ssd,
     ref_mamba2_step,
@@ -1130,6 +1131,220 @@ def mamba2_step(
         dt_limit=dt_limit,
     )
     return out_t, next_t
+
+
+_BLOCK_STEP_MAX_D_STATE = 1024  # 2 * N floats of threadgroup memory for the shared B / C
+_BLOCK_STEP_MAX_STATE_ELEMS = 1 << 32  # the kernel indexes the state with 32-bit offsets
+_block_step_backends: dict[str, Any] = {}
+
+
+def _block_step_layout_error(
+    name: str, t: Any, expected: str, op: str = "mamba2_block_step"
+) -> InvalidInputLayoutError:
+    return InvalidInputLayoutError(
+        f"{op} expects {name} of shape {expected}, got {_shape(t)}.",
+        name=name,
+        shape=_shape(t),
+    )
+
+
+def mamba2_block_step(
+    zxbcdt: Any,
+    conv_state: Any,
+    ssm_state: Any,
+    conv_weight: Any,
+    conv_bias: Any | None,
+    A: Any,
+    D: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    dt_softplus: bool = True,
+    dt_limit: tuple[float, float] = (0.0, math.inf),
+    conv_activation: ActivationMode = "silu",
+    rmsnorm: bool = True,
+    norm_weight: Any | None = None,
+    norm_eps: float = 1e-5,
+    norm_group_size: int | None = None,
+    norm_before_gate: bool = False,
+) -> tuple[Any, Any, Any]:
+    """Fused ``L = 1`` Mamba-2 block decode step.
+
+    Everything between ``in_proj`` and ``out_proj`` of a Mamba-2 block for one token behind
+    one call: a single kernel does the causal-conv update over ``[x | B | C]``, the SSD state
+    update, ``y = S @ C + D * x`` and the ``SiLU(z)`` gate; the group RMSNorm follows.
+
+    Args:
+        zxbcdt: ``(B, 2 * Dm + 2 * G * N + H)`` ``in_proj`` output laid out
+            ``[z | x | B | C | dt]`` with ``Dm = H * P``.
+        conv_state: ``(B, Dm + 2 * G * N, KW - 1)`` rolling conv window, ``KW`` in 2..4.
+        ssm_state: ``(B, H, P, N)``.
+        conv_weight: ``(Dm + 2 * G * N, KW)``; conv_bias: ``(Dm + 2 * G * N,)`` or ``None``.
+        A: ``(H,)``; D: ``(H,)``, ``(H, P)`` or ``None``; dt_bias: ``(H,)`` or ``None``.
+        rmsnorm: apply the gated RMSNorm (``norm_weight`` ``(Dm,)``, groups of
+            ``norm_group_size`` channels, whole ``Dm`` by default). With ``rmsnorm=False``
+            the result is ``y * SiLU(z)``.
+
+    Returns:
+        ``(y, next_conv_state, next_ssm_state)`` with ``y`` of shape ``(B, Dm)``.
+
+    Decode only: no gradients flow through this op.
+    """
+    fw = _detect_framework(zxbcdt, name="zxbcdt")
+    io_dt = zxbcdt.dtype
+
+    if ssm_state is None or len(ssm_state.shape) != 4:
+        raise _block_step_layout_error("ssm_state", ssm_state, "(B, H, P, N)")
+    batch, nheads, head_dim, d_state = ssm_state.shape
+    if conv_weight is None or len(conv_weight.shape) != 2:
+        raise _block_step_layout_error("conv_weight", conv_weight, "(Dm + 2 * G * N, KW)")
+    conv_ch, conv_width = conv_weight.shape
+    d_inner = nheads * head_dim
+    bc_width = conv_ch - d_inner
+    if conv_width < 2 or conv_width > 4:
+        raise UnsupportedConfigurationError(
+            f"mamba2_block_step supports conv_width in 2..4, got {conv_width}.",
+            op="mamba2_block_step",
+            framework=fw,
+            reason="unsupported_conv_width",
+        )
+    if d_state < 1 or bc_width < 2 * d_state or bc_width % (2 * d_state) != 0:
+        raise _block_step_layout_error(
+            "conv_weight", conv_weight, f"({d_inner} + 2 * G * {d_state}, KW)"
+        )
+    ngroups = bc_width // (2 * d_state)
+    if nheads % ngroups != 0:
+        raise _block_step_layout_error(
+            "conv_weight",
+            conv_weight,
+            f"({d_inner} + 2 * G * {d_state}, KW) with {nheads} % G == 0",
+        )
+    if tuple(zxbcdt.shape) != (batch, d_inner + conv_ch + nheads):
+        raise _block_step_layout_error("zxbcdt", zxbcdt, f"({batch}, {d_inner + conv_ch + nheads})")
+    if conv_state is None or tuple(conv_state.shape) != (batch, conv_ch, conv_width - 1):
+        raise _block_step_layout_error(
+            "conv_state", conv_state, f"({batch}, {conv_ch}, {conv_width - 1})"
+        )
+    if A is None or tuple(A.shape) != (nheads,):
+        raise _block_step_layout_error("A", A, f"({nheads},)")
+    if conv_bias is not None and tuple(conv_bias.shape) != (conv_ch,):
+        raise _block_step_layout_error("conv_bias", conv_bias, f"({conv_ch},)")
+    if D is not None and tuple(D.shape) not in ((nheads,), (nheads, head_dim)):
+        raise _block_step_layout_error("D", D, f"({nheads},) or ({nheads}, {head_dim})")
+    if dt_bias is not None and tuple(dt_bias.shape) != (nheads,):
+        raise _block_step_layout_error("dt_bias", dt_bias, f"({nheads},)")
+    if norm_weight is not None and tuple(norm_weight.shape) != (d_inner,):
+        raise _block_step_layout_error("norm_weight", norm_weight, f"({d_inner},)")
+    if norm_group_size is not None and (norm_group_size < 1 or d_inner % norm_group_size != 0):
+        raise InvalidInputLayoutError(
+            f"norm_group_size ({norm_group_size}) must divide d_inner ({d_inner}).",
+            name="norm_group_size",
+        )
+    if conv_activation not in ("none", "silu", "swish"):
+        raise UnsupportedConfigurationError(
+            f"Unsupported activation {conv_activation!r} for mamba2_block_step.",
+            op="mamba2_block_step",
+            framework=fw,
+            reason="invalid_activation",
+        )
+
+    # Dtype equality also rejects tensors from the other framework. The slow validator runs
+    # only to produce the error.
+    if (
+        conv_state.dtype != io_dt
+        or ssm_state.dtype != io_dt
+        or conv_weight.dtype != io_dt
+        or (conv_bias is not None and conv_bias.dtype != io_dt)
+    ):
+        for name, t in (
+            ("conv_state", conv_state),
+            ("ssm_state", ssm_state),
+            ("conv_weight", conv_weight),
+            ("conv_bias", conv_bias),
+        ):
+            if t is not None:
+                _validate_io_tensor(
+                    t, name=name, framework=fw, op_name="mamba2_block_step", expected_dtype=io_dt
+                )
+    for name, t in (("A", A), ("D", D), ("dt_bias", dt_bias), ("norm_weight", norm_weight)):
+        if t is not None and t.dtype != io_dt:
+            _validate_io_tensor(
+                t,
+                name=name,
+                framework=fw,
+                op_name="mamba2_block_step",
+                expected_dtype=io_dt,
+                allow_fp32_param=True,
+            )
+
+    cfg = get_config()
+    if (
+        d_state > _BLOCK_STEP_MAX_D_STATE
+        or batch * d_inner * d_state >= _BLOCK_STEP_MAX_STATE_ELEMS
+        or (cfg.disabled_ops and is_op_disabled("mamba2_block_step", cfg))
+    ):
+        _validate_io_tensor(zxbcdt, name="zxbcdt", framework=fw, op_name="mamba2_block_step")
+        requested_tier, effective_tier = resolve_tier(fw, cfg)
+        record_dispatch(
+            op_name="mamba2_block_step",
+            pass_kind="block_step",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_mamba2_block_step(
+            zxbcdt,
+            conv_state,
+            ssm_state,
+            conv_weight,
+            conv_bias,
+            A,
+            D,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            conv_activation=conv_activation,
+            rmsnorm=rmsnorm,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+            norm_group_size=norm_group_size,
+            norm_before_gate=norm_before_gate,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name="mamba2_block_step")
+        return res
+
+    if fw == "mlx":
+        backend = _block_step_backends.get("mlx")
+        if backend is None:
+            backend = importlib.import_module("metal_ssm.mlx_backend").mlx_mamba2_block_step
+            _block_step_backends["mlx"] = backend
+    else:
+        backend = _block_step_backends.get("torch")
+        if backend is None:
+            backend = importlib.import_module("metal_ssm.torch_backend").torch_mamba2_block_step
+            _block_step_backends["torch"] = backend
+    y, next_conv, next_state = backend(
+        zxbcdt,
+        conv_state,
+        ssm_state,
+        conv_weight,
+        conv_bias,
+        A,
+        D,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+        conv_activation=conv_activation,
+        rmsnorm=rmsnorm,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        norm_group_size=norm_group_size,
+        norm_before_gate=norm_before_gate,
+        cfg=cfg,
+    )
+    return y, next_conv, next_state
 
 
 # =============================================================================
@@ -3048,6 +3263,7 @@ __all__ = [
     "gated_deltanet_quant_step",
     "gated_deltanet_step",
     "linear",
+    "mamba2_block_step",
     "mamba2_quant_step",
     "mamba2_ssd",
     "mamba2_step",

@@ -19,7 +19,7 @@ except ImportError as exc:
 
 from metal_ssm import _mamba2_bwd as mamba2_bwd
 from metal_ssm import _rwkv7_tc as rwkv7_tc
-from metal_ssm.config import get_config, should_use_fused_tiles
+from metal_ssm.config import RuntimeConfig, get_config, should_use_fused_tiles
 from metal_ssm.device import ensure_framework_probed, resolve_tier
 from metal_ssm.exceptions import (
     InvalidInputLayoutError,
@@ -3008,6 +3008,208 @@ def torch_mamba2_step(
         if cfg.check_faults:
             _check_torch_finite((out_3d, next_st), "mamba2_step")
         return (out_3d.unsqueeze(1) if squeeze_seq else out_3d), next_st
+
+
+# Parameter buffers of the fused block step, keyed by everything that goes into them. A decode
+# loop calls the op with the same configuration every token, so the buffer is uploaded once.
+_TORCH_BLOCK_STEP_PARAMS: dict[tuple[Any, ...], torch.Tensor] = {}
+
+
+def torch_mamba2_block_step(
+    zxbcdt: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: torch.Tensor | None,
+    A: torch.Tensor,
+    D: torch.Tensor | None = None,
+    *,
+    dt_bias: torch.Tensor | None = None,
+    dt_softplus: bool = True,
+    dt_limit: tuple[float, float] = (0.0, math.inf),
+    conv_activation: str = "silu",
+    rmsnorm: bool = True,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-5,
+    norm_group_size: int | None = None,
+    norm_before_gate: bool = False,
+    cfg: RuntimeConfig | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch the fused Mamba-2 block decode step (conv update + SSD step + gate) on MPS.
+
+    One kernel replaces ``causal_conv1d_update`` + ``mamba2_step`` and the ``SiLU(z)`` gate;
+    the group RMSNorm is a handful of framework ops, because its reduction spans threadgroups.
+    """
+    for name, t in (
+        ("zxbcdt", zxbcdt),
+        ("conv_state", conv_state),
+        ("ssm_state", ssm_state),
+        ("conv_weight", conv_weight),
+        ("conv_bias", conv_bias),
+        ("A", A),
+        ("D", D),
+        ("dt_bias", dt_bias),
+        ("norm_weight", norm_weight),
+    ):
+        if t is not None and t.device.type != "mps":
+            _ensure_mps_tensor(t, name)
+
+    if cfg is None:
+        cfg = get_config()
+    orig_dtype = zxbcdt.dtype
+    device = zxbcdt.device
+    io_dtype = _torch_dtype_to_io_name(orig_dtype, "mamba2_block_step")
+    requested_tier, effective_tier = resolve_tier("torch", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+
+    batch, nheads, head_dim, d_state = (int(d) for d in ssm_state.shape)
+    d_inner = nheads * head_dim
+    conv_ch, conv_width = int(conv_weight.shape[0]), int(conv_weight.shape[1])
+    ngroups = (conv_ch - d_inner) // (2 * d_state)
+    d_mode = 0 if D is None else (1 if int(D.ndim) == 1 else 2)
+    gate_in_kernel = not (rmsnorm and norm_before_gate)
+
+    lib, cache_hit = _get_torch_shader(
+        "mamba2_ssd",
+        "block_step",
+        "mamba2_ssd.metal",
+        "mamba2_block_decode_step",
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+        head_dim=head_dim,
+        d_state=d_state,
+    )
+    if cfg.profile_dispatch:
+        record_dispatch(
+            op_name="mamba2_block_step",
+            pass_kind="block_step",
+            framework="torch",
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="metal",
+            cache_hit=cache_hit,
+        )
+
+    if batch == 0:
+        return (
+            torch.empty((0, d_inner), dtype=orig_dtype, device=device),
+            conv_state.clone(),
+            ssm_state.clone(),
+        )
+
+    params_key = (
+        device,
+        batch,
+        conv_width,
+        conv_bias is not None,
+        conv_activation != "none",
+        nheads,
+        ngroups,
+        d_mode,
+        gate_in_kernel,
+        dt_bias is not None,
+        dt_softplus,
+        dt_limit,
+    )
+    params = _TORCH_BLOCK_STEP_PARAMS.get(params_key)
+    if params is None:
+        params = _make_params_tensor(
+            [
+                batch,
+                conv_width,
+                1 if conv_bias is not None else 0,
+                1 if conv_activation != "none" else 0,
+                nheads,
+                nheads // ngroups,
+                d_mode,
+                1 if gate_in_kernel else 0,
+                1 if dt_bias is not None else 0,
+                1 if dt_softplus else 0,
+                _f32_to_u32_bits(dt_limit[0]),
+                _f32_to_u32_bits(dt_limit[1]),
+            ],
+            device=device,
+        )
+        if len(_TORCH_BLOCK_STEP_PARAMS) >= 64:
+            _TORCH_BLOCK_STEP_PARAMS.clear()
+        _TORCH_BLOCK_STEP_PARAMS[params_key] = params
+
+    f32 = torch.float32
+    with torch.no_grad():
+        zx_k = _to_kernel_io(zxbcdt, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        cs_k = _to_kernel_io(conv_state, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        cw_k = _to_kernel_io(conv_weight, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        cb_k = (
+            _to_kernel_io(conv_bias, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+            if conv_bias is not None
+            else _alloc_kernel_io(
+                (1,), orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16, device=device
+            )
+        )
+        st_k = _to_kernel_io(ssm_state, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        A_f32 = A.to(f32).contiguous()
+        D_f32 = (
+            D.to(f32).contiguous() if D is not None else torch.empty((1,), dtype=f32, device=device)
+        )
+        dtb_f32 = (
+            dt_bias.to(f32).contiguous()
+            if dt_bias is not None
+            else torch.empty((1,), dtype=f32, device=device)
+        )
+
+        out_k = _alloc_kernel_io(
+            (batch, d_inner), orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16, device=device
+        )
+        conv_k = _alloc_kernel_io(
+            (batch, conv_ch, conv_width - 1),
+            orig_dtype=orig_dtype,
+            bitcast_bf16=bitcast_bf16,
+            device=device,
+        )
+        next_k = _alloc_kernel_io(
+            (batch, nheads, head_dim, d_state),
+            orig_dtype=orig_dtype,
+            bitcast_bf16=bitcast_bf16,
+            device=device,
+        )
+
+        lib.mamba2_block_decode_step(
+            zx_k,
+            cs_k,
+            cw_k,
+            cb_k,
+            A_f32,
+            st_k,
+            D_f32,
+            dtb_f32,
+            params,
+            out_k,
+            conv_k,
+            next_k,
+            threads=(_ceil_div(head_dim, 8) * 32, nheads * 8, batch),
+            group_size=(32, 8, 1),
+        )
+
+        y = _from_kernel_io(out_k, orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16)
+        next_conv = _from_kernel_io(conv_k, orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16)
+        next_state = _from_kernel_io(next_k, orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16)
+
+        if rmsnorm:
+            y_f32 = y.to(f32)
+            group = d_inner if norm_group_size is None else int(norm_group_size)
+            u = y_f32 if group == d_inner else y_f32.view(batch, d_inner // group, group)
+            y_f32 = u * torch.rsqrt(u.square().mean(dim=-1, keepdim=True) + norm_eps)
+            if group != d_inner:
+                y_f32 = y_f32.view(batch, d_inner)
+            if norm_weight is not None:
+                y_f32 = y_f32 * norm_weight.to(f32)
+            if norm_before_gate:
+                y_f32 = y_f32 * torch.nn.functional.silu(zxbcdt[:, :d_inner].to(f32))
+            y = y_f32.to(orig_dtype)
+
+    if cfg.check_faults:
+        _check_torch_finite((y, next_state), "mamba2_block_step")
+    return y, next_conv, next_state
 
 
 # =============================================================================
@@ -6549,6 +6751,7 @@ __all__ = [
     "torch_gated_deltanet_quant_step",
     "torch_gated_deltanet_step",
     "torch_linear",
+    "torch_mamba2_block_step",
     "torch_mamba2_quant_step",
     "torch_mamba2_ssd",
     "torch_mamba2_step",

@@ -55,6 +55,7 @@ _DEFAULT_SHADER_FILES: dict[str, str] = {
     "mamba2_ssd": "mamba2_ssd.metal",
     "mamba2_step": "mamba2_ssd.metal",
     "mamba2_quant_step": "mamba2_ssd.metal",
+    "mamba2_block_step": "mamba2_ssd.metal",
     "gated_deltanet": "gated_deltanet.metal",
     "gated_deltanet_step": "gated_deltanet.metal",
     "gated_deltanet_quant_step": "gated_deltanet.metal",
@@ -90,6 +91,10 @@ _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
     ("mamba2_quant_step", "fwd"): "mamba2_quant_decode_step",
     ("mamba2_quant_step", "step"): "mamba2_quant_decode_step",
     ("mamba2_quant_step", "quant_step"): "mamba2_quant_decode_step",
+    ("mamba2_ssd", "block_step"): "mamba2_block_decode_step",
+    ("mamba2_block_step", "fwd"): "mamba2_block_decode_step",
+    ("mamba2_block_step", "step"): "mamba2_block_decode_step",
+    ("mamba2_block_step", "block_step"): "mamba2_block_decode_step",
     ("mamba2_ssd", "bwd_dh_scan"): "mamba2_bwd_dh_scan",
     ("mamba2_ssd", "bwd"): "mamba2_recompute_bwd",
     ("gated_deltanet", "wy_solve_fwd"): "deltanet_wy_solve_fwd",
@@ -405,7 +410,7 @@ def _warmup_mlx_single(
         loss_n, grads_n = mx.value_and_grad(_norm_loss, argnums=(0, 1, 2))(x_norm, z_norm, w_norm)
         mx.eval(loss_n, grads_n)
 
-    if op_filter in (None, "mamba2_ssd", "mamba2_step"):
+    if op_filter in (None, "mamba2_ssd", "mamba2_step", "mamba2_block_step"):
         try:
             x_m = mx.zeros((1, 64, 2, head_dim), dtype=mx_dtype)
             dt_m = mx.ones((1, 64, 2), dtype=mx_dtype) * 0.05
@@ -431,6 +436,18 @@ def _warmup_mlx_single(
                 x_m[:, 0], dt_m[:, 0], a_m, b_m[:, 0], c_m[:, 0], st_m, D=d_m
             )
             mx.eval(out_ms, next_ms)
+
+            conv_ch = 2 * head_dim + 2 * d_state
+            blk_m = ops_mod.mamba2_block_step(
+                mx.zeros((1, 2 * head_dim + conv_ch + 2), dtype=mx_dtype),
+                mx.zeros((1, conv_ch, 3), dtype=mx_dtype),
+                st_m,
+                mx.zeros((conv_ch, 4), dtype=mx_dtype),
+                None,
+                a_m,
+                d_m,
+            )
+            mx.eval(blk_m)
         except UnsupportedConfigurationError:
             pass
 
@@ -507,7 +524,7 @@ def _warmup_torch_single(
         )
         y_norm.sum().backward()
 
-    if op_filter in (None, "mamba2_ssd", "mamba2_step"):
+    if op_filter in (None, "mamba2_ssd", "mamba2_step", "mamba2_block_step"):
         try:
             for disable_fused in (False, True):
                 with override_config(disable_fused_tiles=disable_fused):
@@ -544,6 +561,16 @@ def _warmup_torch_single(
                     c_m[:, 0].detach(),
                     st_m,
                     D=d_m.detach(),
+                )
+                conv_ch = 2 * head_dim + 2 * d_state
+                ops_mod.mamba2_block_step(
+                    torch_mod.zeros((1, 2 * head_dim + conv_ch + 2), dtype=t_dtype, device="mps"),
+                    torch_mod.zeros((1, conv_ch, 3), dtype=t_dtype, device="mps"),
+                    st_m,
+                    torch_mod.zeros((conv_ch, 4), dtype=t_dtype, device="mps"),
+                    None,
+                    a_m.detach(),
+                    d_m.detach(),
                 )
         except UnsupportedConfigurationError:
             pass
@@ -698,6 +725,7 @@ def warmup(configs: Iterable[SpecializationKey] | None = None) -> int:
             "rmsnorm_gated",
             "mamba2_ssd",
             "mamba2_step",
+            "mamba2_block_step",
             "gated_deltanet",
             "gated_deltanet_step",
         ):

@@ -131,6 +131,7 @@ Per-family notes, the remote-code details and the checks on the xLSTM-7B, Granit
 | `causal_conv1d`, `causal_conv1d_update` | Depthwise causal conv (`K <= 4`), optional SiLU | yes | `causal_conv1d_update` | yes |
 | `rmsnorm_gated` | Group RMSNorm with optional SiLU gate | yes | — | — |
 | `mamba2_ssd`, `mamba2_step` | Mamba-2 SSD | yes | `mamba2_step` | yes |
+| `mamba2_block_step` | Mamba-2 block decode: conv update, SSD step, gate and RMSNorm in one call | — | yes | — |
 | `gated_deltanet`, `gated_deltanet_step` | Gated DeltaNet | yes | `gated_deltanet_step` | yes |
 | `rwkv4` | RWKV-4 WKV (`transformers` `Rwkv` state format) | yes | single-token calls | — |
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |

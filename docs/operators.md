@@ -16,6 +16,17 @@ Fused root-mean-square normalization with optional SiLU gating, `norm_before_gat
 
 Chunked Mamba-2 structured state space duality over `(B, L, H, P)` inputs: prefill with optional `D`, `z`, `dt_bias`, softplus and `dt_limit`; packed batches via `cu_seqlens` or `seq_idx`; state-recomputing backward; and a single-step decode. On PyTorch on M5, a dense call that needs no gradient runs on Metal 4 tensor ops ([details](how-it-works.md#chunk-parallel-paths)), which is what the prefill of a patched Falcon-H1 or Granite 4.0 hybrid model uses.
 
+`mamba2_block_step` is the fused decode path for a whole Mamba-2 block: it takes the `in_proj` output `zxbcdt` of shape `(B, 2 * d_inner + 2 * G * N + H)`, laid out `[z | x | B | C | dt]`, and does everything up to `out_proj`. One kernel runs the causal-conv update over `[x | B | C]`, the SSD state update, `y = S @ C + D * x` and the `SiLU(z)` gate; the group RMSNorm follows in the same call. It replaces `causal_conv1d_update` + `mamba2_step` + `rmsnorm_gated`, keeps the values between them in fp32, and returns new state tensors (inputs are not modified). Conv widths 2 to 4, any `G` dividing `H`, `D` of shape `(H,)` or `(H, P)`, decode only (no gradients).
+
+```python
+zxbcdt = in_proj(norm(h))                       # (B, 2 * d_inner + 2 * G * N + H)
+y, conv_state, ssm_state = ops.mamba2_block_step(
+    zxbcdt, conv_state, ssm_state, conv_weight, conv_bias, A, D,
+    dt_bias=dt_bias, norm_weight=norm_weight,
+)
+h = h + out_proj(y)
+```
+
 ## `gated_deltanet` / `gated_deltanet_step`
 
 Chunked Gated DeltaNet over head-last inputs, with fp32 WY (Householder) triangular solves, optional in-kernel q/k L2 normalization, a recomputing backward and a single-step decode.

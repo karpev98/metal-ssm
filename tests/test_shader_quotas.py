@@ -445,6 +445,7 @@ def _ssm_and_deltanet_permutations() -> list[tuple[SpecializationKey, str, str, 
                             ("fwd", "mamba2_inter_chunk_scan_fwd", FUSED_SHADER_LIMIT_BYTES),
                             ("step", "mamba2_decode_step", FUSED_SHADER_LIMIT_BYTES),
                             ("quant_step", "mamba2_quant_decode_step", FUSED_SHADER_LIMIT_BYTES),
+                            ("block_step", "mamba2_block_decode_step", FUSED_SHADER_LIMIT_BYTES),
                             ("bwd_dh_scan", "mamba2_bwd_dh_scan", FUSED_SHADER_LIMIT_BYTES),
                             ("bwd", "mamba2_recompute_bwd", HARD_THREADGROUP_LIMIT_BYTES),
                         ):
