@@ -122,7 +122,7 @@ out, state = ops.rwkv7_block_step(
 h = h + o_proj(out)
 ```
 
-## `selective_scan` / `selective_scan_step`
+## `selective_scan` / `selective_scan_step` / `mamba1_block_step`
 
 Mamba-1 selective scan with a per-channel fp32 state of `N` entries:
 
@@ -138,6 +138,16 @@ y_t     = (C_t . h_t + D * x_t) * silu(z_t)
 y, final_state = ops.selective_scan(
     x, dt, A, B, C, D, z, dt_bias=dt_bias, dt_softplus=True, return_final_state=True
 )
+```
+
+`mamba1_block_step` is the fused decode path for a whole Mamba-1 block. It takes the `in_proj` output `xz` of shape `(B, 2 * D)`, laid out `[x | z]`, and does everything up to `out_proj`: the causal-conv update with its activation, `x_proj`, the split into `dt`, `B` and `C`, `dt_proj` with its bias and softplus, the state update and the `silu(z)` gate. The two small projections are part of the kernels, so it takes their weights in the layout of `nn.Linear`: `x_proj` `(R + 2N, D)` and `dt_proj` `(D, R)`. An `x_proj` of shape `(G, R + 2N, D / G)` gives every group of consecutive channels its own projection (the heads of Zamba). `param_norm_eps` RMS-normalizes `dt`, `B` and `C`, each on its own, before they are used (Falcon-Mamba and Jamba; `param_norm_weight` holds the weights of the three norms one after the other). Intermediate values stay in fp32, and new states are returned (the SSM state in fp32; inputs are not modified). Conv widths 2 to 4, decode only (no gradients); `N > 16` or `R + 2N > 1024` runs the reference. `patch_hf_models()` uses it for the cached one-token call of the Mamba-1 models ([details](huggingface.md#cached-decoding)).
+
+```python
+y, conv_state, ssm_state = ops.mamba1_block_step(
+    in_proj(h), conv_state, ssm_state, conv_weight, conv_bias,
+    x_proj.weight, dt_proj.weight, A_log, D, dt_bias=dt_proj.bias,
+)
+h = h + out_proj(y)
 ```
 
 ## `rwkv6` / `rwkv5`

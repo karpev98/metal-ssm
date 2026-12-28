@@ -36,6 +36,7 @@ VALID_DISABLE_OPS: frozenset[str] = frozenset(
         "causal_conv1d",
         "causal_conv1d_update",
         "rmsnorm_gated",
+        "mamba1_block_step",
         "mamba2_ssd",
         "mamba2_step",
         "mamba2_block_step",
@@ -59,6 +60,7 @@ VALID_DISABLE_OPS: frozenset[str] = frozenset(
 
 _STEP_OP_PARENTS: dict[str, str] = {
     "causal_conv1d_update": "causal_conv1d",
+    "mamba1_block_step": "selective_scan",
     "mamba2_step": "mamba2_ssd",
     "mamba2_block_step": "mamba2_ssd",
     "mamba2_quant_step": "mamba2_ssd",

@@ -3106,6 +3106,87 @@ def ref_selective_scan_step(
     return y[:, 0], new_state
 
 
+def ref_mamba1_block_step(
+    xz: Any,
+    conv_state: Any,
+    ssm_state: Any,
+    conv_weight: Any,
+    conv_bias: Any | None,
+    x_proj_weight: Any,
+    dt_proj_weight: Any,
+    A_log: Any,
+    D: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    conv_activation: ActivationMode = "silu",
+    param_norm_eps: float | None = None,
+    param_norm_weight: Any | None = None,
+) -> tuple[Any, Any, Any]:
+    """Reference Mamba-1 block decode step; see the op for the arguments."""
+    fw = _detect_framework(xz)
+    batch, d_inner, d_state = (int(d) for d in ssm_state.shape)
+    exp: Any
+    if fw == "torch":
+        import torch
+
+        def f32(t: Any) -> Any:
+            return t.to(torch.float32)
+
+        exp = torch.exp
+    else:
+        import mlx.core as mx
+
+        def f32(t: Any) -> Any:
+            return t.astype(mx.float32)
+
+        exp = mx.exp
+
+    # State bits roll forward in the I/O dtype; everything else stays in fp32.
+    x, z = xz[:, :d_inner], xz[:, d_inner:]
+    _, next_conv = ref_causal_conv1d_update(
+        x, conv_state, conv_weight, conv_bias, activation=conv_activation
+    )
+    x, _ = ref_causal_conv1d_update(
+        f32(x),
+        f32(conv_state),
+        f32(conv_weight),
+        f32(conv_bias) if conv_bias is not None else None,
+        activation=conv_activation,
+    )
+    groups, width = int(x_proj_weight.shape[0]), int(x_proj_weight.shape[1])
+    rank = width - 2 * d_state
+    # Products and sums instead of matmuls, which MLX rounds to TF32 on M5.
+    # (B, G, 1, Dg) * (G, P, Dg) -> (B, G, P)
+    params = (x.reshape(batch, groups, 1, -1) * f32(x_proj_weight)).sum(-1)
+    parts = [
+        params[..., :rank],
+        params[..., rank : rank + d_state],
+        params[..., rank + d_state :],
+    ]
+    if param_norm_eps is not None:
+        parts = [p * ((p * p).mean(-1)[..., None] + param_norm_eps) ** -0.5 for p in parts]
+        if param_norm_weight is not None:
+            w = f32(param_norm_weight)
+            cuts = (0, rank, rank + d_state, width)
+            parts = [p * w[a:b] for p, a, b in zip(parts, cuts[:-1], cuts[1:], strict=True)]
+    dt_w = f32(dt_proj_weight).reshape(groups, -1, rank)
+    dt = (dt_w * parts[0][:, :, None]).sum(-1).reshape(batch, d_inner)
+    y, next_state = ref_selective_scan_step(
+        x,
+        dt,
+        -exp(f32(A_log)),
+        parts[1],
+        parts[2],
+        ssm_state,
+        f32(D) if D is not None else None,
+        f32(z),
+        dt_bias=f32(dt_bias) if dt_bias is not None else None,
+        dt_softplus=True,
+    )
+    y = y.to(xz.dtype) if fw == "torch" else y.astype(xz.dtype)
+    return y, next_conv, next_state
+
+
 def _rwkv6_dense(
     fw: Literal["torch", "mlx"],
     r: Any,

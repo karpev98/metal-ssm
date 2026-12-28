@@ -32,6 +32,7 @@ from metal_ssm.mlx_backend.kimi_delta import (
     mlx_kimi_delta_attention,
     mlx_kimi_delta_attention_block_step,
 )
+from metal_ssm.mlx_backend.mamba1 import mlx_mamba1_block_step
 
 __all__ = [
     "mlx_causal_conv1d",
@@ -43,6 +44,7 @@ __all__ = [
     "mlx_kimi_delta_attention",
     "mlx_kimi_delta_attention_block_step",
     "mlx_linear",
+    "mlx_mamba1_block_step",
     "mlx_mamba2_block_step",
     "mlx_mamba2_quant_step",
     "mlx_mamba2_ssd",

@@ -313,8 +313,8 @@ def _xlstm(chunk_size: int = 256) -> Any:
 # name -> (builder, prefill ops, decode ops)
 # RWKV-4 decodes through the same op (one token), so its decode step has no "step" pass.
 _RWKV4_OPS: tuple[set[str], set[str]] = ({"rwkv4"}, set())
-_MAMBA1_OPS = ({"causal_conv1d", "selective_scan"}, {"causal_conv1d_update", "selective_scan"})
-# Mamba-2 and Gated DeltaNet models decode one token on the fused block step.
+# Mamba and Gated DeltaNet models decode one token on the fused block step.
+_MAMBA1_OPS = ({"causal_conv1d", "selective_scan"}, {"mamba1_block_step"})
 _MAMBA2_OPS = ({"causal_conv1d", "mamba2_ssd"}, {"mamba2_block_step"})
 _DELTANET_OPS = ({"causal_conv1d", "gated_deltanet"}, {"gated_deltanet_block_step"})
 _KDA_OPS = ({"causal_conv1d", "kimi_delta_attention"}, {"kimi_delta_attention_block_step"})
@@ -434,9 +434,13 @@ _MIXERS = (
     "BailingHybridDeltaAttention",
 )
 _MAMBA2_SEPARATE = {"causal_conv1d_update", "mamba2_step"}
+_MAMBA1_SEPARATE = {"causal_conv1d_update", "selective_scan"}
 _DELTANET_SEPARATE = {"causal_conv1d_update", "gated_deltanet_step"}
 # name -> (builder, config overrides, fused op, the separate decode ops it replaces)
 _FUSED_DECODE: dict[str, tuple[Callable[..., Any], dict[str, Any], str, set[str]]] = {
+    "mamba": (_mamba, {}, "mamba1_block_step", _MAMBA1_SEPARATE),
+    "falcon_mamba": (_falcon_mamba, {}, "mamba1_block_step", _MAMBA1_SEPARATE),
+    "jamba": (_jamba, {}, "mamba1_block_step", _MAMBA1_SEPARATE),
     "mamba2": (_mamba2, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
     "mamba2_groups": (_mamba2, {"n_groups": 2}, "mamba2_block_step", _MAMBA2_SEPARATE),
     # Falcon-H1 has no RMSNorm in the mixer by default; its norm is per group and may
@@ -473,6 +477,7 @@ if _V5:
         (name, (build, {}, "gated_deltanet_block_step", _DELTANET_SEPARATE))
         for name, build in _V5_DELTANET.items()
     )
+    _FUSED_DECODE["zamba"] = (_MODELS["zamba"][0], {}, "mamba1_block_step", _MAMBA1_SEPARATE)
     _FUSED_DECODE["qwen3_5_value_heads"] = (
         _V5_DELTANET["qwen3_5"],
         {"linear_num_value_heads": 8},
@@ -573,6 +578,29 @@ def test_cached_decode_runs_on_fused_block_step(name: str, dtype: str) -> None:
         assert bool(torch.isfinite(g).all())
         worst = max(worst, float((g - w).abs().max() / w.abs().max()))
     assert worst <= _FUSED_DECODE_TOL[dtype], worst
+
+
+def test_mamba1_decode_runs_hooked_projections() -> None:
+    """The fused step multiplies with the weights of ``x_proj`` and ``dt_proj`` itself, so it
+    leaves a layer alone when one of them is more than its weight (an adapter, a hook)."""
+    import torch
+
+    torch.manual_seed(0)
+    model = _mamba().to("mps").eval()
+    layers = model.backbone.layers
+    layers[0].mixer.x_proj.register_forward_hook(lambda _m, _inp, out: 2 * out)
+    ids = torch.randint(1, 512, (2, 12), device="mps")
+    forced = torch.randint(1, 512, (4, 2), device="mps")
+    mask = torch.ones_like(ids)
+    with torch.no_grad(), metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+        with override_config(disabled_ops=("mamba1_block_step",)):
+            want = _forced_decode(model, ids, mask, forced)
+        metal_ssm.reset_dispatch_telemetry()
+        got = _forced_decode(model, ids, mask, forced)
+    ops_seen = {key[0] for key in metal_ssm.get_dispatch_telemetry()}
+    assert {"mamba1_block_step", "causal_conv1d_update"} <= ops_seen
+    for g, w in zip(got, want, strict=True):
+        assert float((g - w).abs().max() / w.abs().max()) < 1e-5
 
 
 def test_cached_decode_needing_gradients_keeps_separate_kernels() -> None:
@@ -705,8 +733,8 @@ def test_older_v5_models_stay_on_pytorch(monkeypatch):
 def test_mamba1_cached_decode_skips_position_waits(
     name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One-token cached Mamba-1 calls bypass the model's branch, which asks the GPU for the
-    cache position twice per layer, and give the same outputs."""
+    """Without the fused step, one-token cached Mamba-1 calls bypass the model's branch, which
+    asks the GPU for the cache position twice per layer, and give the same outputs."""
     import torch
 
     from metal_ssm.shims import transformers_patch as tp
@@ -722,7 +750,7 @@ def test_mamba1_cached_decode_skips_position_waits(
     pos = torch.tensor([48], device="mps")
 
     def run() -> tuple[list[Any], int, Any]:
-        with metal_ssm.patch_hf_models():
+        with metal_ssm.patch_hf_models(), override_config(disabled_ops=("mamba1_block_step",)):
             branch = type(mixers[0]).cuda_kernels_forward
             with mock.patch.object(
                 type(mixers[0]), "cuda_kernels_forward", autospec=True, side_effect=branch

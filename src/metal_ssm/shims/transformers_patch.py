@@ -1187,15 +1187,145 @@ def _mamba2_fused_decode(
 
 @dataclasses.dataclass(frozen=True)
 class _Mamba1DecodeSpec:
-    """What a Mamba-1 mixer class does to the projected step parameters."""
+    """What sets a Mamba-1 mixer class apart in its cached single-token branch."""
 
     normalizes_parameters: bool = False  # FalconMamba ``rms_forward`` on dt, B and C
+    needs_cache_position: bool = True  # else ``cache_params.has_previous_state``
 
 
 _MAMBA1_DECODE_SPECS: dict[str, _Mamba1DecodeSpec] = {
     "MambaMixer": _Mamba1DecodeSpec(),
     "FalconMambaMixer": _Mamba1DecodeSpec(normalizes_parameters=True),
+    "JambaMambaMixer": _Mamba1DecodeSpec(needs_cache_position=False),
 }
+_MAMBA1_V5_MIXERS = ("MambaMixer", "FalconMambaMixer", "JambaMambaMixer", "ZambaMambaMixer")
+
+
+def _is_plain_linear(module: Any) -> bool:
+    """Whether calling ``module`` is just the product with its weight: a quantized layer, an
+    adapter around it or a hook on it does more (``accelerate`` replaces its ``forward``)."""
+    return (
+        type(module) in (sys.modules["torch"].nn.Linear, _METAL_LINEAR)
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and "forward" not in vars(module)
+    )
+
+
+def _mamba1_projections(self: Any, xz: Any) -> tuple[Any, ...] | None:
+    """``[x | z]``, the ``x_proj`` and ``dt_proj`` weights and the ``dt_proj`` bias."""
+    if not hasattr(self, "x_proj_weight"):
+        if not (_is_plain_linear(self.x_proj) and _is_plain_linear(self.dt_proj)):
+            return None
+        if self.x_proj.bias is not None:
+            return None
+        return xz, self.x_proj.weight, self.dt_proj.weight, self.dt_proj.bias
+    # Zamba: weights per head, and x and z of a channel next to each other.
+    xz = xz.view(xz.shape[0], -1, 2).transpose(1, 2).reshape(xz.shape[0], -1)
+    dt_bias = self.dt_proj_bias
+    return (
+        xz,
+        self.x_proj_weight,
+        self.dt_proj_weight.reshape(-1, self.dt_proj_weight.shape[-1]),
+        dt_bias.reshape(-1) if dt_bias is not None else None,
+    )
+
+
+def _mamba1_parameter_norm(self: Any) -> dict[str, Any]:
+    """The norms of dt, B and C as arguments of ``ops.mamba1_block_step``."""
+    if not hasattr(self, "dt_layernorm"):
+        return {"param_norm_eps": getattr(self, "rms_eps", None)}
+    norms = (self.dt_layernorm, self.b_layernorm, self.c_layernorm)
+    torch = sys.modules["torch"]
+    weights = [norm.weight for norm in norms]
+    # FalconMamba has buffers of ones there that its norms do not read.
+    weighted = isinstance(weights[0], torch.nn.Parameter)
+    return {
+        "param_norm_eps": float(norms[0].variance_epsilon),
+        "param_norm_weight": torch.cat(weights) if weighted else None,
+    }
+
+
+def _mamba1_fused_decode(
+    self: Any,
+    mod: types.ModuleType,
+    hidden_states: Any,
+    cache: Any,
+    cache_position: Any,
+    attention_mask: Any,
+    v5: bool = False,
+) -> Any:
+    """The cached one-token branch of a Mamba-1 mixer on ``ops.mamba1_block_step``.
+
+    With ``transformers`` 4 the caller has checked that the cache holds a previous state.
+    """
+    del mod, cache_position
+    # The models pass no mask to a cached one-token call.
+    if hidden_states.ndim != 3 or hidden_states.shape[1] != 1 or attention_mask is not None:
+        return _NOT_FUSED
+    cfg = get_config()
+    if cfg.disabled_ops and is_op_disabled("mamba1_block_step", cfg):
+        return _NOT_FUSED
+    torch = sys.modules["torch"]
+    ops = importlib.import_module("metal_ssm.ops")
+    io_dt = hidden_states.dtype
+    if v5:
+        states = _v5_decode_states(cache, self.layer_idx, torch.float32)
+        if states is None:
+            return _NOT_FUSED
+        conv_state, ssm_state = states
+    else:
+        conv_state = cache.conv_states[self.layer_idx]
+        ssm_state = cache.ssm_states[self.layer_idx]
+    weight = self.conv1d.weight  # (Dm, 1, KW)
+    batch, d_inner = int(hidden_states.shape[0]), int(weight.shape[0])
+    hist_len = int(weight.shape[-1]) - 1
+    d_state, rank = int(self.ssm_state_size), int(self.time_step_rank)
+    if (
+        conv_state.ndim != 3
+        or conv_state.shape[0] != batch
+        or ssm_state.shape[0] != batch
+        or not 1 <= hist_len <= 3
+        or conv_state.shape[2] < hist_len
+        or conv_state.dtype != io_dt
+        or self.activation not in ("silu", "swish")
+        or d_state > ops._SELECTIVE_SCAN_MAX_D_STATE
+        or rank + 2 * d_state > ops._MAMBA1_STEP_MAX_PROJ
+        or _needs_grad(self, hidden_states)
+    ):
+        return _NOT_FUSED
+    projections = _mamba1_projections(self, self.in_proj(hidden_states)[:, 0])
+    if projections is None:
+        return _NOT_FUSED
+    xz, x_proj, dt_proj, dt_bias = projections
+    if any(t.dtype != io_dt for t in (xz, weight, x_proj, dt_proj)):  # autocast, quantized
+        return _NOT_FUSED
+
+    window = conv_state
+    if conv_state.shape[2] != hist_len:
+        window = conv_state[:, :, -hist_len:].contiguous()
+    y, next_window, next_state = ops.mamba1_block_step(
+        xz,
+        window,
+        ssm_state.reshape(batch, d_inner, d_state),
+        weight.squeeze(1),
+        self.conv1d.bias,
+        x_proj,
+        dt_proj,
+        self.A_log.reshape(d_inner, d_state),
+        self.D.reshape(-1),
+        dt_bias=dt_bias,
+        conv_activation=self.activation,
+        **_mamba1_parameter_norm(self),
+    )
+    _commit_conv_state(conv_state, next_window, hist_len)
+    next_state = next_state.reshape(ssm_state.shape)
+    if v5:
+        cache.increase_count(self.layer_idx, 0)
+        cache.update_recurrent_state(next_state, self.layer_idx)
+    else:
+        ssm_state.copy_(next_state)
+    return self.out_proj(y)[:, None]
 
 
 def _mamba1_decode(
@@ -1207,19 +1337,25 @@ def _mamba1_decode(
     cache_position: Any,
     attention_mask: Any,
 ) -> Any:
-    """The cached one-token branch of a Mamba-1 mixer without its waits for the GPU.
+    """The cached one-token branch of a ``transformers`` 4 Mamba-1 mixer.
 
-    The model asks ``cache_position[0] > 0`` twice in every layer; here the answer is read
-    once per token (:func:`_past_first_position`) and the same kernels then run on it.
+    Runs the fused step, or else the kernels of the model's own branch without its waits for
+    the GPU: the model asks ``cache_position[0] > 0`` twice in every layer; here the answer is
+    read once per token (:func:`_past_first_position`).
     """
-    if (
-        cache_params is None
-        or cache_position is None
-        or hidden_states.ndim != 3
-        or hidden_states.shape[1] != 1
-        or (spec.normalizes_parameters and hasattr(self.config, "_pre_quantization_dtype"))
-        or not _past_first_position(cache_position)
-    ):
+    if cache_params is None or hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
+        return _NOT_FUSED
+    if not spec.needs_cache_position:
+        if not cache_params.has_previous_state:
+            return _NOT_FUSED
+    elif cache_position is None or not _past_first_position(cache_position):
+        return _NOT_FUSED
+    out = _mamba1_fused_decode(
+        self, mod, hidden_states, cache_params, cache_position, attention_mask
+    )
+    if out is not _NOT_FUSED or not spec.needs_cache_position:
+        return out
+    if spec.normalizes_parameters and hasattr(self.config, "_pre_quantization_dtype"):
         return _NOT_FUSED
 
     torch = sys.modules["torch"]
@@ -1627,6 +1763,8 @@ def _v5_decode_function(cls_name: str) -> Any:
             return _kimi_delta_fused_decode(self, kda_spec, *args, **kwargs)
 
         return _kda_decode
+    if cls_name in _MAMBA1_V5_MIXERS:
+        return _mamba1_fused_decode
     spec = _MAMBA2_DECODE_SPECS.get(cls_name)
     if spec is None:
         return None

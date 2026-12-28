@@ -1,5 +1,10 @@
 """Per-token block decode: separate ops vs the fused block step.
 
+``--arch mamba1``: each layer is ``RMSNorm -> in_proj -> [conv update, x_proj, dt_proj, state
+update, gate] -> out_proj`` with ``d_inner = 2 * d_model`` and a dt rank of ``d_model / 16``.
+The bracketed part is ``causal_conv1d_update`` + ``selective_scan_step`` and the framework
+matmuls between them, or one ``mamba1_block_step``.
+
 ``--arch mamba2``: each layer is ``RMSNorm -> in_proj -> [conv update, SSD step, gated
 RMSNorm] -> out_proj`` with a residual connection. The bracketed part runs either as
 ``causal_conv1d_update`` + ``mamba2_step`` + ``rmsnorm_gated`` or as one
@@ -16,7 +21,7 @@ activations, key normalization, state update, per-head GroupNorm, output correct
 -> o_proj`` with ``d_model / head_dim`` heads; the bracketed part is the framework ops
 around ``rwkv7`` with ``T = 1``, or one ``rwkv7_block_step``.
 
-The projections are framework matmuls in both cases. Every token is synchronized, as in
+The other projections are framework matmuls in both cases. Every token is synchronized, as in
 generation.
 
 Examples::
@@ -25,6 +30,7 @@ Examples::
     python benchmarks/bench_block_decode.py --framework torch --layers 12 --dtype fp32
     python benchmarks/bench_block_decode.py --arch gated_deltanet --d-model 2048 \\
         --heads 32 --key-heads 16 --head-dim 128 --d-state 128
+    python benchmarks/bench_block_decode.py --arch mamba1 --d-model 1024 --d-state 16
     python benchmarks/bench_block_decode.py --arch rwkv7 --d-model 768 --head-dim 64
 """
 
@@ -43,7 +49,9 @@ from metal_ssm.reference.pure_ops import RWKV7_W_SCALE
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    p.add_argument("--arch", choices=("mamba2", "gated_deltanet", "rwkv7"), default="mamba2")
+    p.add_argument(
+        "--arch", choices=("mamba1", "mamba2", "gated_deltanet", "rwkv7"), default="mamba2"
+    )
     p.add_argument("--framework", choices=("mlx", "torch"), default="mlx")
     p.add_argument("--dtype", choices=("fp32", "fp16", "bf16"), default="fp32")
     p.add_argument("--layers", type=int, default=4)
@@ -52,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--heads", type=int, default=32, help="value heads for gated_deltanet")
     p.add_argument("--key-heads", type=int, default=None, help="gated_deltanet; default: heads")
     p.add_argument("--head-dim", type=int, default=64, help="V for gated_deltanet, K = V for rwkv7")
-    p.add_argument("--d-state", type=int, default=64, help="K for gated_deltanet")
+    p.add_argument("--d-state", type=int, default=None, help="K for gated_deltanet; default: 64")
     p.add_argument("--conv-width", type=int, default=4)
     p.add_argument("--norm-group", type=int, default=None, help="default: all of d_inner")
     p.add_argument("--tokens", type=int, default=200)
@@ -60,9 +68,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--reps", type=int, default=3)
     args = p.parse_args(argv)
 
-    batch, nheads, head_dim, d_state = args.batch, args.heads, args.head_dim, args.d_state
+    batch, nheads, head_dim, d_state = args.batch, args.heads, args.head_dim, args.d_state or 64
     deltanet = args.arch == "gated_deltanet"
     rwkv = args.arch == "rwkv7"
+    mamba1 = args.arch == "mamba1"
+    if mamba1:
+        nheads, head_dim, d_state = 1, 2 * args.d_model, args.d_state or 16
     if rwkv:
         if args.d_model % head_dim:
             p.error("--arch rwkv7 needs --d-model divisible by --head-dim")
@@ -72,12 +83,16 @@ def main(argv: list[str] | None = None) -> int:
     key_dim = key_heads * d_state
     conv_ch = 2 * key_dim + d_inner if deltanet else d_inner + 2 * d_state
     d_proj = d_inner + conv_ch + nheads
+    rank = max(args.d_model // 16, 1)
+    if mamba1:
+        conv_ch, d_proj = d_inner, 2 * d_inner
     group = args.norm_group
 
     arr: Callable[[np.ndarray], Any]
     f32: Callable[[Any], Any]
     sigmoid: Callable[[Any], Any]
     tanh: Callable[[Any], Any]
+    exp: Callable[[Any], Any]
     l2norm: Callable[[Any], Any]
     rowsum: Callable[[Any], Any]
     groupnorm: Callable[[Any, Any, Any, float], Any]
@@ -130,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
 
         sigmoid = mx.sigmoid
         tanh = mx.tanh
+        exp = mx.exp
     else:
         import torch
 
@@ -170,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
 
         sigmoid = torch.sigmoid
         tanh = torch.tanh
+        exp = torch.exp
         softplus = torch.nn.functional.softplus
 
     rng = np.random.default_rng(0)
@@ -241,6 +258,63 @@ def main(argv: list[str] | None = None) -> int:
             )
             h = h + y @ w["out_proj"].T
             new.append((conv_state, ssm_state))
+        return h, new
+
+    # Mamba-1 layers: in_proj rows are [x | z], x_proj rows are [dt | B | C].
+    m1_weights = [
+        {
+            "x_proj": arr(rand((rank + 2 * d_state, d_inner), d_inner**-0.5)),
+            "dt_proj": arr(rand((d_inner, rank), rank**-0.5)),
+            "A_log": arr(
+                np.log(np.arange(1, d_state + 1, dtype=np.float32)) + rand((d_inner, 1), 0.1)
+            ),
+            "D": arr(1.0 + rand((d_inner,), 0.1)),
+            "dt_bias": arr(rand((d_inner,), 1.0) - 4.0),
+        }
+        for _ in range(args.layers if mamba1 else 0)
+    ]
+
+    def m1_separate(h: Any, states: list[tuple[Any, Any]]) -> tuple[Any, list[tuple[Any, Any]]]:
+        new = []
+        for w, mw, (conv_state, state) in zip(weights, m1_weights, states, strict=True):
+            xz = rms(h) @ w["in_proj"].T
+            x, conv_state = ops.causal_conv1d_update(
+                xz[:, :d_inner], conv_state, w["conv_w"], w["conv_b"]
+            )
+            params = x @ mw["x_proj"].T
+            y, state = ops.selective_scan_step(
+                x,
+                params[:, :rank] @ mw["dt_proj"].T,
+                -exp(f32(mw["A_log"])),
+                params[:, rank : rank + d_state],
+                params[:, rank + d_state :],
+                state,
+                mw["D"],
+                xz[:, d_inner:],
+                dt_bias=mw["dt_bias"],
+                dt_softplus=True,
+            )
+            h = h + y @ w["out_proj"].T
+            new.append((conv_state, state))
+        return h, new
+
+    def m1_fused(h: Any, states: list[tuple[Any, Any]]) -> tuple[Any, list[tuple[Any, Any]]]:
+        new = []
+        for w, mw, (conv_state, state) in zip(weights, m1_weights, states, strict=True):
+            y, conv_state, state = ops.mamba1_block_step(
+                rms(h) @ w["in_proj"].T,
+                conv_state,
+                state,
+                w["conv_w"],
+                w["conv_b"],
+                mw["x_proj"],
+                mw["dt_proj"],
+                mw["A_log"],
+                mw["D"],
+                dt_bias=mw["dt_bias"],
+            )
+            h = h + y @ w["out_proj"].T
+            new.append((conv_state, state))
         return h, new
 
     # Gated DeltaNet layers: in_proj rows are [gate | q | k | v | a | b].
@@ -414,6 +488,14 @@ def main(argv: list[str] | None = None) -> int:
                 (zeros((batch, d_model)), zeros_f32((batch, nheads, head_dim, head_dim)))
                 for _ in range(args.layers)
             ]
+        if mamba1:
+            return [
+                (
+                    zeros((batch, d_inner, args.conv_width - 1)),
+                    zeros_f32((batch, d_inner, d_state)),
+                )
+                for _ in range(args.layers)
+            ]
         return [
             (zeros((batch, conv_ch, args.conv_width - 1)), zeros(state_shape))
             for _ in range(args.layers)
@@ -430,12 +512,14 @@ def main(argv: list[str] | None = None) -> int:
             last = h
         return np.array(times[args.warmup :]) * 1e6, npy(last)
 
-    base = "separate" if rwkv else "three ops"
+    base = "separate" if rwkv or mamba1 else "three ops"
     base_fn, fused_fn = step_three_ops, step_fused
     if deltanet:
         base_fn, fused_fn = dn_three_ops, dn_fused
     elif rwkv:
         base_fn, fused_fn = rk_separate, rk_fused
+    elif mamba1:
+        base_fn, fused_fn = m1_separate, m1_fused
     results: dict[str, list[np.ndarray]] = {base: [], "fused": []}
     outputs: dict[str, np.ndarray] = {}
     for _ in range(args.reps):

@@ -152,6 +152,17 @@ The chunk-parallel backward on M5 tensor ops is about 1.5× faster than the reco
 
 Per-token decode of a stack of blocks (batch 1, one synchronization per token), with the block body as separate ops or as one fused block step. Both figures include the projection matmuls and the input RMSNorm, which are not fused. Best of 540 tokens, in ms: separate ops / fused step (speedup).
 
+Mamba-1 (`d_model` 1024, `d_inner` 2048, `d_state` 16, dt rank 64, conv width 4, 4 layers), `mamba1_block_step`. Here `x_proj` and `dt_proj` are part of the block and of the fused step:
+
+| Framework, dtype | M5 Max | M1 Pro |
+| :--- | ---: | ---: |
+| MLX, fp32 | 0.69 / 0.60 (1.2×) | 1.59 / 1.42 (1.1×) |
+| MLX, bf16 | 0.60 / 0.49 (1.2×) | 1.38 / 1.16 (1.2×) |
+| PyTorch, fp32 | 0.72 / 0.55 (1.3×) | 1.69 / 1.45 (1.2×) |
+| PyTorch, bf16 | 0.66 / 0.46 (1.4×) | 1.48 / 1.17 (1.3×) |
+
+On MLX most of that is also there without a kernel: the same block written in plain MLX ops under `mx.compile` takes 0.54 ms in fp32 and 0.42 ms in bf16 on M5 Max, about as long as the fused step (0.55 and 0.45 ms in that comparison; 0.50 and 0.38 ms with the model around the step compiled too). At `d_model` 2560 all of them are within 10% of each other, because `in_proj` and `out_proj` take most of the token. The step pays off mainly on PyTorch.
+
 Mamba-2 (`d_model` 1024, 32 heads of 64, `d_state` 64, conv width 4), `mamba2_block_step`:
 
 | Framework, dtype, layers | M5 Max | M1 Pro |
@@ -224,6 +235,21 @@ The figures above are for `transformers` 4.57. Version 5 no longer reads the cac
 
 Reproduce with `benchmarks/bench_hf_decode.py` (`--arch mamba2`, `--arch nemotron_h` or `--arch qwen3_next`).
 
+The Mamba-1 models on the same setup (`d_model` 1024, 4 layers, no MLPs), M5 Max, median ms per token:
+
+| Model, dtype | `transformers` | Unpatched | Separate kernels | Fused step | Fused vs unpatched |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `Mamba`, fp32 | 4.57 | 1.88 | 2.10 | 1.87 | 1.00× |
+| `Mamba`, bf16 | 4.57 | 1.76 | 1.94 | 1.63 | 1.08× |
+| `FalconMamba`, fp32 | 4.57 | 2.06 | 2.31 | 1.87 | 1.10× |
+| `FalconMamba`, bf16 | 4.57 | 2.00 | 2.29 | 1.64 | 1.22× |
+| `Mamba`, fp32 | 5.27.1 | 1.83 | 1.98 | 1.59 | 1.15× |
+| `Mamba`, bf16 | 5.27.1 | 1.76 | 1.89 | 1.35 | 1.30× |
+| `FalconMamba`, fp32 | 5.27.1 | 1.98 | 2.15 | 1.61 | 1.23× |
+| `FalconMamba`, bf16 | 5.27.1 | 1.94 | 2.11 | 1.37 | 1.41× |
+
+The state of Mamba-1 is small, so the model's own ops are already cheap for one token and the separate kernels lose to them; only the fused step gains. On M1 Pro the `generate` timings varied too much between runs for a table. `Jamba` and `Zamba` are tested but not timed. Reproduce with `benchmarks/bench_hf_decode.py` (`--arch mamba` or `--arch falcon_mamba`).
+
 The Kimi Delta Attention models of [the section above](#kimi-delta-attention-on-pytorch), bf16, median ms per token. "Conv kernel only" is the patch with `kimi_delta_attention_block_step` disabled, where the recurrence stays the model's own:
 
 | Model | M5 Max: unpatched | Conv kernel only | Fused step | M1 Pro: unpatched | Conv kernel only | Fused step |
@@ -232,7 +258,7 @@ The Kimi Delta Attention models of [the section above](#kimi-delta-attention-on-
 | `Glm5Next` | 10.57 | 10.77 | 9.93 (1.06×) | 34.02 | 34.60 | 31.39 (1.08×) |
 | `BailingHybrid` | 4.10 | 4.34 | 3.61 (1.14×) | 14.43 | 14.82 | 12.47 (1.16×) |
 
-The gain is CPU-side dispatch overhead; the kernels themselves were already cheap. What remains is mostly the projections: the same loop with the block body removed takes 1.16 ms (M5 Max) and 3.56 ms (M1 Pro) for Gated DeltaNet in MLX fp32, and 0.44 and 1.02 ms for Mamba-2, so the Gated DeltaNet block has little left to fuse. Not measured on M2–M4. Reproduce with `benchmarks/bench_block_decode.py` (`--arch mamba2`, `--arch gated_deltanet` or `--arch rwkv7`).
+The gain is CPU-side dispatch overhead; the kernels themselves were already cheap. What remains is mostly the projections: the same loop with the block body removed takes 1.16 ms (M5 Max) and 3.56 ms (M1 Pro) for Gated DeltaNet in MLX fp32, and 0.44 and 1.02 ms for Mamba-2, so the Gated DeltaNet block has little left to fuse. Not measured on M2–M4. Reproduce with `benchmarks/bench_block_decode.py` (`--arch mamba1`, `--arch mamba2`, `--arch gated_deltanet` or `--arch rwkv7`).
 
 On PyTorch the separate decode ops (`causal_conv1d_update`, `mamba2_step`, `gated_deltanet_step`, `selective_scan_step`, single-token `rwkv7`, ...) reuse their kernel parameter buffers between calls: uploading a fresh one from the host costs about 0.2 ms per call on MPS, several times the kernel itself. With the buffers cached, the three-op PyTorch Mamba-2 rows above went from 4.83 / 4.76 / 14.65 ms to the figures shown on M1 Pro and from 2.16 / 2.16 / 6.40 ms on M5 Max, and a Mamba-1 block step (`d_model` 768, M1 Pro) from 0.85 to 0.38 ms per layer.
 

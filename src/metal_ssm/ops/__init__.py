@@ -24,6 +24,7 @@ from metal_ssm.reference.pure_ops import (
     ref_gated_deltanet_step,
     ref_kimi_delta_attention,
     ref_kimi_delta_attention_block_step,
+    ref_mamba1_block_step,
     ref_mamba2_block_step,
     ref_mamba2_quant_step,
     ref_mamba2_ssd,
@@ -2287,13 +2288,13 @@ def gated_deltanet_block_step(
     return out, next_conv, next_state
 
 
-def _kda_shapes(op: str, specs: tuple[tuple[str, Any, tuple[int, ...]], ...]) -> None:
+def _check_step_shapes(op: str, specs: tuple[tuple[str, Any, tuple[int, ...]], ...]) -> None:
     for name, t, want in specs:
         if t is None or tuple(t.shape) != want:
             raise _block_step_layout_error(name, t, str(want), op)
 
 
-def _kda_reference(op: str, fw: str, pass_kind: str, cfg: Any) -> bool:
+def _step_on_reference(op: str, fw: str, pass_kind: str, cfg: Any) -> bool:
     """Whether ``op`` takes the reference path; records the dispatch if so."""
     if not is_op_disabled(op, cfg):
         return False
@@ -2346,7 +2347,7 @@ def kimi_delta_attention(
         raise _block_step_layout_error("q", q, "(B, L, H, K) with v of shape (B, L, H, V)", op)
     batch, seq_len, heads, k_dim = (int(d) for d in q.shape)
     v_dim = int(v.shape[3])
-    _kda_shapes(
+    _check_step_shapes(
         op,
         (
             ("k", k, (batch, seq_len, heads, k_dim)),
@@ -2356,7 +2357,7 @@ def kimi_delta_attention(
         ),
     )
     if initial_state is not None:
-        _kda_shapes(op, (("initial_state", initial_state, (batch, heads, k_dim, v_dim)),))
+        _check_step_shapes(op, (("initial_state", initial_state, (batch, heads, k_dim, v_dim)),))
     for name, t in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)):
         _validate_io_tensor(t, name=name, framework=fw, op_name=op)
 
@@ -2367,7 +2368,7 @@ def kimi_delta_attention(
         "return_final_state": return_final_state,
         "use_qk_l2norm_in_kernel": use_qk_l2norm_in_kernel,
     }
-    if _kda_reference(op, fw, "fwd", cfg):
+    if _step_on_reference(op, fw, "fwd", cfg):
         res = ref_kimi_delta_attention(q, k, v, g, beta, **kwargs)
         if cfg.check_faults:
             _check_ref_faults(res, framework=fw, op_name=op)
@@ -2446,7 +2447,7 @@ def kimi_delta_attention_block_step(
         raise InvalidInputLayoutError(
             f"{op}: dt_bias and decay_lower_bound require decay_rate.", name="decay_rate"
         )
-    _kda_shapes(
+    _check_step_shapes(
         op,
         (
             ("qkv", qkv, (batch, conv_ch)),
@@ -2463,7 +2464,7 @@ def kimi_delta_attention_block_step(
         ("dt_bias", dt_bias, (heads * k_dim,)),
         ("norm_weight", norm_weight, (v_dim,)),
     )
-    _kda_shapes(op, tuple(spec for spec in optional if spec[1] is not None))
+    _check_step_shapes(op, tuple(spec for spec in optional if spec[1] is not None))
     io_dt = qkv.dtype
     _validate_io_tensor(qkv, name="qkv", framework=fw, op_name=op)
     for name, t, fp32_ok in (
@@ -2505,7 +2506,7 @@ def kimi_delta_attention_block_step(
         or batch * heads * v_dim * k_dim >= _BLOCK_STEP_MAX_STATE_ELEMS
     ):
         cfg = dataclasses.replace(cfg, disabled_ops=cfg.disabled_ops | {op})
-    if _kda_reference(op, fw, "block_step", cfg):
+    if _step_on_reference(op, fw, "block_step", cfg):
         res = ref_kimi_delta_attention_block_step(*args, **kwargs)
         if cfg.check_faults:
             _check_ref_faults(res, framework=fw, op_name=op)
@@ -3023,6 +3024,7 @@ def rwkv7_block_step(
 # Mamba-1 selective scan: the Metal kernels hold the state in registers and stage
 # B / C per chunk in threadgroup memory, which bounds d_state.
 _SELECTIVE_SCAN_MAX_D_STATE = 16
+_MAMBA1_STEP_MAX_PROJ = 1024  # R + 2 N, held in threadgroup memory (M1_MAX_PROJ)
 
 
 def _shape(t: Any) -> tuple[int, ...]:
@@ -3295,6 +3297,155 @@ def selective_scan_step(
     impl = backend.mlx_selective_scan_step if fw == "mlx" else backend.torch_selective_scan_step
     y, new_state = impl(x, dt, A, B, C, state, D, z, dt_bias=dt_bias, dt_softplus=dt_softplus)
     return y, new_state
+
+
+def mamba1_block_step(
+    xz: Any,
+    conv_state: Any,
+    ssm_state: Any,
+    conv_weight: Any,
+    conv_bias: Any | None,
+    x_proj_weight: Any,
+    dt_proj_weight: Any,
+    A_log: Any,
+    D: Any | None = None,
+    *,
+    dt_bias: Any | None = None,
+    conv_activation: ActivationMode = "silu",
+    param_norm_eps: float | None = None,
+    param_norm_weight: Any | None = None,
+) -> tuple[Any, Any, Any]:
+    """Fused ``L = 1`` Mamba-1 block decode step.
+
+    Everything between ``in_proj`` and ``out_proj`` of a Mamba-1 block for one token: the
+    causal-conv update, ``x_proj``, the split into ``dt``, ``B`` and ``C``, ``dt_proj`` with its
+    bias and softplus, the state update, ``y = C h + D x`` and the ``SiLU(z)`` gate.
+
+    Args:
+        xz: ``(B, 2 * Dm)`` ``in_proj`` output laid out ``[x | z]``.
+        conv_state: ``(B, Dm, KW - 1)`` rolling conv window, ``KW`` in 2..4.
+        ssm_state: ``(B, Dm, N)``.
+        conv_weight: ``(Dm, KW)``; conv_bias: ``(Dm,)`` or ``None``.
+        x_proj_weight: ``(R + 2 * N, Dm)``, or ``(G, R + 2 * N, Dm / G)`` for ``G`` groups of
+            consecutive channels with projections of their own (the heads of Zamba).
+        dt_proj_weight: ``(Dm, R)``; A_log: ``(Dm, N)`` with ``A = -exp(A_log)``;
+            D, dt_bias: ``(Dm,)`` or ``None``.
+        param_norm_eps: RMS-normalize ``dt`` (before ``dt_proj``), ``B`` and ``C``, each on its
+            own, with this epsilon (Falcon-Mamba, Jamba).
+        param_norm_weight: ``(R + 2 * N,)``, the weights of the three norms one after the other.
+
+    Returns:
+        ``(y, next_conv_state, next_ssm_state)`` with ``y`` of shape ``(B, Dm)`` and
+        ``next_ssm_state`` in fp32.
+
+    Decode only: no gradients flow through this op.
+    """
+    op = "mamba1_block_step"
+    fw = _detect_framework(xz, name="xz")
+    if ssm_state is None or len(ssm_state.shape) != 3:
+        raise _block_step_layout_error("ssm_state", ssm_state, "(B, Dm, N)", op)
+    if conv_weight is None or len(conv_weight.shape) != 2:
+        raise _block_step_layout_error("conv_weight", conv_weight, "(Dm, KW)", op)
+    if dt_proj_weight is None or len(dt_proj_weight.shape) != 2:
+        raise _block_step_layout_error("dt_proj_weight", dt_proj_weight, "(Dm, R)", op)
+    batch, d_inner, d_state = (int(d) for d in ssm_state.shape)
+    conv_width, rank = int(conv_weight.shape[1]), int(dt_proj_weight.shape[1])
+    if not 2 <= conv_width <= 4:
+        raise UnsupportedConfigurationError(
+            f"{op} supports conv_width in 2..4, got {conv_width}.",
+            op=op,
+            framework=fw,
+            reason="unsupported_conv_width",
+        )
+    if conv_activation not in ("none", "silu", "swish"):
+        raise UnsupportedConfigurationError(
+            f"Unsupported activation {conv_activation!r} for {op}.",
+            op=op,
+            framework=fw,
+            reason="invalid_activation",
+        )
+    if param_norm_weight is not None and param_norm_eps is None:
+        raise InvalidInputLayoutError(
+            f"{op}: param_norm_weight requires param_norm_eps.", name="param_norm_eps"
+        )
+    if x_proj_weight is not None and len(x_proj_weight.shape) == 2:
+        x_proj_weight = x_proj_weight[None]
+    groups = int(x_proj_weight.shape[0]) if x_proj_weight is not None else 1
+    if groups < 1 or d_inner < 1 or d_inner % groups:
+        raise _block_step_layout_error(
+            "x_proj_weight", x_proj_weight, f"(G, R + 2 * N, {d_inner} / G)", op
+        )
+    width = rank + 2 * d_state
+    _check_step_shapes(
+        op,
+        (
+            ("xz", xz, (batch, 2 * d_inner)),
+            ("conv_state", conv_state, (batch, d_inner, conv_width - 1)),
+            ("conv_weight", conv_weight, (d_inner, conv_width)),
+            ("x_proj_weight", x_proj_weight, (groups, width, d_inner // groups)),
+            ("dt_proj_weight", dt_proj_weight, (d_inner, rank)),
+            ("A_log", A_log, (d_inner, d_state)),
+        ),
+    )
+    optional = (
+        ("conv_bias", conv_bias, (d_inner,)),
+        ("D", D, (d_inner,)),
+        ("dt_bias", dt_bias, (d_inner,)),
+        ("param_norm_weight", param_norm_weight, (width,)),
+    )
+    _check_step_shapes(op, tuple(spec for spec in optional if spec[1] is not None))
+    io_dt = xz.dtype
+    _validate_io_tensor(xz, name="xz", framework=fw, op_name=op)
+    for name, t, fp32_ok in (
+        ("conv_state", conv_state, False),
+        ("conv_weight", conv_weight, False),
+        ("conv_bias", conv_bias, False),
+        ("x_proj_weight", x_proj_weight, False),
+        ("dt_proj_weight", dt_proj_weight, False),
+        ("ssm_state", ssm_state, True),
+        ("A_log", A_log, True),
+        ("D", D, True),
+        ("dt_bias", dt_bias, True),
+        ("param_norm_weight", param_norm_weight, True),
+    ):
+        if t is not None and t.dtype != io_dt:
+            _validate_io_tensor(
+                t,
+                name=name,
+                framework=fw,
+                op_name=op,
+                expected_dtype=io_dt,
+                allow_fp32_param=fp32_ok,
+            )
+
+    cfg = get_config()
+    args = (
+        xz,
+        conv_state,
+        ssm_state,
+        conv_weight,
+        conv_bias,
+        x_proj_weight,
+        dt_proj_weight,
+        A_log,
+        D,
+    )
+    kwargs: dict[str, Any] = {
+        "dt_bias": dt_bias,
+        "conv_activation": conv_activation,
+        "param_norm_eps": param_norm_eps,
+        "param_norm_weight": param_norm_weight,
+    }
+    if d_state > _SELECTIVE_SCAN_MAX_D_STATE or width > _MAMBA1_STEP_MAX_PROJ:
+        cfg = dataclasses.replace(cfg, disabled_ops=cfg.disabled_ops | {op})
+    if _step_on_reference(op, fw, "block_step", cfg):
+        res = ref_mamba1_block_step(*args, **kwargs)
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name=op)
+        return res
+    backend = importlib.import_module(f"metal_ssm.{fw}_backend")
+    y, next_conv, next_state = getattr(backend, f"{fw}_{op}")(*args, cfg=cfg, **kwargs)
+    return y, next_conv, next_state
 
 
 # =============================================================================
@@ -3863,6 +4014,7 @@ __all__ = [
     "kimi_delta_attention",
     "kimi_delta_attention_block_step",
     "linear",
+    "mamba1_block_step",
     "mamba2_block_step",
     "mamba2_quant_step",
     "mamba2_ssd",

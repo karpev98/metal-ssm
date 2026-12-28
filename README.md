@@ -105,16 +105,16 @@ print(tokenizer.decode(out[0]))
 | Hub remote code `Rwkv5` (World) | `RWKV/rwkv-5-world-*` | WKV with bonus, decode step |
 | Hub remote code `Rwkv6` | `RWKV/v6-Finch-*-HF` | WKV with bonus, decode step |
 | Hub remote code `RWKV7` (`fla`) | `fla-hub/rwkv7-*` (e.g. `rwkv7-0.1B-g1`, `rwkv7-1.5B-world`) | whole model ported to PyTorch; generalized delta rule, decode step |
-| `Mamba` | Mamba | conv, selective scan, decode step |
-| `FalconMamba` | Falcon-Mamba | conv, selective scan, decode step |
-| `Jamba` | Jamba | conv, selective scan, decode step |
+| `Mamba` | Mamba | conv, selective scan, fused decode step |
+| `FalconMamba` | Falcon-Mamba | conv, selective scan, fused decode step |
+| `Jamba` | Jamba | conv, selective scan, fused decode step |
 | `Mamba2` | Mamba-2, Codestral Mamba | conv, SSD scan, fused decode step |
 | `FalconH1` | Falcon-H1 | conv, SSD scan, fused decode step |
 | `Bamba` | Bamba | conv, SSD scan, fused decode step |
 | `Zamba2` | Zamba2 | conv, SSD scan, fused decode step |
 | `GraniteMoeHybrid` | Granite 4.0 hybrid (H) | conv, SSD scan, fused decode step |
 | `NemotronH` | Nemotron-H (`transformers` 5) | conv, SSD scan, fused decode step |
-| `Zamba` | Zamba (`transformers` 5) | conv, selective scan, decode step |
+| `Zamba` | Zamba (`transformers` 5) | conv, selective scan, fused decode step |
 | `Qwen3Next` | Qwen3-Next | conv, Gated DeltaNet, fused decode step |
 | `Qwen3_5`, `Qwen3_5Moe` | Qwen3.5 (`transformers` 5) | conv, Gated DeltaNet, fused decode step |
 | `Qwen4`, `Qwen4Moe`, `Qwen4Exp` | Qwen4 (`transformers` 5) | conv, Gated DeltaNet, fused decode step |
@@ -148,6 +148,7 @@ Per-family notes, the remote-code details and the checks on the xLSTM-7B, Granit
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |
 | `rwkv7_block_step` | RWKV-7 time-mixing decode: decay, learning-rate and value-mix activations, key normalization, state update, per-head GroupNorm, output correction and gate in one call | — | yes | — |
 | `selective_scan`, `selective_scan_step` | Mamba-1 selective scan (S6), `d_state <= 16` | yes | `selective_scan_step` | — |
+| `mamba1_block_step` | Mamba-1 block decode: conv update, `x_proj`, `dt_proj`, selective-scan step and gate in one call | — | yes | — |
 | `rwkv6`, `rwkv5` | RWKV-6 / RWKV-5 linear attention with bonus (runs on the `rwkv7` kernels) | yes | — | yes |
 | `mlstm` | xLSTM mLSTM (matrix memory with exponential gating) | yes | single-token calls | — |
 | `slstm` | xLSTM sLSTM (scalar memory with recurrent memory mixing), `D <= 1024` | yes | single-token calls | — |
@@ -205,9 +206,9 @@ The RWKV-7 chunked backward can be switched off with the module flags `metal_ssm
 
 - `benchmarks/bench_state_space.py`: compares `mamba2_ssd`, `gated_deltanet` and `rwkv7` (MLX or PyTorch, dense or packed; `--rwkv7-both` times both RWKV-7 backwards).
 - `benchmarks/profile_rwkv7.py`: splits an RWKV-7 training step into stages.
-- `benchmarks/bench_block_decode.py`: per-token Mamba-2, Gated DeltaNet or RWKV-7 block decode, separate ops vs the fused block step.
+- `benchmarks/bench_block_decode.py`: per-token Mamba-1, Mamba-2, Gated DeltaNet or RWKV-7 block decode, separate ops vs the fused block step.
 - `benchmarks/bench_rwkv7_decode.py`: per-token decode of the whole RWKV-7 model (`metal_ssm.models.rwkv7`), separate ops vs the fused block step.
-- `benchmarks/bench_hf_decode.py`: per-token `generate` of a patched `transformers` Mamba-2 or Qwen3-Next model, separate ops vs the fused block step.
+- `benchmarks/bench_hf_decode.py`: per-token `generate` of a patched `transformers` Mamba, Falcon-Mamba, Mamba-2, Nemotron-H or Qwen3-Next model, separate ops vs the fused block step.
 - `benchmarks/check_xlstm_7b.py`: compares the patched xLSTM-7B checkpoint with unpatched `transformers` (logits, generation, cache, gradients, prefill speed; 27.5 GB download); `--matmul-precision high` checks the TF32 dense path.
 - `benchmarks/check_hf_dense.py`: times the prefill and greedy decoding of any supported `transformers` checkpoint unpatched, patched and patched with `fp32_matmul_precision="high"`, and compares the logits (`--model`, `--dtype`, `--tokens`; `--profile` splits the time into dense layers, attention product and the Metal ops).
 - `benchmarks/run_benchmarks.py`: performance, unified-memory and release-gate benchmarks.
