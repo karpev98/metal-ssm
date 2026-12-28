@@ -361,27 +361,29 @@ bf16, forward / forward+backward. The last column is the per-token PyTorch loop 
 | 8, 1K, 4096 | 1.2 / 6.6 ms | 5.3 / 26 ms | 115 / 191 ms |
 | 1, 4K, 4096 | 2.2 / 12 ms | 6.2 / 21 ms | — |
 
-### xLSTM (M1 Pro, fp32)
+### xLSTM (fp32)
 
-mLSTM at the xLSTM-7B head size (8 heads, 256×512), forward / forward+backward. "Chunkwise PyTorch" is the `chunkwise--native_autograd` kernel of the `xlstm` package (`mlstm_kernels` 2.0.6) on `mps`, timed through the patched and unpatched backend module:
+mLSTM on PyTorch at the xLSTM-7B head size (8 heads, 256×512), `mlstm` / chunkwise PyTorch. "Chunkwise PyTorch" is the `chunkwise--native_autograd` kernel of the `xlstm` package (`mlstm_kernels` 2.0.6) on `mps`, timed through the unpatched and patched backend module:
 
-| Batch, tokens | `mlstm` (PyTorch) | Chunkwise PyTorch |
+| Batch, tokens | M5 Max | M1 Pro |
 | :--- | ---: | ---: |
-| 1, 512 | 9.4 ms / — | 10 ms / — |
-| 1, 2K | 20 ms / — | 32 ms / — |
-| 4, 1K | 36 ms / — | 46 ms / — |
-| 2, 256 | — / 17 ms | — / 23 ms |
-| 2, 1K | — / 65 ms | — / 114 ms |
+| Forward: 1, 512 | 2.6 / 4.3 ms | 9.4 / 10 ms |
+| Forward: 1, 2K | 4.7 / 7.5 ms | 20 / 32 ms |
+| Forward: 4, 1K | 8.2 / 12 ms | 36 / 46 ms |
+| Fwd + bwd: 2, 256 | 4.1 / 6.4 ms | 17 / 23 ms |
+| Fwd + bwd: 2, 1K | 16 / 31 ms | 65 / 114 ms |
 
-At this size both sides are batched matmuls, and the gain comes from forming fewer intermediates. Small heads run on the Metal kernels: 16 heads of 32×32 at 2K tokens take 6.4 ms forward on the kernels and 10.7 ms on the matmul route (PyTorch); a decode step costs about the same as the unpatched one (2.5 ms per backend call at the 7B head size).
+At this size both sides are batched matmuls, and the gain comes from forming fewer intermediates. A decode step costs the same as the unpatched one (0.21 ms on M5 Max, 0.7 ms on M1 Pro). Small heads run on the Metal kernels: 16 heads of 32×32 at 2K tokens take 2.2 ms forward on the kernels and 2.6 ms on the matmul route on M5 Max (6.4 and 10.7 ms on M1 Pro).
 
-sLSTM, 4 heads, forward / forward+backward:
+On MLX with fp32 inputs on M5, the matmul route follows `METAL_SSM_FP32_MATMUL_PRECISION`: at the 7B head size and 2K tokens, `highest` takes 8.1 ms forward and 30 ms forward+backward, `high` (TF32, 2e-3 relative difference) 3.0 and 15 ms, the same as bf16 inputs.
 
-| Batch, tokens, `D` | PyTorch | MLX | PyTorch loop |
+sLSTM, 4 heads, forward / forward+backward (PyTorch; MLX is equal on M5 Max and 5–20% faster on M1 Pro). "PyTorch loop" is the fp32 reference:
+
+| Batch, tokens, `D` | M5 Max | M1 Pro | PyTorch loop (M5 Max / M1 Pro) |
 | :--- | ---: | ---: | ---: |
-| 8, 1K, 64 | 8.3 / 27 ms | 6.5 / 21 ms | 286 / 1752 ms |
-| 8, 1K, 256 | 57 / 254 ms | 51 / 225 ms | 810 ms / out of memory |
-| 1, 4K, 256 | 106 / 380 ms | 101 / 360 ms | — |
+| 8, 1K, 64 | 2.3 / 8.2 ms | 8.3 / 27 ms | 100 / 523 ms, 286 / 1752 ms |
+| 8, 1K, 256 | 20 / 63 ms | 57 / 254 ms | 178 ms / —, 810 ms / — |
+| 1, 4K, 256 | 78 / 231 ms | 106 / 380 ms | — |
 
 ### Capping memory with `METAL_SSM_CHUNK_BLOCK_MB`
 

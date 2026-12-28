@@ -5542,21 +5542,28 @@ def _mlstm_record(pass_kind: str, execution_path: str) -> None:
 def _torch_mlstm_step(
     q: torch.Tensor,
     k: torch.Tensor,
-    v_aug: torch.Tensor,
+    v: torch.Tensor,
     i32: torch.Tensor,
     lf: torch.Tensor,
-    state: torch.Tensor | None,
-    m0: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """One token (decoding): the recurrence itself.  Returns ``(y, state, m)`` like the
-    sequence paths, with ``y`` ``(B, 1, H, V + 1)`` and ``m`` ``(B, 1, H)``."""
-    lf_m = lf[:, 0] + m0 if m0 is not None else lf[:, 0]
-    m = torch.maximum(lf_m, i32[:, 0])
-    new = (torch.exp(i32[:, 0] - m)[..., None] * k[:, 0])[..., None] * v_aug[:, 0, :, None, :]
+    state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    eps: float,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """One token (decoding): the recurrence itself, on fp32 inputs of one token.
+    Returns ``h`` ``(B, 1, H, V)`` in fp32 and the new state."""
+    lf_m, ig = lf[:, 0], i32[:, 0]
     if state is not None:
-        new = new + torch.exp(lf_m - m)[..., None, None] * state
-    y = (q[:, 0, :, None, :] @ new) * int(q.shape[-1]) ** -0.5
-    return y.transpose(1, 2), new, m[:, None]
+        lf_m = lf_m + state[2]
+    m = torch.maximum(lf_m, ig)
+    n = torch.exp(ig - m)[..., None] * k[:, 0]
+    c = n[..., None] * v[:, 0, :, None, :]
+    if state is not None:
+        keep = torch.exp(lf_m - m)
+        c = c + keep[..., None, None] * state[0]
+        n = n + keep[..., None] * state[1]
+    qs = q[:, 0] * int(q.shape[-1]) ** -0.5
+    num = (qs[:, :, None, :] @ c)[:, :, 0]
+    denom = torch.maximum((qs * n).sum(-1).abs(), torch.exp(-m)) + eps
+    return (num / denom[..., None])[:, None], (c, n, m)
 
 
 def _torch_mlstm_kernels(
@@ -5716,24 +5723,29 @@ def torch_mlstm(
 
     q32, k32, i32 = q.to(f32), k.to(f32), igate.to(f32)
     lf = F.logsigmoid(fgate.to(f32))
+    if seq_len == 1:
+        _mlstm_record("step", "framework")
+        step_state = (c0, n0, m0) if c0 is not None and n0 is not None and m0 is not None else None
+        h, fin_state = _torch_mlstm_step(q32, k32, v.to(f32), i32, lf, step_state, eps)
+        h = h.to(v.dtype)
+        if get_config().check_faults:
+            _check_torch_finite((h,), "mlstm")
+        return (h, fin_state) if return_final_state else h
+
     v_aug = torch.cat(
         [v.to(f32), torch.ones((batch, seq_len, heads, 1), dtype=f32, device=device)], dim=-1
     )
     state = torch.cat([c0, n0[..., None]], dim=-1) if c0 is not None and n0 is not None else None
-    if seq_len == 1:
-        _mlstm_record("step", "framework")
-        y, fin, m = _torch_mlstm_step(q32, k32, v_aug, i32, lf, state, m0)
+    needs_grad = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (q, k, v, igate, fgate, c0, n0, m0)
+    )
+    limit = _MLSTM_KERNEL_MAX_STATE_GRAD if needs_grad else _MLSTM_KERNEL_MAX_STATE
+    m = cast(torch.Tensor, _mlstm_scan_op(lf, i32, m0))
+    if k_dim * (v_dim + 1) <= limit:
+        y, fin = _torch_mlstm_kernels(q32, k32, v_aug, i32, lf, m, state, m0)
     else:
-        needs_grad = torch.is_grad_enabled() and any(
-            t is not None and t.requires_grad for t in (q, k, v, igate, fgate, c0, n0, m0)
-        )
-        limit = _MLSTM_KERNEL_MAX_STATE_GRAD if needs_grad else _MLSTM_KERNEL_MAX_STATE
-        m = cast(torch.Tensor, _mlstm_scan_op(lf, i32, m0))
-        if k_dim * (v_dim + 1) <= limit:
-            y, fin = _torch_mlstm_kernels(q32, k32, v_aug, i32, lf, m, state, m0)
-        else:
-            _mlstm_record("fwd", "hybrid_matmul")
-            y, fin = _torch_mlstm_chunked(q32, k32, v_aug, i32, lf, m, state, m0)
+        _mlstm_record("fwd", "hybrid_matmul")
+        y, fin = _torch_mlstm_chunked(q32, k32, v_aug, i32, lf, m, state, m0)
     denom = torch.maximum(y[..., v_dim].abs(), torch.exp(-m)) + eps
     h = (y[..., :v_dim] / denom[..., None]).to(v.dtype)
     if get_config().check_faults:

@@ -6963,17 +6963,24 @@ def _mlstm_record(pass_kind: str, execution_path: str) -> None:
 
 
 def _mlx_mlstm_step(
-    q: Any, k: Any, v_aug: Any, i32: Any, lf: Any, state: Any | None, m0: Any | None
-) -> tuple[Any, Any, Any]:
-    """One token (decoding): the recurrence itself.  Returns ``(y, state, m)`` like the
-    sequence paths, with ``y`` ``(B, 1, H, V + 1)`` and ``m`` ``(B, 1, H)``."""
-    lf_m = lf[:, 0] + m0 if m0 is not None else lf[:, 0]
-    m = mx.maximum(lf_m, i32[:, 0])
-    new = (mx.exp(i32[:, 0] - m)[..., None] * k[:, 0])[..., None] * v_aug[:, 0, :, None, :]
+    q: Any, k: Any, v: Any, i32: Any, lf: Any, state: tuple[Any, Any, Any] | None, eps: float
+) -> tuple[Any, tuple[Any, Any, Any]]:
+    """One token (decoding): the recurrence itself, on fp32 inputs of one token.
+    Returns ``h`` ``(B, 1, H, V)`` in fp32 and the new state."""
+    lf_m, ig = lf[:, 0], i32[:, 0]
     if state is not None:
-        new = new + mx.exp(lf_m - m)[..., None, None] * state
-    y = (q[:, 0, :, :, None] * new).sum(axis=-2) * int(q.shape[-1]) ** -0.5
-    return y[:, None], new, m[:, None]
+        lf_m = lf_m + state[2]
+    m = mx.maximum(lf_m, ig)
+    n = mx.exp(ig - m)[..., None] * k[:, 0]
+    c = n[..., None] * v[:, 0, :, None, :]
+    if state is not None:
+        keep = mx.exp(lf_m - m)
+        c = c + keep[..., None, None] * state[0]
+        n = n + keep[..., None] * state[1]
+    qs = q[:, 0] * int(q.shape[-1]) ** -0.5
+    num = (qs[..., None] * c).sum(axis=-2)
+    denom = mx.maximum(mx.abs((qs * n).sum(axis=-1)), mx.exp(-m)) + eps
+    return (num / denom[..., None])[:, None], (c, n, m)
 
 
 def _mlx_mlstm_kernels(
@@ -7128,22 +7135,27 @@ def mlx_mlstm(
 
     q32, k32, i32 = q.astype(f32), k.astype(f32), igate.astype(f32)
     lf = -_mlx_softplus_f32(-fgate.astype(f32))
+    if seq_len == 1:
+        _mlstm_record("step", "framework")
+        step_state = (c0, n0, m0) if c0 is not None and n0 is not None and m0 is not None else None
+        h, fin_state = _mlx_mlstm_step(q32, k32, v.astype(f32), i32, lf, step_state, eps)
+        h = h.astype(v.dtype)
+        if get_config().check_faults:
+            _check_mlx_finite((h,), "mlstm")
+        return (h, fin_state) if return_final_state else h
+
     v_aug = mx.concatenate([v.astype(f32), mx.ones((batch, seq_len, heads, 1), dtype=f32)], axis=-1)
     state = None
     if c0 is not None and n0 is not None:
         state = mx.concatenate([c0, n0[..., None]], axis=-1)
-    if seq_len == 1:
-        _mlstm_record("step", "framework")
-        y, fin, m = _mlx_mlstm_step(q32, k32, v_aug, i32, lf, state, m0)
+    m = _mlx_mlstm_scan(lf, i32, m0)
+    if k_dim * (v_dim + 1) <= _MLSTM_KERNEL_MAX_STATE:
+        y, fin = _mlx_mlstm_kernels(q32, k32, v_aug, i32, lf, m, state, m0)
     else:
-        m = _mlx_mlstm_scan(lf, i32, m0)
-        if k_dim * (v_dim + 1) <= _MLSTM_KERNEL_MAX_STATE:
-            y, fin = _mlx_mlstm_kernels(q32, k32, v_aug, i32, lf, m, state, m0)
-        else:
-            _mlstm_record("fwd", "hybrid_matmul")
-            y, fin = _mlx_mlstm_chunked(
-                q32, k32, v_aug, i32, lf, m, state, m0, exact_fp32=_use_exact_fp32_matmul(v.dtype)
-            )
+        _mlstm_record("fwd", "hybrid_matmul")
+        y, fin = _mlx_mlstm_chunked(
+            q32, k32, v_aug, i32, lf, m, state, m0, exact_fp32=_use_exact_fp32_matmul(v.dtype)
+        )
     denom = mx.maximum(mx.abs(y[..., v_dim]), mx.exp(-m)) + eps
     h = (y[..., :v_dim] / denom[..., None]).astype(v.dtype)
     if get_config().check_faults:
@@ -7327,7 +7339,8 @@ def _run_mlx_slstm_bwd(
     # dR[g, h, j, l] = sum_{b, t} delta[b, t, g, h, j] * y_{t-1}[b, t, h, l]
     d_rows = delta.transpose(3, 2, 4, 0, 1).reshape(heads, 4 * head_dim, batch * seq_len)
     h_cols = hprev.transpose(2, 0, 1, 3).reshape(heads, batch * seq_len, head_dim)
-    dr = (d_rows @ h_cols).reshape(heads, 4, head_dim, head_dim).transpose(1, 0, 2, 3)
+    dr = _mlx_matmul(d_rows, h_cols, exact_fp32=_use_exact_fp32_matmul(x.dtype))
+    dr = dr.reshape(heads, 4, head_dim, head_dim).transpose(1, 0, 2, 3)
     return delta, dr, delta.sum(axis=(0, 1))
 
 

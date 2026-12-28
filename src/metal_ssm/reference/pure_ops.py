@@ -2964,6 +2964,9 @@ def ref_slstm(
 
     import mlx.core as mx
 
+    from metal_ssm._mlx_precision import mlx_matmul, use_exact_fp32_matmul
+
+    exact_fp32 = use_exact_fp32_matmul(x.dtype)
     f32m = mx.float32
     r32m = r.astype(f32m)
     if initial_state is not None:
@@ -2974,7 +2977,8 @@ def ref_slstm(
         cm, nm, mm = mx.zeros_like(ym), mx.zeros_like(ym), mx.zeros_like(ym)
     ys_m = []
     for t in range(seq_len):
-        raw_m = x[:, t].astype(f32m) + (r32m @ ym[:, None, :, :, None])[..., 0]
+        mixed = mlx_matmul(r32m, ym[:, None, :, :, None], exact_fp32=exact_fp32)
+        raw_m = x[:, t].astype(f32m) + mixed[..., 0]
         if bias is not None:
             raw_m = raw_m + bias.astype(f32m)
         lf_m = mm - _mlx_softplus(-raw_m[:, 1])
