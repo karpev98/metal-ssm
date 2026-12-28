@@ -138,7 +138,12 @@ with metal_ssm.patch_transformers():
 
 The recurrence runs on `ops.rwkv7` on `mps` (the fp32 reference elsewhere) for prefill, cached decoding (`generate`, a per-layer cache with the two token-shift states and the fp32 wkv state), packed sequences (`cu_seqlens`), left padding and training. `fla`'s fused Triton helpers are plain PyTorch here, and its fused cross-entropy is the unfused one (the `use_l2warp` gradient term is kept). Hybrid configs with attention layers (`config.attn`) are not supported. The tests (`tests/test_rwkv7_model.py`) compare the forward with an independent per-token implementation of the official RWKV-7 recurrence, decoding and packing with full forwards, Metal gradients with the reference ops, and load the pinned `fla-hub/rwkv7-0.1B-g1` modeling file and config (no weights); they don't compare against `fla` itself or a real checkpoint.
 
-For xLSTM, the patch replaces the forward of the mLSTM backend: the one built into `transformers`, and the one of the `xlstm` package (`mlstm_kernels`) that `transformers` prefers when it is installed. It applies to the `native` kernels (the default configuration) on `mps`, and leaves `train_with_padding` and the `siging` kernels alone. The result is the exact recurrence, whatever `chunk_size` says. In `transformers` 4.57 the built-in backend fails on sequences of `chunk_size` (64 by default) or more tokens with `TypeError: 'Tensor' object is not callable`, on CPU as well as on `mps`; the patched model runs them. The tests cover a small random-weight model, not the xLSTM-7B checkpoint.
+For xLSTM, the patch replaces the forward of the mLSTM backend: the one built into `transformers`, and the one of the `xlstm` package (`mlstm_kernels`) that `transformers` prefers when it is installed. It applies on `mps` whatever kernels the config names, and leaves `train_with_padding` and the `siging` kernels alone. The result is the exact recurrence, whatever `chunk_size` says. The xLSTM-7B config names Triton kernels: the built-in backend ignores the names, while the `xlstm` package cannot build the model on a Mac until you pass its `native` kernel names, as the model card shows. In `transformers` 4.57 the built-in backend fails on sequences of `chunk_size` (64) or more tokens, with a `TypeError` or a reshape error depending on the length and mode, on CPU as well as on `mps`; the patched model runs them.
+
+The tests cover a small random-weight model. `benchmarks/check_xlstm_7b.py` checks the xLSTM-7B checkpoint itself (`NX-AI/xLSTM-7b`, 6.87 B parameters); on M5 Max with `transformers` 4.57.6:
+
+- **fp32:** on a 319-token prompt the patched logits agree to 3e-6 (largest difference over largest logit) with unpatched token-by-token decoding and to 7e-6 with the full forward of the `xlstm` package; the next-token loss is 1.8666 nats in all three. 64 greedy tokens are identical, a prompt fed in two halves through the cache matches one call to 3e-6, and the gradients of a 48-token training step (first and last block) agree to 2e-6 with the built-in backend and 4e-6 with the `xlstm` package.
+- **bf16:** greedy generation is still identical, but logits are only comparable up to bf16 rounding of the whole model. Measured against the fp32 logits, the patched full forward differs by 3.5% (0.08 mean absolute logit difference, 99.4% same argmax), unpatched token-by-token decoding by 4.2% (0.12, 98.4%) and the full forward of the `xlstm` package by 9.7% (0.12, 99.1%); the next-token losses are 1.871, 1.867 and 1.867 nats. The recurrence itself always runs in fp32. The `xlstm` package's native chunkwise kernel fails on bf16 inputs on `mps` when it starts without a state (prefill with `use_cache=False`, training); the patched model runs those.
 
 `install_import_shims()` alone registers drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules for other code that imports those packages.
 
@@ -375,6 +380,8 @@ mLSTM on PyTorch at the xLSTM-7B head size (8 heads, 256×512), `mlstm` / chunkw
 
 At this size both sides are batched matmuls, and the gain comes from forming fewer intermediates. A decode step costs the same as the unpatched one (0.21 ms on M5 Max, 0.7 ms on M1 Pro). Small heads run on the Metal kernels: 16 heads of 32×32 at 2K tokens take 2.2 ms forward on the kernels and 2.6 ms on the matmul route on M5 Max (6.4 and 10.7 ms on M1 Pro).
 
+In the whole xLSTM-7B checkpoint (`benchmarks/check_xlstm_7b.py`, M5 Max) the dense layers dominate. In fp32 the recurrence is about 10% of a prefill, and the patched model is as fast as the `xlstm` package's native kernels: 0.40 s for 319 tokens and 2.2 s for 1.9K tokens (870 tokens/s) either way, and 16 tokens/s of greedy decoding either way. In bf16 a prefill takes 0.14 s and 0.72 s (2700 tokens/s), a quarter to a third of it in the fp32 recurrence, and decoding runs at 24 tokens/s. The built-in `transformers` backend has no prefill to compare with: it fails from 64 tokens on.
+
 On MLX with fp32 inputs on M5, the matmul route follows `METAL_SSM_FP32_MATMUL_PRECISION`: at the 7B head size and 2K tokens, `highest` takes 8.1 ms forward and 30 ms forward+backward, `high` (TF32, 2e-3 relative difference) 3.0 and 15 ms, the same as bf16 inputs.
 
 sLSTM, 4 heads, forward / forward+backward (PyTorch; MLX is equal on M5 Max and 5–20% faster on M1 Pro). "PyTorch loop" is the fp32 reference:
@@ -448,6 +455,7 @@ The RWKV-7 chunked backward can be switched off with the module flags `metal_ssm
 
 - `benchmarks/bench_state_space.py`: compares `mamba2_ssd`, `gated_deltanet` and `rwkv7` (MLX or PyTorch, dense or packed; `--rwkv7-both` times both RWKV-7 backwards).
 - `benchmarks/profile_rwkv7.py`: splits an RWKV-7 training step into stages.
+- `benchmarks/check_xlstm_7b.py`: compares the patched xLSTM-7B checkpoint with unpatched `transformers` (logits, generation, cache, gradients, prefill speed; 27.5 GB download).
 - `benchmarks/run_benchmarks.py`: performance, unified-memory and release-gate benchmarks.
 
 ```bash
