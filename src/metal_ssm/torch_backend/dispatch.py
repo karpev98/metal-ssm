@@ -4523,18 +4523,20 @@ def _run_torch_rwkv7_bwd(
 # read the caller's token layout through a chunk table (no packing).  The forward then
 # skips the recurrent backward's checkpoints.  If a chunk's summed log decay is below
 # rwkv7_tc.MIN_LOG_DECAY (1 / gamma would overflow fp32) the recurrent backward runs,
-# recomputing its checkpoints.
+# recomputing its checkpoints.  M1 Pro, 8K tokens, forward + backward, recurrent vs
+# chunked: bf16 32 heads x 64: 233 vs 174 ms (0.75 vs 0.65 GB live peak); bf16 16 heads x
+# 128: 551 vs 214 ms (0.91 vs 0.88 GB); fp32 32 x 64: 221 vs 175 ms (0.97 vs 1.08 GB);
+# 256 tokens: equal.  M2-M4 are unmeasured and stay on the recurrent backward.
 _TORCH_RWKV7_CHUNKED = True
-_TORCH_RWKV7_CHUNK_BWD_TIERS: frozenset[str] = frozenset({"TIER_M5"})
+_TORCH_RWKV7_CHUNK_BWD_TIERS: frozenset[str] = frozenset({"TIER_M1", "TIER_M5"})
 
 
 def _torch_rwkv7_use_chunk_bwd(
     tier: str, dtype: torch.dtype, k_dim: int, v_dim: int, num_states: int
 ) -> bool:
+    del dtype  # every IO dtype works: bfloat16 is read as its bits where it is not native
     if not (_TORCH_RWKV7_CHUNKED and tier in _TORCH_RWKV7_CHUNK_BWD_TIERS):
         return False
-    if _needs_bf16_bitcast(_torch_dtype_to_io_name(dtype, "rwkv7"), tier):
-        return False  # the tensor-op kernels need native bfloat
     return k_dim in rwkv7_tc.DIMS and v_dim in rwkv7_tc.DIMS and num_states > 0
 
 
@@ -4657,9 +4659,15 @@ def _run_torch_rwkv7_chunk_bwd(
     n_chunks = sb * nc
     n_tok = batch * seq_len
     ctab, seq_chunks = layout["ctab"], layout["seq_chunks"]
+    bitcast = _needs_bf16_bitcast(io_dtype, tier)
     with torch.autograd.profiler.record_function("metal_ssm::rwkv7_bwd_tc"):
-        flat = [x.contiguous().view(1, n_tok, heads, int(x.shape[-1])) for x in inputs]
-        dy_f = dy.to(r.dtype).contiguous().view(1, n_tok, heads, v_dim)
+        # Tokens in the IO dtype (bfloat16 as its bits where it is not native).
+        flat = [
+            _to_kernel_io(x, bitcast_bf16=bitcast, force_contiguous=True).view(
+                1, n_tok, heads, int(x.shape[-1])
+            )
+            for x in (*inputs, dy.to(r.dtype))
+        ]
         ntg = max(1, min(n_chunks * heads, rwkv7_tc.THREADGROUPS))
         tc_params = _make_params_tensor(
             [n_chunks, heads, _f32_to_u32_bits(scale), ntg], device=device
@@ -4672,18 +4680,14 @@ def _run_torch_rwkv7_chunk_bwd(
 
         zero = torch.zeros((1,), dtype=f32, device=device)
         mf, rf = empty(n_chunks, heads, k_dim, k_dim), empty(n_chunks, heads, k_dim, v_dim)
-        e_o, y0 = empty(n_chunks, heads, 64, k_dim), empty(n_chunks, heads, 64, v_dim)
         rc = empty(n_chunks, heads, k_dim, v_dim)
-        getattr(lib, f"rwkv7_tc_prep_{suf}")(
-            *flat, dy_f, ctab, tc_params, mf, rf, e_o, y0, rc, scratch, **launch
-        )
+        getattr(lib, f"rwkv7_tc_prep_{suf}")(*flat, ctab, tc_params, mf, rf, rc, scratch, **launch)
         scan_grid = ((v_dim // 32) * 128, heads, lanes)
         ck = empty(sb, nc, heads, v_dim, k_dim)
+        # State-only scan: the chunk start states (its checkpoints) are all the backward needs.
         getattr(scan_lib, f"rwkv7_tc_fwd_scan_{suf}")(
             mf,
             rf,
-            e_o,
-            y0,
             init_f32.contiguous() if init_f32 is not None else zero,
             zero,
             seq_chunks,
@@ -4691,17 +4695,19 @@ def _run_torch_rwkv7_chunk_bwd(
                 [sb, nc * 64, nc, heads, 1 if init_f32 is not None else 0, 0, 8, 0, nseq],
                 device=device,
             ),
-            empty(sb, nc * 64, heads, v_dim),
             empty(lanes, heads, k_dim, v_dim),
             ck,
-            empty(1, dtype=torch.float16),
-            empty(1),
             threads=scan_grid,
             group_size=(128, 1, 1),
         )
+        # Drop each chunk map after its last kernel is queued, so the gradients below
+        # reuse that memory instead of adding to the peak.
+        del rf
+        mf_t = mf.transpose(-1, -2).contiguous()
+        del mf
         g_end, dinit = empty(sb, nc, heads, k_dim, v_dim), empty(lanes, heads, k_dim, v_dim)
         getattr(scan_lib, f"rwkv7_tc_costate_{suf}")(
-            mf.transpose(-1, -2).contiguous(),
+            mf_t,
             rc,
             dfinal.to(f32).contiguous() if dfinal is not None else zero,
             zero,
@@ -4714,12 +4720,16 @@ def _run_torch_rwkv7_chunk_bwd(
             threads=scan_grid,
             group_size=(128, 1, 1),
         )
-        grads = [empty(1, n_tok, heads, k_dim, dtype=r.dtype) for _ in range(6)]
-        grads[3] = empty(1, n_tok, heads, v_dim, dtype=r.dtype)
+        del mf_t, rc
+        grads = [empty(1, n_tok, heads, k_dim, dtype=flat[0].dtype) for _ in range(6)]
+        grads[3] = empty(1, n_tok, heads, v_dim, dtype=flat[0].dtype)
         getattr(lib, f"rwkv7_tc_grad_{suf}")(
-            *flat, dy_f, ck, g_end, ctab, tc_params, *grads, scratch, **launch
+            *flat, ck, g_end, ctab, tc_params, *grads, scratch, **launch
         )
-    out = [g.view(p.shape) for g, p in zip(grads, inputs, strict=True)]
+    out = [
+        _from_kernel_io(g, orig_dtype=r.dtype, bitcast_bf16=bitcast).view(p.shape)
+        for g, p in zip(grads, inputs, strict=True)
+    ]
     return (*out, dinit)
 
 

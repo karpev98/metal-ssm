@@ -237,10 +237,59 @@ class TestRWKV7MLX:
         assert use("TIER_M5", 128, 128, 32)
         assert not use("TIER_M5", 64, 64, 0)
         assert use("TIER_M5", 64, 128, 16)
-        assert not use("TIER_M1", 128, 128, 1)
+        assert use("TIER_M1", 64, 64, 1)
+        assert use("TIER_M1", 128, 128, 1)
+        assert not use("TIER_M2_M4", 128, 128, 1)  # unmeasured: recurrent backward
         assert not use("TIER_M5", 32, 32, 1)
+        assert not use("TIER_M1", 32, 64, 1)
         monkeypatch.setattr(mlx_dispatch, "_MLX_RWKV7_CHUNKED", False)
         assert not use("TIER_M5", 128, 128, 1)
+        assert not use("TIER_M1", 128, 128, 1)
+
+    @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+    @pytest.mark.parametrize(("k_dim", "cu"), [(64, None), (128, [0, 70, 70, 200])])
+    def test_half_precision_chunked_backward_matches_recurrent(
+        self, monkeypatch: pytest.MonkeyPatch, dtype_name: str, k_dim: int, cu: list[int] | None
+    ) -> None:
+        import mlx.core as mx
+
+        from metal_ssm.mlx_backend import dispatch as mlx_dispatch
+
+        dt = getattr(mx, dtype_name)
+        batch, seq_len = (2, 150) if cu is None else (1, 200)
+        xs = [mx.array(x).astype(dt) for x in _make_np(batch, seq_len, 2, k_dim, 64, seed=21)]
+        cu_a = mx.array(cu, dtype=mx.int32) if cu is not None else None
+        wy = mx.array(_loss_weights((batch, seq_len, 2, 64)))
+
+        def _loss(*p: Any) -> Any:
+            return (metal_ssm.ops.rwkv7(*p, cu_seqlens=cu_a).astype(mx.float32) * wy).sum()
+
+        argn = list(range(6))
+        monkeypatch.setattr(mlx_dispatch, "_MLX_RWKV7_CHUNKED", False)
+        g_rec = mx.grad(_loss, argnums=argn)(*xs)
+        mx.eval(g_rec)
+        monkeypatch.setattr(mlx_dispatch, "_MLX_RWKV7_CHUNKED", True)
+        monkeypatch.setattr(
+            mlx_dispatch,
+            "_MLX_RWKV7_CHUNK_BWD_TIERS",
+            frozenset({"TIER_M1", "TIER_M2_M4", "TIER_M5"}),
+        )
+        calls: list[int] = []
+        tc_launch = mlx_dispatch._mlx_rwkv7_tc_launch
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            return tc_launch(*args, **kwargs)
+
+        monkeypatch.setattr(mlx_dispatch, "_mlx_rwkv7_tc_launch", spy)
+        g_chunk = mx.grad(_loss, argnums=argn)(*xs)
+        mx.eval(g_chunk)
+        assert calls
+        # Both paths accumulate in fp32 and round once to the IO dtype.
+        tol = 6e-3 if dtype_name == "bfloat16" else 1.5e-3
+        for gc, gr in zip(g_chunk, g_rec, strict=True):
+            assert gc.dtype == dt
+            assert _rel(gc.astype(mx.float32), np.array(gr.astype(mx.float32))) < tol
 
     @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
     def test_half_precision_io(self, dtype_name: str) -> None:
@@ -418,6 +467,65 @@ class TestRWKV7Torch:
         assert calls
         for gc, gr in zip(g_chunk, g_rec, strict=True):
             assert _rel(gc, gr) < 1e-5
+
+    def test_chunk_backward_routing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import torch
+
+        from metal_ssm.torch_backend import dispatch as torch_dispatch
+
+        use = torch_dispatch._torch_rwkv7_use_chunk_bwd
+        for dt in (torch.float32, torch.float16, torch.bfloat16):
+            assert use("TIER_M5", dt, 64, 128, 4)
+            assert use("TIER_M1", dt, 128, 64, 1)
+            assert not use("TIER_M2_M4", dt, 64, 64, 1)  # unmeasured: recurrent backward
+        assert not use("TIER_M1", torch.float32, 32, 64, 1)
+        assert not use("TIER_M1", torch.float32, 64, 64, 0)
+        monkeypatch.setattr(torch_dispatch, "_TORCH_RWKV7_CHUNKED", False)
+        assert not use("TIER_M1", torch.float32, 64, 64, 1)
+
+    @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+    @pytest.mark.parametrize(("k_dim", "cu"), [(64, None), (128, [0, 70, 70, 200])])
+    def test_half_precision_chunked_backward_matches_recurrent(
+        self, monkeypatch: pytest.MonkeyPatch, dtype_name: str, k_dim: int, cu: list[int] | None
+    ) -> None:
+        import torch
+
+        from metal_ssm.torch_backend import dispatch as torch_dispatch
+
+        dt = getattr(torch, dtype_name)
+        batch, seq_len = (2, 150) if cu is None else (1, 200)
+        xs_np = _make_np(batch, seq_len, 2, k_dim, 64, seed=21)
+        cu_t = torch.tensor(cu, dtype=torch.int32, device="mps") if cu is not None else None
+        wy = torch.from_numpy(_loss_weights((batch, seq_len, 2, 64))).to("mps")
+        monkeypatch.setattr(
+            torch_dispatch,
+            "_TORCH_RWKV7_CHUNK_BWD_TIERS",
+            frozenset({"TIER_M1", "TIER_M2_M4", "TIER_M5"}),
+        )
+        calls: list[int] = []
+        chunk_bwd = torch_dispatch._run_torch_rwkv7_chunk_bwd
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            return chunk_bwd(*args, **kwargs)
+
+        monkeypatch.setattr(torch_dispatch, "_run_torch_rwkv7_chunk_bwd", spy)
+
+        def grads(chunked: bool) -> list[Any]:
+            monkeypatch.setattr(torch_dispatch, "_TORCH_RWKV7_CHUNKED", chunked)
+            ps = [torch.from_numpy(x).to("mps", dt).requires_grad_() for x in xs_np]
+            (metal_ssm.ops.rwkv7(*ps, cu_seqlens=cu_t).float() * wy).sum().backward()
+            assert all(p.grad.dtype == dt for p in ps)
+            return [p.grad.float().cpu().numpy() for p in ps]
+
+        g_rec = grads(False)
+        assert not calls
+        g_chunk = grads(True)
+        assert calls
+        # Both paths accumulate in fp32 and round once to the IO dtype.
+        tol = 6e-3 if dtype_name == "bfloat16" else 1.5e-3
+        for gc, gr in zip(g_chunk, g_rec, strict=True):
+            assert _rel(gc, gr) < tol
 
     def test_chunked_backward_falls_back_on_extreme_decay(
         self, monkeypatch: pytest.MonkeyPatch

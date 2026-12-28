@@ -5712,14 +5712,21 @@ def _run_mlx_rwkv7_bwd(
 
 # Chunk-parallel RWKV-7 backward on MLX (see _mlx_rwkv7_chunk_bwd): fused tensor-op
 # kernels (rwkv7_tc.metal) per 64-token chunk, and the Gated DeltaNet tensor-op scans
-# across chunks.  On by default on M5: bf16, value_and_grad at 32K tokens, recurrent vs
-# chunked: 32 heads x 64: 163 vs 97 ms (4.7 vs 4.5 GB peak), 16 packed sequences 130 vs
-# 102 ms; 16 heads x 128: 274 vs 137 ms (4.9 vs 6.2 GB), 16 packed sequences 228 vs 140 ms.
-# On M1 Pro (bf16, 8K) it is also faster (64: 222 vs 160 ms; 128: 479 vs 371 ms) but
-# needs about 2x the peak memory (bf16 runs in fp32 there), so it stays off; M2-M4 are
-# unmeasured.  If any chunk's summed decay is below rwkv7_tc.MIN_LOG_DECAY, the chunk
-# maps and gradients come from the recurrent kernels run on every chunk instead.
-_MLX_RWKV7_CHUNK_BWD_TIERS: frozenset[str] = frozenset({"TIER_M5"})
+# across chunks.  bf16, value_and_grad, recurrent vs chunked:
+#   M5, 32K tokens (measured before the prep / scan stopped writing unused outputs, so
+#   the chunked memory is an upper bound): 32 heads x 64: 163 vs 97 ms (4.7 vs 4.5 GB
+#   peak), 16 packed sequences 130 vs 102 ms; 16 heads x 128: 274 vs 137 ms (4.9 vs
+#   6.2 GB), 16 packed sequences 228 vs 140 ms.
+#   M1 Pro, 8K tokens: 32 heads x 64: 225 vs 165 ms (1.28 vs 1.07 GB peak); 16 heads x
+#   128: 510 vs 235 ms (1.38 vs 1.60 GB); fp32 32 x 64: 182 vs 166 ms (1.28 vs 1.48 GB).
+#   Short and batched inputs on M1 Pro are equal or faster too (64 tokens: 3.9 vs 3.8 ms;
+#   8 x 512: 113 vs 81 ms).
+# M2-M4 are unmeasured and stay on the recurrent backward.  If any chunk's summed decay
+# is below rwkv7_tc.MIN_LOG_DECAY, the chunk maps and gradients come from the recurrent
+# kernels run on every chunk instead; on M1 Pro that is slower than the recurrent
+# backward (4K tokens, 32 x 64: 147 vs 109 ms, 1.30 vs 0.66 GB), but RWKV-7's own decay
+# (above -0.61 per token) never reaches it.
+_MLX_RWKV7_CHUNK_BWD_TIERS: frozenset[str] = frozenset({"TIER_M1", "TIER_M5"})
 _MLX_RWKV7_CHUNKED = True
 
 
@@ -5727,6 +5734,15 @@ def _mlx_rwkv7_use_chunk_bwd(tier: str, k_dim: int, v_dim: int, num_states: int)
     if not (_MLX_RWKV7_CHUNKED and tier in _MLX_RWKV7_CHUNK_BWD_TIERS):
         return False
     return k_dim in rwkv7_tc.DIMS and v_dim in rwkv7_tc.DIMS and num_states > 0
+
+
+# State-only forward scan: the backward needs the chunk start states, not the outputs.
+_MLX_RWKV7_TC_STATE_SCAN_BODY = """
+threadgroup float _cs_S[D_STATE * ma_dn_tc::COSTATE_VT];
+ma_dn_tc::fwd_scan_state_impl<{relaxed}>(
+    Mf, Rf, init_state, carry, seq_chunks, params, final_state, ckpt_state,
+    threadgroup_position_in_grid, thread_index_in_threadgroup, _cs_S);
+"""
 
 
 def _mlx_rwkv7_scan_kernels(
@@ -5737,11 +5753,11 @@ def _mlx_rwkv7_scan_kernels(
     rtag = "true" if relaxed else "false"
     specs = {
         "fwd": (
-            "tc_fwd_scan",
-            "deltanet_tc_fwd_scan",
-            _MLX_DELTANET_TC_FWD_SCAN_BODY,
-            ["Mf", "Rf", "Eo", "PUo", "init_state", "carry", "seq_chunks", "params"],
-            ["out", "final_state", "ckpt_state", "ckpt_scales", "ckpt_anchors"],
+            "tc_fwd_state_scan",
+            "deltanet_tc_fwd_state_scan",
+            _MLX_RWKV7_TC_STATE_SCAN_BODY,
+            ["Mf", "Rf", "init_state", "carry", "seq_chunks", "params"],
+            ["final_state", "ckpt_state"],
         ),
         "bwd": (
             "tc_costate",
@@ -5779,12 +5795,13 @@ def _mlx_rwkv7_scan_kernels(
 
 
 # Fused chunk kernels (math in the header of rwkv7_tc.metal): one builds the chunk maps
-# (and E^T dY for the co-state scan), one the gradients.
+# (and E^T dY for the co-state scan), one the gradients.  Tokens are read and gradients
+# written in the IO dtype, bfloat16 as its bits on tiers without native bfloat.
 _MLX_RWKV7_TC = True
 
 _MLX_RWKV7_TC_PREP_BODY = """
 threadgroup float _tc_tile[64 * 64];
-ma_rwkv7_tc::prep_impl<{relaxed}>(r, w, k, v, a, b, dy, ctab, params, Mf, Rf, Eo, Y0, Rc, scratch,
+ma_rwkv7_tc::prep_impl<{relaxed}>(r, w, k, v, a, b, dy, ctab, params, Mf, Rf, Rc, scratch,
     threadgroup_position_in_grid.x, thread_index_in_threadgroup, _tc_tile);
 """
 
@@ -5802,7 +5819,7 @@ def _mlx_rwkv7_tc_kernel(
     requested_tier, effective_tier = resolve_tier("mlx", get_config())
     ins = ["r", "w", "k", "v", "a", "b", "dy"]
     if pass_kind == "prep":
-        body, outs = _MLX_RWKV7_TC_PREP_BODY, ["Mf", "Rf", "Eo", "Y0", "Rc", "scratch"]
+        body, outs = _MLX_RWKV7_TC_PREP_BODY, ["Mf", "Rf", "Rc", "scratch"]
         ins = [*ins, "ctab", "params"]
     else:
         body, outs = _MLX_RWKV7_TC_GRAD_BODY, ["dr", "dw", "dk", "dv", "da", "db", "scratch"]
@@ -5848,15 +5865,17 @@ def _mlx_rwkv7_tc_launch(
 
     ``ctab`` (int32, ``2 * n_chunks + 2``) holds each chunk's first token and length,
     then the first token past the last sequence and ``T``.  Gradients come back in the
-    input dtype (fp32 where bfloat is bitcast).
+    input dtype.
     """
     r, v = ins[0], ins[3]
+    orig_dtype = r.dtype
     heads, k_dim, v_dim = int(r.shape[2]), int(r.shape[3]), int(v.shape[3])
-    io = _mlx_dtype_to_io_name(r.dtype, "rwkv7")
-    if _needs_bf16_bitcast(io, resolve_tier("mlx", get_config())[1]):
-        ins = tuple(x.astype(mx.float32) for x in ins)
-        io = "fp32"
-    dy = dy.astype(ins[0].dtype)
+    io = _mlx_dtype_to_io_name(orig_dtype, "rwkv7")
+    bitcast = _needs_bf16_bitcast(io, resolve_tier("mlx", get_config())[1])
+    ins = tuple(
+        _to_kernel_io(x, bitcast_bf16=bitcast, force_contiguous=False)
+        for x in (*ins, dy.astype(orig_dtype))
+    )
     kern = _mlx_rwkv7_tc_kernel(pass_kind, io, k_dim, v_dim, relaxed)
     items = n_chunks * heads
     ntg = max(1, min(items, rwkv7_tc.THREADGROUPS))
@@ -5868,24 +5887,24 @@ def _mlx_rwkv7_tc_launch(
         shapes = [
             (n_chunks, heads, k_dim, k_dim),
             (n_chunks, heads, k_dim, v_dim),
-            (n_chunks, heads, 64, k_dim),
-            (n_chunks, heads, 64, v_dim),
             (n_chunks, heads, k_dim, v_dim),
             (slot,),
         ]
-        dtypes = [f32] * 6
+        dtypes = [f32] * 4
     else:
         kshape, vshape = (1, tok, heads, k_dim), (1, tok, heads, v_dim)
         shapes = [kshape, kshape, kshape, vshape, kshape, kshape, (slot,)]
         dtypes = [ins[0].dtype] * 6 + [f32]
     outs = kern(
-        inputs=[*ins, dy, *extra, ctab, params],
+        inputs=[*ins, *extra, ctab, params],
         grid=(ntg * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=shapes,
         output_dtypes=dtypes,
     )
-    return tuple(outs[:-1])
+    if pass_kind == "prep":
+        return tuple(outs[:-1])
+    return tuple(_from_kernel_io(g, orig_dtype=orig_dtype, bitcast_bf16=bitcast) for g in outs[:-1])
 
 
 def _mlx_rwkv7_chunk_table(
@@ -5939,8 +5958,8 @@ def _mlx_rwkv7_chunk_bwd(
 ) -> tuple[Any, ...]:
     """Chunk-parallel RWKV-7 backward; returns the gradients of ``primals``.
 
-    1. Per 64-token chunk, the chunk transition ``Mf`` (K x K), offset ``Rf``, output map
-       ``E`` (64 x K) and zero-state outputs: from the fused tensor-op prep kernel
+    1. Per 64-token chunk, the chunk transition ``Mf`` (K x K), offset ``Rf`` and
+       ``E^T dY`` (``E`` the 64 x K output map): from the fused tensor-op prep kernel
        (closed form, rwkv7_tc.metal), or, when a chunk's decay is too strong for that,
        from the forward kernel run on every chunk with K identity state columns.
     2. The Gated DeltaNet tensor-op scans carry the state across chunks (checkpointing
@@ -5999,7 +6018,7 @@ def _mlx_rwkv7_chunk_bwd(
         d = int(x.shape[-1])
         return x.reshape(n_chunks, 64, heads, d).transpose(0, 2, 1, 3).astype(f32)
 
-    def transitions(ins: tuple[Any, ...]) -> tuple[Any, Any, Any, Any]:
+    def transitions(ins: tuple[Any, ...]) -> tuple[Any, Any, Any]:
         y_aug, fin, _ = _run_mlx_rwkv7_fwd(
             ins, None, chunk_cu, num_states=n_chunks, scale=scale, save_ckpt=False, aug=k_dim
         )
@@ -6007,29 +6026,23 @@ def _mlx_rwkv7_chunk_bwd(
         mf = mx.contiguous(fin[..., :k_dim])
         rf = mx.contiguous(fin[..., k_dim:])
         e_o = chunk_view(y_aug[..., :k_dim])
-        pu_o = chunk_view(y_aug[..., k_dim:])
-        return mf, rf, e_o, pu_o
+        return mf, rf, e_o
 
-    def fwd_scan(parts: tuple[Any, Any, Any, Any], init_f32: Any | None) -> tuple[Any, Any, Any]:
+    def fwd_scan(mf: Any, rf: Any, init_f32: Any | None) -> Any:
+        """Chunk start states ``(sb, nc, H, V, K)`` fp32 (the state scan's checkpoints)."""
         scan, _ = _mlx_rwkv7_scan_kernels(k_dim, v_dim, relaxed, "fwd")
         params = mx.array(
             [sb, nc * 64, nc, heads, 1 if init_f32 is not None else 0, 0, 8, 0, nseq],
             dtype=mx.uint32,
         )
-        out, fin, ck, _sc, _an = scan(
-            inputs=[*parts, init_f32 if init_f32 is not None else zero, zero, seq_k, params],
+        _fin, ck = scan(
+            inputs=[mf, rf, init_f32 if init_f32 is not None else zero, zero, seq_k, params],
             grid=((v_dim // vt) * 128, heads, lanes),
             threadgroup=(128, 1, 1),
-            output_shapes=[
-                (sb, nc * 64, heads, v_dim),
-                (lanes, heads, k_dim, v_dim),
-                (sb, nc, heads, v_dim, k_dim),
-                (1,),
-                (1,),
-            ],
-            output_dtypes=[f32, f32, f32, mx.float16, f32],
+            output_shapes=[(lanes, heads, k_dim, v_dim), (sb, nc, heads, v_dim, k_dim)],
+            output_dtypes=[f32, f32],
         )
-        return out, fin, ck
+        return ck
 
     init_f32 = primals[6].astype(f32) if has_init else None
     use_tc = _MLX_RWKV7_TC and _mlx_rwkv7_decay_safe(
@@ -6046,19 +6059,17 @@ def _mlx_rwkv7_chunk_bwd(
         def view(x: Any) -> Any:  # (n_chunks, H, *, *) -> (sb, nc, H, *, *)
             return x.reshape(sb, nc, *x.shape[1:])
 
-        mf, rf_t, e_o, y0_t, r_mat = (
+        mf, rf, r_mat = (
             view(x)
             for x in _mlx_rwkv7_tc_launch(
                 "prep", ins, dy_p, ctab, (), n_chunks=n_chunks, scale=scale, relaxed=relaxed
             )
         )
-        parts = (mf, rf_t, e_o, y0_t)
     else:
         ins = tuple(pack(x) for x in primals[:6])
         dy_p = pack(dy.astype(f32))
-        parts = transitions(ins)
-        mf, _rf, e_o, _pu = parts
-    _out, _fin, ck = fwd_scan(parts, init_f32)
+        mf, rf, e_o = transitions(ins)
+    ck = fwd_scan(mf, rf, init_f32)
 
     costate, _ = _mlx_rwkv7_scan_kernels(k_dim, v_dim, relaxed, "bwd")
     if not use_tc:
@@ -6094,9 +6105,7 @@ def _mlx_rwkv7_chunk_bwd(
             scale=scale,
             relaxed=relaxed,
         )
-        grads = [
-            g.reshape(p.shape).astype(p.dtype) for g, p in zip(grads_tc, primals[:6], strict=True)
-        ]
+        grads = [g.reshape(p.shape) for g, p in zip(grads_tc, primals[:6], strict=True)]
         if has_init:
             grads.append(dinit.astype(primals[6].dtype))
         return tuple(grads)

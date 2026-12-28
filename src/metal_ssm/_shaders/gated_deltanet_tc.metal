@@ -891,9 +891,13 @@ inline void fwd_prep_impl(
 //    backward reads from the init instead) and of the padding chunks after the real ones
 //    (seq_chunks[num_seqs + 1], owned by the last sequence) do not feed the rounded
 //    state back, so the packed layout adds no rounding over the dense one.
+//    WITH_OUT = false (fwd_scan_state_impl): only the state recurrence and its
+//    checkpoints; Eo / PUo / out are not touched (the RWKV-7 chunked backward, which
+//    only needs the chunk start states).
 // -----------------------------------------------------------------------------
-template <bool RLX, typename InitPtr, typename CarryPtr, typename SeqPtr, typename ParamsPtr>
-inline void fwd_scan_impl(
+template <bool RLX, bool WITH_OUT, typename InitPtr, typename CarryPtr, typename SeqPtr,
+          typename ParamsPtr>
+inline void fwd_scan_core(
     const device float* Mf,
     const device float* Rf,
     const device float* Eo,
@@ -1014,7 +1018,7 @@ inline void fwd_scan_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
         // ---- o = E_c S + PU_c --------------------------------------------------------
-        {
+        if (WITH_OUT) {
             auto tE = dmat(Eo + ch * 64ul * K, 64, K, K);
             auto tPU = dmat(PUo + ch * 64ul * V + v0, 64, VT, V);
             auto ct = op_o.template get_destination_cooperative_tensor<decltype(tE), decltype(tS), float>();
@@ -1043,5 +1047,53 @@ inline void fwd_scan_impl(
         final_state[head_kv + ulong(kk) * V + v0 + vv] = sS[idx];
     }
 }
+
+template <bool RLX, typename InitPtr, typename CarryPtr, typename SeqPtr, typename ParamsPtr>
+inline void fwd_scan_impl(
+    const device float* Mf,
+    const device float* Rf,
+    const device float* Eo,
+    const device float* PUo,
+    InitPtr init_state,
+    CarryPtr carry,
+    SeqPtr seq_chunks,
+    ParamsPtr params,
+    device IOStorageT* out,
+    device float* final_state,
+    device void* ckpt_state,
+    device half* ckpt_scales,
+    device float* ckpt_anchors,
+    uint3 tgid,
+    uint tid,
+    threadgroup float* sS)
+{
+    fwd_scan_core<RLX, true>(
+        Mf, Rf, Eo, PUo, init_state, carry, seq_chunks, params, out, final_state,
+        ckpt_state, ckpt_scales, ckpt_anchors, tgid, tid, sS);
+}
+
+// State-only scan (no outputs); lossless checkpoints only.
+#if STATE_QUANT_ID != 1
+template <bool RLX, typename InitPtr, typename CarryPtr, typename SeqPtr, typename ParamsPtr>
+inline void fwd_scan_state_impl(
+    const device float* Mf,
+    const device float* Rf,
+    InitPtr init_state,
+    CarryPtr carry,
+    SeqPtr seq_chunks,
+    ParamsPtr params,
+    device float* final_state,
+    device void* ckpt_state,
+    uint3 tgid,
+    uint tid,
+    threadgroup float* sS)
+{
+    fwd_scan_core<RLX, false>(
+        Mf, Rf, Mf, Rf, init_state, carry, seq_chunks, params,
+        static_cast<device IOStorageT*>(nullptr), final_state, ckpt_state,
+        static_cast<device half*>(nullptr), static_cast<device float*>(nullptr),
+        tgid, tid, sS);
+}
+#endif
 
 }  // namespace ma_dn_tc

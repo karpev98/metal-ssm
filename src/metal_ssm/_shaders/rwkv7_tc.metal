@@ -13,7 +13,9 @@
 //
 //   1) rwkv7_tc_prep: chunk maps for the state / co-state scans,
 //        Mf = diag(gC) (I + B^T M A^),  Rf = diag(gC) (B^T M A_ak V + K^T V),
-//        E = R^ + Q_rb M A^,  Y0 = Q_rb M A_ak V + Q_rk V,  Rc = E^T dY.
+//        Rc = E^T dY with the output map E = R^ + Q_rb M A^ (kept in scratch).
+//      The zero-state outputs Y0 = Q_rb M A_ak V + Q_rk V are not needed: the
+//      backward never recomputes y.
 //   2) rwkv7_tc_grad: gradients of r, w, k, v, a, b from the chunk start state S0
 //      (from the state scan) and the co-state G = dS_C (from the co-state scan),
 //      with G' = diag(gC) G:
@@ -99,6 +101,23 @@ inline void sync() {
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 }
 
+// Token IO: fp32 / fp16 / native bfloat convert directly; ushort is bfloat16 bits
+// (tiers without native bfloat), so those tiers need no fp32 copies of the tokens.
+template <typename T>
+inline float ld(T x) {
+    return float(x);
+}
+inline float ld(ushort x) {
+    return bf16_bits_to_float(x);
+}
+template <typename T>
+inline void st(device T& dst, float x) {
+    dst = T(x);
+}
+inline void st(device ushort& dst, float x) {
+    dst = float_to_bf16_bits(x);
+}
+
 // Scratch slot (fp32): five 64 x K panels, four 64 x 64 tiles, three 64 x V panels, K x V.
 constant constexpr ulong P_AH = 0;
 constant constexpr ulong P_BH = P_AH + 64ul * K;
@@ -141,12 +160,12 @@ inline void stage_panels(
             const ulong p = ulong(t) * K + j;
             const bool ok = t < len;
             const float gprev = metal::exp(cum);
-            cum += ok ? metal::clamp(float(w_c[g]), -88.0f, 0.0f) : 0.0f;
+            cum += ok ? metal::clamp(ld(w_c[g]), -88.0f, 0.0f) : 0.0f;
             const float gam = metal::exp(cum);
-            sc[P_AH + p] = ok ? gprev * float(a_c[g]) : 0.0f;
-            sc[P_BH + p] = ok ? float(b_c[g]) / gam : 0.0f;
-            sc[P_KH + p] = ok ? float(k_c[g]) / gam : 0.0f;
-            sc[P_RH + p] = ok ? gam * scale * float(r_c[g]) : 0.0f;
+            sc[P_AH + p] = ok ? gprev * ld(a_c[g]) : 0.0f;
+            sc[P_BH + p] = ok ? ld(b_c[g]) / gam : 0.0f;
+            sc[P_KH + p] = ok ? ld(k_c[g]) / gam : 0.0f;
+            sc[P_RH + p] = ok ? gam * scale * ld(r_c[g]) : 0.0f;
             sc[P_GAM + p] = gam;
         }
     }
@@ -154,8 +173,8 @@ inline void stage_panels(
         const uint t = idx / uint(V);
         const ulong g = ulong(t) * vs + idx % uint(V);
         const bool ok = t < len;
-        sc[P_VP + idx] = ok ? float(v_c[g]) : 0.0f;
-        sc[P_DYP + idx] = ok ? float(dy_c[g]) : 0.0f;
+        sc[P_VP + idx] = ok ? ld(v_c[g]) : 0.0f;
+        sc[P_DYP + idx] = ok ? ld(dy_c[g]) : 0.0f;
     }
 }
 
@@ -218,15 +237,15 @@ inline void stage_tiles(device float* sc, threadgroup float* sT, uint tid) {
 }
 
 // -----------------------------------------------------------------------------
-// 1. Prep.  Outputs (n, H, *) fp32: Mf (K x K), Rf (K x V), E (64 x K), Y0 (64 x V),
-//    Rc (K x V).  Scratch panels: X0 = M A^, X1 = A_ak V then M A_ak V.
+// 1. Prep.  Outputs (n, H, *) fp32: Mf (K x K), Rf (K x V), Rc (K x V).
+//    Scratch panels: X0 = M A^, X1 = A_ak V, X2 = M A_ak V, DA = E.
 // -----------------------------------------------------------------------------
 template <bool RLX, typename TIO, typename TDY, typename CtabPtr, typename ParamsPtr>
 inline void prep_impl(
     const device TIO* r, const device TIO* w, const device TIO* k, const device TIO* v,
     const device TIO* a, const device TIO* b, const device TDY* dy, CtabPtr ctab,
     ParamsPtr params,
-    device float* Mf, device float* Rf, device float* Eo, device float* Y0, device float* Rc,
+    device float* Mf, device float* Rf, device float* Rc,
     device float* scratch, uint tg, uint tid, threadgroup float* sT)
 {
     const uint n = params[0];
@@ -253,7 +272,6 @@ inline void prep_impl(
         auto tM = dmat(sc + P_T0, 64, 64, 64);
         auto tAK = dmat(sc + P_T1, 64, 64, 64);
         auto tQRB = dmat(sc + P_T2, 64, 64, 64);
-        auto tQRK = dmat(sc + P_T3, 64, 64, 64);
         auto tV = dmat(sc + P_VP, 64, V, V);
         auto tMA = dmat(sc + P_X0, 64, K, K);
         auto tAV = dmat(sc + P_X1, 64, V, V);
@@ -291,28 +309,18 @@ inline void prep_impl(
         }
         sync();
         mm_acc<K, V, 64, true, false, RLX>(tKh, tV, tRf);
-        // Y0 = Q_rb M A_ak V + Q_rk V
-        auto tY0 = dmat(Y0 + item_off * 64 * V, 64, V, V);
-        {
-            auto ct = mm<64, V, 64, false, false, RLX>(tQRB, tMV);
-            ct.store(tY0);
-        }
-        // E = R^ + Q_rb M A^
-        auto tE = dmat(Eo + item_off * 64 * K, 64, K, K);
+        // E = R^ + Q_rb M A^  (scratch panel DA)
+        auto tE = dmat(sc + P_DA, 64, K, K);
         {
             auto ct = mm<64, K, 64, false, false, RLX>(tQRB, tMA);
+            coop_each(ct, [&](int i, int j, thread float& x) { x += sc[P_RH + ulong(i) * K + j]; });
             ct.store(tE);
         }
         sync();
-        mm_acc<64, V, 64, false, false, RLX>(tQRK, tV, tY0);
         {
             device float* rf = Rf + item_off * K * V;
-            device float* e = Eo + item_off * 64 * K;
             for (uint idx = tid; idx < uint(K * V); idx += NT) {
                 rf[idx] *= gam63[idx / uint(V)];
-            }
-            for (uint idx = tid; idx < uint(64 * K); idx += NT) {
-                e[idx] += sc[P_RH + idx];
             }
         }
         sync();
@@ -444,7 +452,7 @@ inline void grad_impl(
         // dv rows of the chunk's tokens.
         for (uint idx = tid; idx < len * uint(V); idx += NT) {
             const uint t = idx / uint(V);
-            dv[voff + ulong(t) * vs + idx % uint(V)] = TO(sc[P_X0 + idx]);
+            st(dv[voff + ulong(t) * vs + idx % uint(V)], sc[P_X0 + idx]);
         }
         auto tDA = dmat(sc + P_DA, 64, K, K);
         auto tDR = dmat(sc + P_DR, 64, K, K);
@@ -496,10 +504,10 @@ inline void grad_impl(
                 const ulong o = koff + ulong(t) * ks + idx % uint(K);
                 const float gam = sc[P_GAM + idx];
                 const float gprev = (t == 0u) ? 1.0f : sc[P_GAM + idx - uint(K)];
-                da[o] = TO(gprev * sc[P_DA + idx]);
-                dr[o] = TO(gam * scale * sc[P_DR + idx]);
-                db[o] = TO(sc[P_DB + idx] / gam);
-                dk[o] = TO(sc[P_DK + idx] / gam);
+                st(da[o], gprev * sc[P_DA + idx]);
+                st(dr[o], gam * scale * sc[P_DR + idx]);
+                st(db[o], sc[P_DB + idx] / gam);
+                st(dk[o], sc[P_DK + idx] / gam);
             }
         }
         sync();
@@ -520,8 +528,8 @@ inline void grad_impl(
                 acc += sc[P_DC + ulong(t) * K + j];
                 if (uint(t) < len) {
                     const ulong o = koff + ulong(t) * ks + j;
-                    const float wv = float(w[o]);
-                    dw[o] = TO((wv > 0.0f || wv < -88.0f) ? 0.0f : acc);
+                    const float wv = ld(w[o]);
+                    st(dw[o], (wv > 0.0f || wv < -88.0f) ? 0.0f : acc);
                 }
             }
         }
@@ -532,14 +540,14 @@ inline void grad_impl(
     const ulong gid = ulong(tg) * NT + tid;
     const ulong stride = ulong(ntg) * NT;
     for (ulong e = tail0 * ks + gid; e < total * ks; e += stride) {
-        dr[e] = TO(0.0f);
-        dw[e] = TO(0.0f);
-        dk[e] = TO(0.0f);
-        da[e] = TO(0.0f);
-        db[e] = TO(0.0f);
+        st(dr[e], 0.0f);
+        st(dw[e], 0.0f);
+        st(dk[e], 0.0f);
+        st(da[e], 0.0f);
+        st(db[e], 0.0f);
     }
     for (ulong e = tail0 * vs + gid; e < total * vs; e += stride) {
-        dv[e] = TO(0.0f);
+        st(dv[e], 0.0f);
     }
 }
 
@@ -549,7 +557,6 @@ inline void grad_impl(
 // PyTorch MPS entry points (METAL_SSM_TORCH_KERNEL == 1): the two kernels above
 // and the Gated DeltaNet tensor-op state / co-state scans that carry the chunk maps
 // (fp32 checkpoints).  Suffix _r1 = relaxed (TF32) tensor ops, _r0 = full fp32.
-// Bfloat IO needs native bfloat (the PyTorch chunked path runs on M5 only).
 // -----------------------------------------------------------------------------
 
 #if METAL_SSM_TORCH_KERNEL
@@ -563,14 +570,13 @@ kernel void rwkv7_tc_prep_##SUF(                                                
     const device IOStorageT* a [[buffer(4)]], const device IOStorageT* b [[buffer(5)]],    \
     const device IOStorageT* dy [[buffer(6)]], const device int* ctab [[buffer(7)]],       \
     const device uint* params [[buffer(8)]], device float* Mf [[buffer(9)]],               \
-    device float* Rf [[buffer(10)]], device float* Eo [[buffer(11)]],                      \
-    device float* Y0 [[buffer(12)]], device float* Rc [[buffer(13)]],                      \
-    device float* scratch [[buffer(14)]],                                                  \
+    device float* Rf [[buffer(10)]], device float* Rc [[buffer(11)]],                      \
+    device float* scratch [[buffer(12)]],                                                  \
     uint3 tgid [[threadgroup_position_in_grid]],                                           \
     uint tid [[thread_index_in_threadgroup]])                                              \
 {                                                                                          \
     threadgroup float tile[64 * 64];                                                       \
-    ma_rwkv7_tc::prep_impl<RLX>(r, w, k, v, a, b, dy, ctab, params, Mf, Rf, Eo, Y0, Rc,     \
+    ma_rwkv7_tc::prep_impl<RLX>(r, w, k, v, a, b, dy, ctab, params, Mf, Rf, Rc,             \
                                 scratch, tgid.x, tid, tile);                               \
 }                                                                                          \
 kernel void rwkv7_tc_grad_##SUF(                                                           \
@@ -592,19 +598,16 @@ kernel void rwkv7_tc_grad_##SUF(                                                
 }                                                                                          \
 kernel void rwkv7_tc_fwd_scan_##SUF(                                                       \
     const device float* Mf [[buffer(0)]], const device float* Rf [[buffer(1)]],            \
-    const device float* Eo [[buffer(2)]], const device float* PUo [[buffer(3)]],           \
-    const device float* init_state [[buffer(4)]], const device float* carry [[buffer(5)]], \
-    const device int* seq_chunks [[buffer(6)]], const device uint* params [[buffer(7)]],   \
-    device IOStorageT* out [[buffer(8)]], device float* final_state [[buffer(9)]],         \
-    device float* ckpt_state [[buffer(10)]], device half* ckpt_scales [[buffer(11)]],      \
-    device float* ckpt_anchors [[buffer(12)]],                                             \
+    const device float* init_state [[buffer(2)]], const device float* carry [[buffer(3)]], \
+    const device int* seq_chunks [[buffer(4)]], const device uint* params [[buffer(5)]],   \
+    device float* final_state [[buffer(6)]], device float* ckpt_state [[buffer(7)]],       \
     uint3 tgid [[threadgroup_position_in_grid]],                                           \
     uint tid [[thread_index_in_threadgroup]])                                              \
 {                                                                                          \
     threadgroup float sS[D_STATE * ma_dn_tc::COSTATE_VT];                                  \
-    ma_dn_tc::fwd_scan_impl<RLX>(Mf, Rf, Eo, PUo, init_state, carry, seq_chunks, params,    \
-                                 out, final_state, (device void*)ckpt_state, ckpt_scales,  \
-                                 ckpt_anchors, tgid, tid, sS);                             \
+    ma_dn_tc::fwd_scan_state_impl<RLX>(Mf, Rf, init_state, carry, seq_chunks, params,       \
+                                       final_state, (device void*)ckpt_state, tgid, tid,   \
+                                       sS);                                                \
 }                                                                                          \
 kernel void rwkv7_tc_costate_##SUF(                                                        \
     const device float* M [[buffer(0)]], const device float* R [[buffer(1)]],              \
