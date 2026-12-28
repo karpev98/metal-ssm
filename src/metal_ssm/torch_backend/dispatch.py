@@ -156,12 +156,29 @@ def _get_mps_storage_dtypes() -> tuple[torch.dtype, torch.dtype]:
         return chosen_16, chosen_32
 
 
+# Uploading a host tensor to MPS flushes the pending command buffer and costs about 0.2 ms,
+# more than a whole decode-step kernel. Parameter buffers are small, read-only kernel inputs
+# and a decode loop asks for the same one every token, so they are uploaded once and shared.
+_PARAMS_TENSOR_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
+_PARAMS_TENSOR_CACHE_MAX = 512
+
+
 def _make_params_tensor(values: list[int], device: torch.device) -> torch.Tensor:
+    """Read-only uint32 parameter buffer for a kernel; callers must not write to it."""
+    key = (str(device), *values)
+    cached = _PARAMS_TENSOR_CACHE.get(key)
+    if cached is not None:
+        return cached
     _, param_dtype = _get_mps_storage_dtypes()
     if param_dtype == torch.int32:
         signed_vals = [(v - (1 << 32)) if v >= (1 << 31) else int(v) for v in values]
-        return torch.tensor(signed_vals, dtype=torch.int32, device=device)
-    return torch.tensor(values, dtype=param_dtype, device=device)
+        params = torch.tensor(signed_vals, dtype=torch.int32, device=device)
+    else:
+        params = torch.tensor(values, dtype=param_dtype, device=device)
+    if len(_PARAMS_TENSOR_CACHE) >= _PARAMS_TENSOR_CACHE_MAX:
+        _PARAMS_TENSOR_CACHE.clear()
+    _PARAMS_TENSOR_CACHE[key] = params
+    return params
 
 
 def _needs_bf16_bitcast(io_dtype: IODtypeName, effective_tier: str) -> bool:

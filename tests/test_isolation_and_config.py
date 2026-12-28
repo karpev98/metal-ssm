@@ -1261,3 +1261,47 @@ class TestFp32MatmulPrecision:
         ones = np.ones((3, 4, 16, 5))
         ref_ga_b = (ones @ np.swapaxes(np.array(b_b), -1, -2)).sum(axis=1, keepdims=True)
         np.testing.assert_allclose(np.array(ga_b), ref_ga_b, rtol=1e-5, atol=1e-5)
+
+
+class TestTorchParamsBufferCache:
+    @pytest.mark.requires_torch_mps
+    def test_parameter_buffers_are_uploaded_once_and_stay_read_only(self) -> None:
+        import torch
+
+        from metal_ssm.torch_backend import dispatch as td
+
+        device = torch.device("mps")
+        td._PARAMS_TENSOR_CACHE.clear()
+        values = [3, 0, 7, (1 << 32) - 1, 1 << 31]
+        first = td._make_params_tensor(values, device)
+        assert td._make_params_tensor(list(values), device) is first
+        assert td._make_params_tensor([3, 0, 7, 1, 2], device) is not first
+        # Values past the int32 range keep their bit pattern.
+        assert [int(v) & 0xFFFFFFFF for v in first.cpu().tolist()] == values
+
+        # A decode loop reuses the buffer; results do not depend on what was cached before.
+        x = torch.randn((2, 16), device="mps")
+        state = torch.randn((2, 16, 3), device="mps")
+        w = torch.randn((16, 4), device="mps")
+        before = len(td._PARAMS_TENSOR_CACHE)
+        y1, s1 = metal_ssm.ops.causal_conv1d_update(x, state, w, activation="silu")
+        cached = len(td._PARAMS_TENSOR_CACHE)
+        y2, s2 = metal_ssm.ops.causal_conv1d_update(x, state, w, activation="silu")
+        assert cached > before and len(td._PARAMS_TENSOR_CACHE) == cached
+        assert torch.equal(y1, y2) and torch.equal(s1, s2)
+        y3, _ = metal_ssm.ops.causal_conv1d_update(x[:1], state[:1], w, activation="none")
+        window = torch.cat([state[:1], x[:1, :, None]], dim=-1)
+        torch.testing.assert_close(y3, (window * w[None]).sum(-1), rtol=1e-5, atol=1e-5)
+        assert [int(v) & 0xFFFFFFFF for v in first.cpu().tolist()] == values
+
+    @pytest.mark.requires_torch_mps
+    def test_cache_is_bounded(self) -> None:
+        import torch
+
+        from metal_ssm.torch_backend import dispatch as td
+
+        device = torch.device("mps")
+        td._PARAMS_TENSOR_CACHE.clear()
+        for i in range(td._PARAMS_TENSOR_CACHE_MAX + 5):
+            td._make_params_tensor([i, 1], device)
+        assert 0 < len(td._PARAMS_TENSOR_CACHE) <= td._PARAMS_TENSOR_CACHE_MAX
