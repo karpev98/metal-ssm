@@ -7,6 +7,9 @@ matches the unpatched PyTorch path, for prefill, cached decode and a training st
 from __future__ import annotations
 
 import collections
+import contextlib
+import inspect
+import sys
 from collections.abc import Callable, Iterator
 from typing import Any
 from unittest import mock
@@ -20,6 +23,11 @@ from metal_ssm.shims import uninstall_import_shims, unpatch_hf_models
 pytestmark = pytest.mark.requires_torch_mps
 
 transformers = pytest.importorskip("transformers")
+
+# ``transformers`` 5 has other kernel hooks, another cache and another MoE implementation.
+_V5 = int(transformers.__version__.split(".")[0]) >= 5
+_v4_only = pytest.mark.skipif(_V5, reason="covers a branch that only transformers 4 has")
+_v5_only = pytest.mark.skipif(not _V5, reason="needs the cache of transformers 5")
 
 _BASE = {"vocab_size": 512, "hidden_size": 256, "intermediate_size": 512}
 _SSM = {
@@ -125,7 +133,7 @@ def _zamba2(**overrides: Any) -> Any:
     return transformers.Zamba2ForCausalLM(transformers.Zamba2Config(**{**kwargs, **overrides}))
 
 
-def _granite_hybrid() -> Any:
+def _granite_hybrid(num_experts_per_tok: int = 2) -> Any:
     cfg = transformers.GraniteMoeHybridConfig(
         **_BASE,
         **_ATTN,
@@ -133,10 +141,25 @@ def _granite_hybrid() -> Any:
         num_hidden_layers=2,
         layer_types=["mamba", "attention"],
         num_local_experts=4,
-        num_experts_per_tok=2,
+        num_experts_per_tok=num_experts_per_tok,
         shared_intermediate_size=256,
     )
     return transformers.GraniteMoeHybridForCausalLM(cfg)
+
+
+def _nemotron_h() -> Any:
+    cfg = transformers.NemotronHConfig(
+        **_BASE,
+        **_ATTN,
+        head_dim=64,
+        layers_block_type=["mamba", "attention", "mlp"],
+        ssm_state_size=64,
+        mamba_num_heads=8,
+        mamba_head_dim=64,
+        n_groups=2,
+        chunk_size=64,
+    )
+    return transformers.NemotronHForCausalLM(cfg)
 
 
 def _qwen3_next(**overrides: Any) -> Any:
@@ -194,6 +217,8 @@ _MODELS: dict[str, tuple[Callable[[], Any], tuple[set[str], set[str]]]] = {
     "granitemoehybrid": (_granite_hybrid, _MAMBA2_OPS),
     "qwen3_next": (_qwen3_next, _DELTANET_OPS),
 }
+if hasattr(transformers, "NemotronHConfig"):
+    _MODELS["nemotron_h"] = (_nemotron_h, _MAMBA2_OPS)
 if hasattr(transformers, "xLSTMConfig"):
     _MODELS["xlstm"] = (_xlstm, ({"mlstm"}, {"mlstm"}))
 
@@ -213,15 +238,29 @@ def _ops(decode: bool) -> set[str]:
     return set(counts)
 
 
+def _cache_name(model: Any) -> str:
+    """The argument (and output field) of ``model`` that holds the cache."""
+    params = inspect.signature(model.forward).parameters
+    return next(n for n in ("cache", "past_key_values", "cache_params") if n in params)
+
+
 def _rel(a: Any, b: Any) -> float:
     return float((a.float() - b.float()).abs().max() / b.float().abs().max())
 
 
 @pytest.mark.parametrize("name", list(_MODELS))
-def test_patched_inference_matches_and_uses_metal(name: str) -> None:
+def test_patched_inference_matches_and_uses_metal(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import torch
 
     build, (prefill_ops, decode_ops) = _MODELS[name]
+    if _V5 and name == "xlstm":
+        # ``generate(return_dict_in_generate=True)`` on mps reads this from every cache, and
+        # the one of xLSTM lacks it (transformers 5.27, with or without the patch).
+        from transformers.models.xlstm.modeling_xlstm import xLSTMCache
+
+        monkeypatch.setattr(xLSTMCache, "is_croppable", False, raising=False)
     torch.manual_seed(0)
     model = build().to("mps").eval()
     ids = torch.randint(0, 512, (2, 96), device="mps")
@@ -259,6 +298,7 @@ _MIXERS = (
     "BambaMixer",
     "Zamba2MambaMixer",
     "GraniteMoeHybridMambaLayer",
+    "NemotronHMamba2Mixer",
     "Qwen3NextGatedDeltaNet",
 )
 _MAMBA2_SEPARATE = {"causal_conv1d_update", "mamba2_step"}
@@ -294,6 +334,8 @@ _FUSED_DECODE: dict[str, tuple[Callable[..., Any], dict[str, Any], str, set[str]
         _DELTANET_SEPARATE,
     ),
 }
+if hasattr(transformers, "NemotronHConfig"):
+    _FUSED_DECODE["nemotron_h"] = (_nemotron_h, {}, "mamba2_block_step", _MAMBA2_SEPARATE)
 # Largest difference of a mixer output from the separate kernels, relative to its largest
 # entry: accumulation order in fp32, one rounding per fused stage in the half dtypes.
 _FUSED_DECODE_TOL = {"float32": 1e-5, "bfloat16": 5e-2, "float16": 1e-2}
@@ -388,14 +430,15 @@ def test_cached_decode_needing_gradients_keeps_separate_kernels() -> None:
     model = _mamba2().to("mps").eval()
     ids = torch.randint(0, 512, (2, 32), device="mps")
     tok = torch.randint(0, 512, (2, 1), device="mps")
-    pos = torch.tensor([32], device="mps")
+    name = _cache_name(model)
+    position = {} if _V5 else {"cache_position": torch.tensor([32], device="mps")}
 
     def step(grad: bool) -> tuple[Any, set[str]]:
         with torch.no_grad():
-            cache = model(ids, use_cache=True).cache_params
+            cache = getattr(model(ids, use_cache=True), name)
         metal_ssm.reset_dispatch_telemetry()
         with torch.set_grad_enabled(grad):
-            logits = model(tok, cache_params=cache, cache_position=pos, use_cache=True).logits
+            logits = model(tok, **{name: cache}, **position, use_cache=True).logits
         return logits.detach(), _ops(decode=True)
 
     with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
@@ -406,6 +449,79 @@ def test_cached_decode_needing_gradients_keeps_separate_kernels() -> None:
     assert _rel(fused, separate) < 1e-5
 
 
+@_v5_only
+@pytest.mark.parametrize("name", ["mamba", "mamba2", "qwen3_next"])
+def test_cache_recording_past_states_can_be_cropped(name: str) -> None:
+    """A cache that records its past (assisted decoding) keeps the model's own branch, so a
+    rolled-back cache continues like the unpatched one."""
+    import torch
+
+    torch.manual_seed(0)
+    model = _MODELS[name][0]().to("mps").eval()
+    ids = torch.randint(0, 512, (2, 41), device="mps")
+    cache_name = _cache_name(model)
+
+    def run() -> list[Any]:
+        with torch.no_grad():
+            cache = transformers.DynamicCache(config=model.config)
+            cache.activate_past_recording(recurrent_states_to_keep=3)
+            kwargs = {cache_name: cache, "use_cache": True}
+            outs = [model(ids[:, :32], **kwargs).logits]
+            outs += [model(ids[:, i : i + 1], **kwargs).logits for i in range(32, 36)]
+            cache.crop(-2)
+            outs += [model(ids[:, i : i + 1], **kwargs).logits for i in range(36, 41)]
+        return outs
+
+    want = run()
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+        metal_ssm.reset_dispatch_telemetry()
+        got = run()
+        ops = _ops(decode=True)
+    assert ops and not ops & {"mamba2_block_step", "gated_deltanet_block_step"}
+    for g, w in zip(got, want, strict=True):
+        assert _rel(g, w) < 1e-4
+
+
+@_v5_only
+def test_v5_cache_filled_by_the_unpatched_model() -> None:
+    """The fused step continues a cache that the unpatched model filled (fp32 states)."""
+    import torch
+
+    torch.manual_seed(0)
+    model = _mamba2().to("mps", torch.bfloat16).eval()
+    ids = torch.randint(0, 512, (2, 33), device="mps")
+
+    def step(patched: bool) -> tuple[Any, set[str], int]:
+        with torch.no_grad(), override_config(profile_dispatch=True):
+            cache = model(ids[:, :32], use_cache=True).cache
+            metal_ssm.reset_dispatch_telemetry()
+            with metal_ssm.patch_hf_models() if patched else contextlib.nullcontext():
+                logits = model(ids[:, 32:], cache=cache, use_cache=True).logits
+        return logits, _ops(decode=True), int(cache.get_seq_length())
+
+    want, _, want_len = step(patched=False)
+    got, ops, got_len = step(patched=True)
+    assert ops == {"mamba2_block_step"}
+    assert got_len == want_len == 33
+    assert _rel(got, want) < 5e-2
+
+
+def test_older_v5_models_stay_on_pytorch(monkeypatch):
+    """The 5.x releases before the supported layout are left alone, with a warning."""
+    from transformers.models.mamba2 import modeling_mamba2 as mod
+
+    before, forward = dict(vars(mod)), mod.Mamba2Mixer.forward
+    monkeypatch.setattr(sys.modules["transformers"], "__version__", "5.25.1")
+    with pytest.warns(UserWarning, match="does not support transformers 5.25.1"):
+        ctx = metal_ssm.patch_hf_models()
+    try:
+        assert dict(vars(mod)) == before
+        assert mod.Mamba2Mixer.forward is forward
+    finally:
+        ctx.unpatch()
+
+
+@_v4_only
 @pytest.mark.parametrize("name", ["mamba", "falcon_mamba"])
 def test_mamba1_cached_decode_skips_position_waits(
     name: str, monkeypatch: pytest.MonkeyPatch
@@ -478,6 +594,7 @@ def test_patched_training_step_matches(name: str) -> None:
             assert float((p.grad - ref[n]).abs().max()) <= 1e-4 * scale, n
 
 
+@_v4_only
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float16"])
 def test_qwen3_next_moe_routing_reads_experts_once(dtype: str) -> None:
     """Few token rows: the experts are routed from one read of the top-k indices, with
@@ -525,6 +642,7 @@ def test_qwen3_next_moe_routing_reads_experts_once(dtype: str) -> None:
     assert block.gate.weight.grad is not None
 
 
+@_v4_only
 def test_granite_moe_skips_experts_without_rows() -> None:
     """The patched Granite MoE runs a linear layer only for the experts that got rows."""
     import torch
@@ -577,7 +695,10 @@ def test_patched_under_autocast(name: str) -> None:
 
     build, (prefill_ops, _) = _MODELS[name]
     torch.manual_seed(0)
-    model = build().to("mps").eval()
+    # Every token takes every expert: half rounding decides a near-tied choice, which the
+    # unpatched model does not repeat in fp32 either.
+    overrides = {"num_experts_per_tok": 4} if name == "granitemoehybrid" else {}
+    model = build(**overrides).to("mps").eval()
     ids = torch.randint(0, 512, (2, 96), device="mps")
     forced = torch.randint(1, 512, (3, 2), device="mps")
 

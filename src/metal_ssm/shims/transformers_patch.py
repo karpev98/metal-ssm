@@ -274,6 +274,75 @@ _TARGET_MODEL_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("transformers.models.qwen3_next.modeling_qwen3_next", ("Qwen3NextGatedDeltaNet",)),
 )
 
+# ``transformers`` 5 gives every model module its own kernel functions under fixed names,
+# with a PyTorch fallback behind each; the conv and scan helpers of the module look them up
+# when called.  name -> shim with the same calling convention.
+_V5_KERNELS: dict[str, Any] = {
+    "causal_conv1d_fn": shim_conv1d.causal_conv1d_fn,
+    "causal_conv1d_update": shim_conv1d.causal_conv1d_update,
+    "mamba_inner_fn": shim_mamba.mamba_inner_fn,
+    "mamba_selective_state_update": shim_mamba.selective_state_update,
+    "mamba_selective_scan": shim_mamba.selective_scan_fn,
+    "mamba2_selective_state_update": shim_mamba.selective_state_update,
+    "mamba2_chunk_scan": shim_mamba.mamba_chunk_scan_combined,
+    "mamba2_split_conv1d_scan_combined": shim_mamba.mamba_split_conv1d_scan_combined,
+    "torch_chunk_gated_delta_rule": shim_fla.chunk_gated_delta_rule,
+    "torch_recurrent_gated_delta_rule": shim_fla.fused_recurrent_gated_delta_rule,
+}
+
+# Arguments that keep the module's own function, with the value that does not.  (Its choice
+# between scan algorithms, ``use_mambapy`` and ``use_associative_scan``, has no meaning here.)
+_V5_FALLBACK_KWARGS: tuple[tuple[str, Any], ...] = (
+    ("dilation", 1),
+    ("cu_seqlens", None),
+    ("seq_idx", None),
+)
+
+
+# The first ``transformers`` 5 release whose model modules have the layout patched here.
+_V5_MIN_VERSION = (5, 26)
+
+
+def _unsupported_version() -> str | None:
+    """The installed ``transformers`` version if it is a 5.x older than the supported ones."""
+    try:
+        version = str(importlib.import_module("transformers").__version__)
+        major, minor = (int(part) for part in version.split(".")[:2])
+    except (ImportError, AttributeError, ValueError):
+        return None
+    return version if (5, 0) <= (major, minor) < _V5_MIN_VERSION else None
+
+
+def _import_target(mod_path: str, unsupported: str | None) -> types.ModuleType:
+    """Import a module to patch; the models of an unsupported ``transformers`` count as missing."""
+    if unsupported is not None and mod_path.startswith("transformers."):
+        raise ImportError(f"{mod_path} of transformers {unsupported} is not patched")
+    return importlib.import_module(mod_path)
+
+
+def _is_v5_module(mod: types.ModuleType) -> bool:
+    """Whether ``mod`` is a ``transformers`` 5 model module (kernel functions, shared cache)."""
+    return callable(getattr(mod, "causal_conv1d_forward", None))
+
+
+def _make_v5_kernel(orig: Any, shim: Any) -> Any:
+    """``shim`` for non-empty inputs on ``mps``, the module's own function otherwise."""
+    accepted = frozenset(inspect.signature(shim).parameters)
+
+    @functools.wraps(orig)
+    def _kernel(*args: Any, **kwargs: Any) -> Any:
+        if (
+            not args
+            or not _is_mps_tensor(args[0])
+            or args[0].numel() == 0
+            or any(kwargs.get(name, value) != value for name, value in _V5_FALLBACK_KWARGS)
+        ):
+            return orig(*args, **kwargs)
+        return shim(*args, **{k: v for k, v in kwargs.items() if k in accepted})
+
+    return _kernel
+
+
 # Gated DeltaNet layers bind their kernels as instance attributes in ``__init__``, so the
 # patch swaps them for the duration of each MPS forward. Recent ``transformers`` names the
 # decode kernel ``recurrent_gated_delta_rule``; older versions ``fused_recurrent_...``.
@@ -633,6 +702,9 @@ def _make_mlstm_backend_forward(orig_forward: Any) -> Any:
                 if m_init is not None
                 else torch.zeros((batch, heads), dtype=f32, device=dev),
             )
+            if torch.is_grad_enabled():
+                # The backward keeps the states, which the model may overwrite in its cache.
+                state = (state[0].clone(), state[1].clone(), state[2].clone())
         res = ops.mlstm(
             query.transpose(1, 2),
             key.to(query.dtype).transpose(1, 2),
@@ -929,6 +1001,7 @@ _MAMBA2_DECODE_SPECS: dict[str, _Mamba2DecodeSpec] = {
     "FalconH1Mixer": _Mamba2DecodeSpec(scaled_projection=True),
     "BambaMixer": _Mamba2DecodeSpec(),
     "GraniteMoeHybridMambaLayer": _Mamba2DecodeSpec(),
+    "NemotronHMamba2Mixer": _Mamba2DecodeSpec(),
     "Zamba2MambaMixer": _Mamba2DecodeSpec(needs_cache_position=False, masks_input=False),
 }
 
@@ -966,6 +1039,22 @@ def _commit_conv_state(conv_state: Any, next_window: Any, hist_len: int) -> None
         conv_state.copy_(torch.cat([kept, next_window], dim=2))
 
 
+def _v5_decode_states(cache: Any, layer_idx: int, dtype: Any) -> tuple[Any, Any] | None:
+    """The conv and recurrent state of a layer in a ``transformers`` 5 cache.
+
+    None when the layer has no state yet, or records its past states (assisted decoding),
+    which the module's own path stores.  The recurrent state may be fp32 when an unpatched
+    call made it; the kernels take it in the dtype of the activations.
+    """
+    if cache.is_recording_past(layer_idx):
+        return None
+    conv_state = cache.get_conv_state(layer_idx, state_idx=0)
+    state = cache.get_recurrent_state(layer_idx, state_idx=0)
+    if conv_state is None or state is None:
+        return None
+    return conv_state, state.to(dtype)
+
+
 def _mamba2_fused_decode(
     self: Any,
     spec: _Mamba2DecodeSpec,
@@ -974,23 +1063,31 @@ def _mamba2_fused_decode(
     cache_params: Any,
     cache_position: Any,
     attention_mask: Any,
+    v5: bool = False,
 ) -> Any:
     """The cached one-token branch of a Mamba-2 mixer on ``ops.mamba2_block_step``."""
     if cache_params is None or hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
         return _NOT_FUSED
-    if spec.needs_previous_state and not getattr(cache_params, "has_previous_state", False):
-        return _NOT_FUSED
-    if spec.needs_cache_position and cache_position is None:
-        return _NOT_FUSED
+    if not v5:
+        if spec.needs_previous_state and not getattr(cache_params, "has_previous_state", False):
+            return _NOT_FUSED
+        if spec.needs_cache_position and cache_position is None:
+            return _NOT_FUSED
     cfg = get_config()
     if cfg.disabled_ops and is_op_disabled("mamba2_block_step", cfg):
         return _NOT_FUSED
 
     ops = importlib.import_module("metal_ssm.ops")
-    conv_state = cache_params.conv_states[self.layer_idx]
-    ssm_state = cache_params.ssm_states[self.layer_idx]
-    weight = self.conv1d.weight  # (conv_dim, 1, KW)
     io_dt = hidden_states.dtype
+    if v5:
+        states = _v5_decode_states(cache_params, self.layer_idx, io_dt)
+        if states is None:
+            return _NOT_FUSED
+        conv_state, ssm_state = states
+    else:
+        conv_state = cache_params.conv_states[self.layer_idx]
+        ssm_state = cache_params.ssm_states[self.layer_idx]
+    weight = self.conv1d.weight  # (conv_dim, 1, KW)
     batch = int(hidden_states.shape[0])
     hist_len = int(weight.shape[-1]) - 1
     d_inner = int(self.intermediate_size)
@@ -1013,10 +1110,10 @@ def _mamba2_fused_decode(
         or _needs_grad(self, hidden_states)
     ):
         return _NOT_FUSED
-    if spec.needs_cache_position and not _past_first_position(cache_position):
+    if not v5 and spec.needs_cache_position and not _past_first_position(cache_position):
         return _NOT_FUSED
 
-    if spec.masks_input:
+    if spec.masks_input or v5:
         hidden_states = mod.apply_mask_to_padding_states(hidden_states, attention_mask)
         if hidden_states.shape[1] != 1:
             return _NOT_FUSED
@@ -1060,7 +1157,11 @@ def _mamba2_fused_decode(
     )
     # The model's kernels update both cache states in place.
     _commit_conv_state(conv_state, next_window, hist_len)
-    ssm_state.copy_(next_ssm)
+    if v5:
+        cache_params.increase_count(self.layer_idx, 0)
+        cache_params.update_recurrent_state(next_ssm, self.layer_idx)
+    else:
+        ssm_state.copy_(next_ssm)
     return self.out_proj(y)[:, None]
 
 
@@ -1202,25 +1303,28 @@ def _deltanet_fused_decode(
     cache_params: Any,
     cache_position: Any,
     attention_mask: Any,
+    v5: bool = False,
 ) -> Any:
     """The cached one-token branch of ``Qwen3NextGatedDeltaNet`` on the fused block step."""
-    if (
-        cache_params is None
-        or cache_position is None
-        or hidden_states.ndim != 3
-        or hidden_states.shape[1] != 1
-        or not cache_params.has_previous_state
-    ):
+    if cache_params is None or hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
+        return _NOT_FUSED
+    if not v5 and (cache_position is None or not cache_params.has_previous_state):
         return _NOT_FUSED
     cfg = get_config()
     if cfg.disabled_ops and is_op_disabled("gated_deltanet_block_step", cfg):
         return _NOT_FUSED
 
     ops = importlib.import_module("metal_ssm.ops")
-    conv_state = cache_params.conv_states[self.layer_idx]
-    state = cache_params.recurrent_states[self.layer_idx]
-    weight = self.conv1d.weight  # (conv_dim, 1, KW)
     io_dt = hidden_states.dtype
+    if v5:
+        states = _v5_decode_states(cache_params, self.layer_idx, io_dt)
+        if states is None:
+            return _NOT_FUSED
+        conv_state, state = states
+    else:
+        conv_state = cache_params.conv_states[self.layer_idx]
+        state = cache_params.recurrent_states[self.layer_idx]
+    weight = self.conv1d.weight  # (conv_dim, 1, KW)
     batch = int(hidden_states.shape[0])
     hist_len = int(weight.shape[-1]) - 1
     k_dim, v_dim = int(self.head_k_dim), int(self.head_v_dim)
@@ -1276,7 +1380,11 @@ def _deltanet_fused_decode(
     )
     # As in the model: the conv state is updated in place, the recurrent state replaced.
     _commit_conv_state(conv_state, next_window, hist_len)
-    cache_params.recurrent_states[self.layer_idx] = next_state
+    if v5:
+        cache_params.increase_count(self.layer_idx, 0)
+        cache_params.update_recurrent_state(next_state, self.layer_idx)
+    else:
+        cache_params.recurrent_states[self.layer_idx] = next_state
     return self.out_proj(out[:, None])
 
 
@@ -1314,6 +1422,43 @@ def _make_deltanet_mps_forward(orig_forward: Any, mod: types.ModuleType | None =
                     setattr(self, name, prev)
 
     return _wrapped_forward
+
+
+def _make_v5_mixer_forward(orig_forward: Any, mod: types.ModuleType, decode: Any) -> Any:
+    """A ``transformers`` 5 mixer ``forward`` with its cached one-token call on ``decode``.
+
+    Every other call runs the model's own ``forward``, whose kernels the patch rebound.
+    """
+    names = tuple(inspect.signature(orig_forward).parameters)[1:]
+
+    @functools.wraps(orig_forward)
+    def _wrapped_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
+        hidden_states = _extract_hidden_states(args, kwargs)
+        cache = _forward_arg(names, "cache", args, kwargs)
+        if cache is None:
+            cache = kwargs.get("cache_params")  # deprecated name
+        if cache is not None and _is_mps_tensor(hidden_states):
+            mask = _forward_arg(names, "attention_mask", args, kwargs)
+            out = decode(self, mod, hidden_states, cache, None, mask, v5=True)
+            if out is not _NOT_FUSED:
+                return out
+        return orig_forward(self, *args, **kwargs)
+
+    return _wrapped_forward
+
+
+def _v5_decode_function(cls_name: str) -> Any:
+    """The fused one-token step for a mixer class, or None if it has none."""
+    if cls_name == "Qwen3NextGatedDeltaNet":
+        return _deltanet_fused_decode
+    spec = _MAMBA2_DECODE_SPECS.get(cls_name)
+    if spec is None:
+        return None
+
+    def _decode(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return _mamba2_fused_decode(self, spec, *args, **kwargs)
+
+    return _decode
 
 
 class TransformersPatchContext:
@@ -1434,10 +1579,32 @@ class TransformersPatchContext:
         self._saved_module_attrs.append((mod, attr, prev))
         setattr(mod, attr, value)
 
+    def _patch_v5_module(self, mod: types.ModuleType, mixer_names: tuple[str, ...]) -> None:
+        for sym_name, shim in _V5_KERNELS.items():
+            orig_kernel = getattr(mod, sym_name, None)
+            if orig_kernel is not None:
+                self._set_mod_attr(mod, sym_name, _make_v5_kernel(orig_kernel, shim))
+        for cls_name in mixer_names:
+            mixer_cls = getattr(mod, cls_name, None)
+            decode = _v5_decode_function(cls_name)
+            if mixer_cls is None or decode is None:
+                continue
+            orig_fwd = mixer_cls.forward
+            self._saved_class_forwards.append((mixer_cls, orig_fwd))
+            mixer_cls.forward = _make_v5_mixer_forward(orig_fwd, mod, decode)
+
     def _apply(self) -> None:
         if self._active:
             return
         install_import_shims(overwrite=False)
+        unsupported = _unsupported_version()
+        if unsupported is not None:
+            warnings.warn(
+                f"metal_ssm.patch_hf_models() does not support transformers {unsupported}: its "
+                f"models stay on PyTorch. Use transformers 4.48 to 4.57, or 5.26 or newer.",
+                UserWarning,
+                stacklevel=4,
+            )
 
         kernel_bindings: dict[str, Any] = {
             "causal_conv1d_fn": shim_conv1d.causal_conv1d_fn,
@@ -1455,8 +1622,12 @@ class TransformersPatchContext:
 
         for mod_path, mixer_names in _TARGET_MODEL_MODULES:
             try:
-                mod = importlib.import_module(mod_path)
+                mod = _import_target(mod_path, unsupported)
             except ImportError:
+                continue
+
+            if _is_v5_module(mod):
+                self._patch_v5_module(mod, mixer_names)
                 continue
 
             # Bind every kernel name: without ``mamba_ssm`` some models never define them.
@@ -1494,7 +1665,7 @@ class TransformersPatchContext:
 
         for mod_path, fn_name, make in _TARGET_MODULE_FUNCTIONS:
             try:
-                mod = importlib.import_module(mod_path)
+                mod = _import_target(mod_path, unsupported)
             except ImportError:
                 continue
             orig_fn = getattr(mod, fn_name, None)
@@ -1503,11 +1674,13 @@ class TransformersPatchContext:
 
         for mod_path, cls_name, make in _TARGET_CLASS_FORWARDS:
             try:
-                mod = importlib.import_module(mod_path)
+                mod = _import_target(mod_path, unsupported)
             except ImportError:
                 continue
             backend_cls = getattr(mod, cls_name, None)
             if backend_cls is None or not hasattr(backend_cls, "forward"):
+                continue
+            if _is_v5_module(mod):  # its experts run on PyTorch's grouped matmul on mps
                 continue
             orig_fwd = backend_cls.forward
             self._saved_class_forwards.append((backend_cls, orig_fwd))
@@ -1516,12 +1689,12 @@ class TransformersPatchContext:
         owners: list[type[Any]] = []
         for mod_path in _LINEAR_OWNER_MODULES:
             try:
-                owners.extend(_linear_owner_classes(importlib.import_module(mod_path)))
+                owners.extend(_linear_owner_classes(_import_target(mod_path, unsupported)))
             except ImportError:
                 continue
         for mod_path, cls_names in _TARGET_LINEAR_OWNERS:
             try:
-                mod = importlib.import_module(mod_path)
+                mod = _import_target(mod_path, unsupported)
             except ImportError:
                 continue
             for cls_name in cls_names:
@@ -1596,16 +1769,21 @@ def patch_hf_models() -> TransformersPatchContext:
     TF32 tensor-op kernel on M5 -- see there.  That includes the projections and MLPs of
     the attention layers of hybrid models; the attention product itself stays on PyTorch.
 
+    Supports ``transformers`` 4.48 to 4.57 and 5.26 or newer.  The models of 5.0 to 5.25 have
+    other kernel and cache interfaces: they stay on PyTorch, with a warning.
+
     A cached one-token call of the Mamba-2 models (Mamba-2, Falcon-H1, Bamba, Zamba2, Granite
-    4.0 hybrid) and of Qwen3-Next runs on the fused ``ops.mamba2_block_step`` /
+    4.0 hybrid, Nemotron-H) and of Qwen3-Next runs on the fused ``ops.mamba2_block_step`` /
     ``ops.gated_deltanet_block_step`` when no gradient is needed; disabling that op
     (``disabled_ops``) keeps the separate conv-update, state-update and norm kernels.  A
     cached one-token call of Mamba and Falcon-Mamba runs the model's branch with the cache
-    position read once per token instead of twice per layer.
+    position read once per token instead of twice per layer (``transformers`` 4 only; 5 does
+    not read it).
 
     The sparse mixture-of-experts MLP of Qwen3-Next reads the chosen experts once per call
     (up to 64 token rows, no gradient needed) instead of waiting for the GPU for every
     expert, with the same result bit for bit; the Granite one skips experts without rows.
+    That is for ``transformers`` 4: version 5 runs the experts on a grouped matmul.
 
     Under ``torch.autocast`` the kernels take the dtype of the activations: parameters and
     cache states are cast to it.
