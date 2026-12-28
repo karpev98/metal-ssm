@@ -6520,7 +6520,7 @@ def mlx_selective_scan(
     """Dispatch the Mamba-1 selective scan on MLX (B, C already 4D) with a custom VJP."""
     cfg = get_config()
     names = ["x", "dt", "A", "B", "C", "D", "z", "dt_bias", "initial_state"]
-    given = [x, dt, A, B, C, D, z, dt_bias, initial_state]
+    given: list[Any] = [x, dt, A, B, C, D, z, dt_bias, initial_state]
     present = [i for i, t in enumerate(given) if t is not None]
 
     def _unpack(primals: Any) -> list[Any]:
@@ -6786,7 +6786,7 @@ def mlx_rwkv4(
 
     No gradient flows into ``initial_state`` (zeros are returned for it).
     """
-    given = [time_decay, time_first, k, v, initial_state]
+    given: list[Any] = [time_decay, time_first, k, v, initial_state]
     present = [i for i, t in enumerate(given) if t is not None]
 
     def _unpack(primals: Any) -> list[Any]:
@@ -6803,7 +6803,7 @@ def mlx_rwkv4(
         a = _unpack(primals)
         dy = cotangents[0] if cotangents[0] is not None else mx.zeros_like(outputs[0])
         dtd, dtf, dk, dv = _run_mlx_rk4_bwd(a[0], a[1], a[2], a[3], dy, outputs[2])
-        grads = [dtd, dtf, dk, dv, mx.zeros_like(a[4]) if a[4] is not None else None]
+        grads: list[Any] = [dtd, dtf, dk, dv, mx.zeros_like(a[4]) if a[4] is not None else None]
         return tuple(grads[i].astype(given[i].dtype) for i in present)
 
     fn: Any = mx.custom_function(_fn_impl)
@@ -7647,7 +7647,7 @@ def mlx_slstm(
 
     No gradient flows into ``initial_state`` (zeros are returned for it).
     """
-    given = [x, r, bias, initial_state]
+    given: list[Any] = [x, r, bias, initial_state]
     present = [i for i, t in enumerate(given) if t is not None]
 
     def _unpack(primals: Any) -> list[Any]:
@@ -7664,7 +7664,7 @@ def mlx_slstm(
         a = _unpack(primals)
         dy = cotangents[0] if cotangents[0] is not None else mx.zeros_like(outputs[0])
         dx, dr, dbias = _run_mlx_slstm_bwd(a[0], a[1], a[2], dy, outputs[2])
-        grads = [dx, dr, dbias, mx.zeros_like(a[3]) if a[3] is not None else None]
+        grads: list[Any] = [dx, dr, dbias, mx.zeros_like(a[3]) if a[3] is not None else None]
         return tuple(grads[i].astype(given[i].dtype) for i in present)
 
     fn: Any = mx.custom_function(_fn_impl)
