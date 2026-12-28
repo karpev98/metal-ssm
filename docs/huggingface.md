@@ -1,6 +1,6 @@
 # Hugging Face models: details
 
-Part of the [metal-ssm](https://github.com/karpev98/metal-ssm) documentation: [Hugging Face models](huggingface.md) · [Operators](operators.md) · [Performance](performance.md) · [How it works](how-it-works.md)
+Part of the [metal-ssm](https://github.com/karpev98/metal-ssm) documentation: [Hugging Face models](huggingface.md) · [Operators](operators.md) · [Performance](performance.md) · [How it works](how-it-works.md) · [Keras](keras.md) · [JAX](jax.md)
 
 `metal_ssm.patch_hf_models()` routes the recurrent layers of the supported `transformers` architectures to the Metal kernels on `mps`; the [README](https://github.com/karpev98/metal-ssm#hugging-face-models) has the usage example and the table of architectures. This page has the details per model family.
 

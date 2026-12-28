@@ -1,6 +1,6 @@
 # Performance
 
-Part of the [metal-ssm](https://github.com/karpev98/metal-ssm) documentation: [Hugging Face models](huggingface.md) · [Operators](operators.md) · [Performance](performance.md) · [How it works](how-it-works.md)
+Part of the [metal-ssm](https://github.com/karpev98/metal-ssm) documentation: [Hugging Face models](huggingface.md) · [Operators](operators.md) · [Performance](performance.md) · [How it works](how-it-works.md) · [Keras](keras.md) · [JAX](jax.md)
 
 Unless noted: Apple M5, bf16 inputs, one sequence, forward+backward timed as a training step (`value_and_grad` on MLX). "Peak" is peak GPU memory during the step.
 

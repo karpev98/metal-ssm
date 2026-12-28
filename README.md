@@ -19,15 +19,17 @@ Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, 
 - [Benchmarks and development](https://github.com/karpev98/metal-ssm#benchmarks-and-development)
 - [License](https://github.com/karpev98/metal-ssm#license)
 
-More detail lives in `docs/`: [Hugging Face models](https://github.com/karpev98/metal-ssm/blob/main/docs/huggingface.md), the [operator reference](https://github.com/karpev98/metal-ssm/blob/main/docs/operators.md), all [measurements](https://github.com/karpev98/metal-ssm/blob/main/docs/performance.md) and [how the kernels work](https://github.com/karpev98/metal-ssm/blob/main/docs/how-it-works.md).
+More detail lives in `docs/`: [Hugging Face models](https://github.com/karpev98/metal-ssm/blob/main/docs/huggingface.md), the [operator reference](https://github.com/karpev98/metal-ssm/blob/main/docs/operators.md), all [measurements](https://github.com/karpev98/metal-ssm/blob/main/docs/performance.md), [how the kernels work](https://github.com/karpev98/metal-ssm/blob/main/docs/how-it-works.md), and the [Keras](https://github.com/karpev98/metal-ssm/blob/main/docs/keras.md) and [JAX](https://github.com/karpev98/metal-ssm/blob/main/docs/jax.md) interfaces.
 
 ## Installation
 
-Requires macOS on Apple Silicon and Python 3.11 or newer. MLX and PyTorch are optional extras; neither pulls in the other.
+Requires macOS on Apple Silicon and Python 3.11 or newer. MLX and PyTorch are optional extras; neither pulls in the other. The Keras and JAX extras install MLX.
 
 ```bash
 pip install "metal-ssm[mlx]"     # MLX
 pip install "metal-ssm[torch]"   # PyTorch MPS
+pip install "metal-ssm[keras]"   # Keras 3 on its MLX backend
+pip install "metal-ssm[jax]"     # JAX, experimental (runs through MLX)
 ```
 
 The latest development version installs from GitHub: `pip install "metal-ssm[mlx] @ git+https://github.com/karpev98/metal-ssm"`.
@@ -74,6 +76,27 @@ w = mx.random.normal((1024, 4)).astype(mx.bfloat16)
 y = ops.causal_conv1d(x, w, activation="silu")
 mx.eval(y)
 ```
+
+### Keras
+
+`metal_ssm.keras` has trainable `Mamba`, `Mamba2`, `GatedDeltaNet`, `CausalConv1D` and `GatedRMSNorm` layers for the Keras 3 MLX backend. They work with `fit`, mixed precision and model saving, and have a one-token `step` for decoding ([docs/keras.md](https://github.com/karpev98/metal-ssm/blob/main/docs/keras.md)).
+
+```python
+import os
+
+os.environ["KERAS_BACKEND"] = "mlx"  # before the first Keras import
+import keras
+from metal_ssm.keras import Mamba2
+
+inputs = keras.Input((None,), dtype="int32")
+h = keras.layers.Embedding(1000, 256)(inputs)
+h = h + Mamba2()(keras.layers.LayerNormalization()(h))
+model = keras.Model(inputs, keras.layers.Dense(1000)(h))
+```
+
+### JAX (experimental)
+
+`metal_ssm.jax.ops` takes JAX arrays and works under `jit`, `grad`, `vmap` and `lax.scan`. Each call is a host callback into MLX that copies its inputs and outputs, and the rest of the JAX program stays on the CPU ([docs/jax.md](https://github.com/karpev98/metal-ssm/blob/main/docs/jax.md)).
 
 ## Hugging Face models
 

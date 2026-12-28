@@ -16,6 +16,8 @@ keywords = [
     "mlx",
     "mps",
     "pytorch",
+    "keras",
+    "jax",
     "mamba2",
     "gated-deltanet",
     "rwkv7",
@@ -52,6 +54,14 @@ mlx = [
 ]
 torch = [
     "torch>=2.5.0",
+]
+keras = [
+    "keras[mlx]>=3.16",
+]
+# Experimental: JAX arrays through host callbacks into MLX.
+jax = [
+    "jax>=0.5.0",
+    "mlx>=0.22.0",
 ]
 dev = [
     "pytest>=8.0",
@@ -106,6 +116,10 @@ mypy_path = "src"
 
 [[tool.mypy.overrides]]
 module = [
+    "jax",
+    "jax.*",
+    "keras",
+    "keras.*",
     "mlx",
     "mlx.*",
     "safetensors",
@@ -114,3 +128,8 @@ module = [
     "transformers.*",
 ]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["metal_ssm.keras.*"]
+disallow_subclassing_any = false
+disallow_untyped_decorators = false

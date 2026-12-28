@@ -1,6 +1,6 @@
 # Operator reference
 
-Part of the [metal-ssm](https://github.com/karpev98/metal-ssm) documentation: [Hugging Face models](huggingface.md) · [Operators](operators.md) · [Performance](performance.md) · [How it works](how-it-works.md)
+Part of the [metal-ssm](https://github.com/karpev98/metal-ssm) documentation: [Hugging Face models](huggingface.md) · [Operators](operators.md) · [Performance](performance.md) · [How it works](how-it-works.md) · [Keras](keras.md) · [JAX](jax.md)
 
 All operators live in `metal_ssm.ops` and take MLX arrays or PyTorch MPS tensors. The [README](https://github.com/karpev98/metal-ssm#operators) has the overview table.
 
