@@ -2825,3 +2825,170 @@ def ref_rwkv4(
         am, bm, pm = e1_m * am + e2_m * vv_m, e1_m * bm + e2_m, p_m
     y_m = (mx.stack(ys_m, axis=1) if ys_m else mx.zeros(k.shape, dtype=f32m)).astype(k.dtype)
     return (y_m, mx.stack([am, bm, pm], axis=1)) if return_final_state else y_m
+
+
+def ref_mlstm(
+    q: Any,
+    k: Any,
+    v: Any,
+    igate: Any,
+    fgate: Any,
+    *,
+    eps: float = 1e-6,
+    initial_state: tuple[Any, Any, Any] | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Reference xLSTM mLSTM in fp32 (sequential over time; differentiable).
+
+    ``q, k``: ``(B, T, H, K)``; ``v``: ``(B, T, H, V)``; ``igate, fgate``: ``(B, T, H)``
+    gate pre-activations.  The state is ``(C (B, H, K, V), n (B, H, K), m (B, H))`` in
+    the stabilized form (true values times ``e^{-m}``); the output has the dtype of ``v``.
+    """
+    fw = _detect_framework(q)
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_dim = int(v.shape[-1])
+    scale = k_dim**-0.5
+    if fw == "torch":
+        import torch
+        import torch.nn.functional as F
+
+        f32 = torch.float32
+        if initial_state is not None:
+            c, n, m = (t.to(f32) for t in initial_state)
+        else:
+            c = torch.zeros((batch, heads, k_dim, v_dim), dtype=f32, device=q.device)
+            n = torch.zeros((batch, heads, k_dim), dtype=f32, device=q.device)
+            m = torch.zeros((batch, heads), dtype=f32, device=q.device)
+        lf_all = F.logsigmoid(fgate.to(f32))
+        hs = []
+        for t in range(seq_len):
+            lf = lf_all[:, t] + m
+            ig_raw = igate[:, t].to(f32)
+            m = torch.maximum(lf, ig_raw)
+            fg, ig = torch.exp(lf - m), torch.exp(ig_raw - m)
+            kt = k[:, t].to(f32)
+            c = fg[..., None, None] * c + ig[..., None, None] * (
+                kt[..., :, None] * v[:, t].to(f32)[..., None, :]
+            )
+            n = fg[..., None] * n + ig[..., None] * kt
+            qs = q[:, t].to(f32) * scale
+            num = (qs[..., None] * c).sum(-2)
+            den = torch.maximum((qs * n).sum(-1).abs(), torch.exp(-m)) + eps
+            hs.append(num / den[..., None])
+        h = (
+            torch.stack(hs, 1)
+            if hs
+            else torch.zeros((batch, 0, heads, v_dim), dtype=f32, device=q.device)
+        ).to(v.dtype)
+        return (h, (c, n, m)) if return_final_state else h
+
+    import mlx.core as mx
+
+    f32m = mx.float32
+    if initial_state is not None:
+        cm, nm, mm = (t.astype(f32m) for t in initial_state)
+    else:
+        cm = mx.zeros((batch, heads, k_dim, v_dim), dtype=f32m)
+        nm = mx.zeros((batch, heads, k_dim), dtype=f32m)
+        mm = mx.zeros((batch, heads), dtype=f32m)
+    lf_all_m = -_mlx_softplus(-fgate.astype(f32m))
+    hs_m = []
+    for t in range(seq_len):
+        lf_m = lf_all_m[:, t] + mm
+        ig_raw_m = igate[:, t].astype(f32m)
+        mm = mx.maximum(lf_m, ig_raw_m)
+        fg_m, ig_m = mx.exp(lf_m - mm), mx.exp(ig_raw_m - mm)
+        kt_m = k[:, t].astype(f32m)
+        cm = fg_m[..., None, None] * cm + ig_m[..., None, None] * (
+            kt_m[..., :, None] * v[:, t].astype(f32m)[..., None, :]
+        )
+        nm = fg_m[..., None] * nm + ig_m[..., None] * kt_m
+        qs_m = q[:, t].astype(f32m) * scale
+        num_m = (qs_m[..., None] * cm).sum(axis=-2)
+        den_m = mx.maximum(mx.abs((qs_m * nm).sum(axis=-1)), mx.exp(-mm)) + eps
+        hs_m.append(num_m / den_m[..., None])
+    h_m = (
+        mx.stack(hs_m, axis=1) if hs_m else mx.zeros((batch, 0, heads, v_dim), dtype=f32m)
+    ).astype(v.dtype)
+    return (h_m, (cm, nm, mm)) if return_final_state else h_m
+
+
+def ref_slstm(
+    x: Any,
+    r: Any,
+    bias: Any | None = None,
+    *,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Reference xLSTM sLSTM in fp32 (sequential over time; differentiable).
+
+    ``x``: ``(B, T, 4, H, D)`` gate pre-activations in the order ``(i, f, z, o)``;
+    ``r``: ``(4, H, D, D)`` recurrent weights ``[gate, head, out, in]``; ``bias``:
+    ``(4, H, D)``.  The state is ``(B, 4, H, D)`` fp32 rows ``(y, c, n, m)``; the output
+    is ``(B, T, H, D)`` in the dtype of ``x``.  The stabilizer ``m`` is a constant for
+    differentiation (``y`` does not depend on it).
+    """
+    fw = _detect_framework(x)
+    batch, seq_len, _gates, heads, head_dim = (int(s) for s in x.shape)
+    if fw == "torch":
+        import torch
+        import torch.nn.functional as F
+
+        f32 = torch.float32
+        r32 = r.to(f32)
+        if initial_state is not None:
+            st = initial_state.to(f32)
+            y, c, n, m = st[:, 0], st[:, 1], st[:, 2], st[:, 3]
+        else:
+            y = torch.zeros((batch, heads, head_dim), dtype=f32, device=x.device)
+            c, n, m = torch.zeros_like(y), torch.zeros_like(y), torch.zeros_like(y)
+        ys = []
+        for t in range(seq_len):
+            raw = x[:, t].to(f32) + (r32 @ y[:, None, :, :, None])[..., 0]
+            if bias is not None:
+                raw = raw + bias.to(f32)
+            lf = m + F.logsigmoid(raw[:, 1])
+            m = torch.where(n == 0, raw[:, 0], torch.maximum(raw[:, 0], lf)).detach()
+            ig, fg = torch.exp(raw[:, 0] - m), torch.exp(lf - m)
+            c = fg * c + ig * torch.tanh(raw[:, 2])
+            n = fg * n + ig
+            y = torch.sigmoid(raw[:, 3]) * c / n
+            ys.append(y)
+        out = (
+            torch.stack(ys, 1)
+            if ys
+            else torch.zeros((batch, 0, heads, head_dim), dtype=f32, device=x.device)
+        ).to(x.dtype)
+        return (out, torch.stack([y, c, n, m], 1)) if return_final_state else out
+
+    import mlx.core as mx
+
+    from metal_ssm._mlx_precision import mlx_matmul, use_exact_fp32_matmul
+
+    exact_fp32 = use_exact_fp32_matmul(x.dtype)
+    f32m = mx.float32
+    r32m = r.astype(f32m)
+    if initial_state is not None:
+        stm = initial_state.astype(f32m)
+        ym, cm, nm, mm = stm[:, 0], stm[:, 1], stm[:, 2], stm[:, 3]
+    else:
+        ym = mx.zeros((batch, heads, head_dim), dtype=f32m)
+        cm, nm, mm = mx.zeros_like(ym), mx.zeros_like(ym), mx.zeros_like(ym)
+    ys_m = []
+    for t in range(seq_len):
+        mixed = mlx_matmul(r32m, ym[:, None, :, :, None], exact_fp32=exact_fp32)
+        raw_m = x[:, t].astype(f32m) + mixed[..., 0]
+        if bias is not None:
+            raw_m = raw_m + bias.astype(f32m)
+        lf_m = mm - _mlx_softplus(-raw_m[:, 1])
+        mm = mx.stop_gradient(mx.where(nm == 0, raw_m[:, 0], mx.maximum(raw_m[:, 0], lf_m)))
+        ig_m, fg_m = mx.exp(raw_m[:, 0] - mm), mx.exp(lf_m - mm)
+        cm = fg_m * cm + ig_m * mx.tanh(raw_m[:, 2])
+        nm = fg_m * nm + ig_m
+        ym = mx.sigmoid(raw_m[:, 3]) * cm / nm
+        ys_m.append(ym)
+    out_m = (
+        mx.stack(ys_m, axis=1) if ys_m else mx.zeros((batch, 0, heads, head_dim), dtype=f32m)
+    ).astype(x.dtype)
+    return (out_m, mx.stack([ym, cm, nm, mm], axis=1)) if return_final_state else out_m

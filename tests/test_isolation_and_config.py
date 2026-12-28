@@ -612,8 +612,8 @@ class TestShaderCacheInvarianceAndFreeze:
         assert metal_ssm.shims is not None
         assert metal_ssm.PrefixStateCache is not None
         assert metal_ssm.HybridSSMStateCache is not None
-        assert callable(metal_ssm.patch_transformers)
-        assert callable(metal_ssm.unpatch_transformers)
+        assert callable(metal_ssm.patch_hf_models)
+        assert callable(metal_ssm.unpatch_hf_models)
         assert callable(metal_ssm.install_import_shims)
         assert callable(metal_ssm.uninstall_import_shims)
         with pytest.raises(AttributeError):

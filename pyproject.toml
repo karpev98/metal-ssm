@@ -19,6 +19,7 @@ keywords = [
     "mamba2",
     "gated-deltanet",
     "rwkv7",
+    "xlstm",
     "causal-conv1d",
     "linear-attention",
 ]

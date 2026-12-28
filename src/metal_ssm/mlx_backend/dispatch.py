@@ -6520,7 +6520,7 @@ def mlx_selective_scan(
     """Dispatch the Mamba-1 selective scan on MLX (B, C already 4D) with a custom VJP."""
     cfg = get_config()
     names = ["x", "dt", "A", "B", "C", "D", "z", "dt_bias", "initial_state"]
-    given = [x, dt, A, B, C, D, z, dt_bias, initial_state]
+    given: list[Any] = [x, dt, A, B, C, D, z, dt_bias, initial_state]
     present = [i for i, t in enumerate(given) if t is not None]
 
     def _unpack(primals: Any) -> list[Any]:
@@ -6786,7 +6786,7 @@ def mlx_rwkv4(
 
     No gradient flows into ``initial_state`` (zeros are returned for it).
     """
-    given = [time_decay, time_first, k, v, initial_state]
+    given: list[Any] = [time_decay, time_first, k, v, initial_state]
     present = [i for i, t in enumerate(given) if t is not None]
 
     def _unpack(primals: Any) -> list[Any]:
@@ -6803,7 +6803,7 @@ def mlx_rwkv4(
         a = _unpack(primals)
         dy = cotangents[0] if cotangents[0] is not None else mx.zeros_like(outputs[0])
         dtd, dtf, dk, dv = _run_mlx_rk4_bwd(a[0], a[1], a[2], a[3], dy, outputs[2])
-        grads = [dtd, dtf, dk, dv, mx.zeros_like(a[4]) if a[4] is not None else None]
+        grads: list[Any] = [dtd, dtf, dk, dv, mx.zeros_like(a[4]) if a[4] is not None else None]
         return tuple(grads[i].astype(given[i].dtype) for i in present)
 
     fn: Any = mx.custom_function(_fn_impl)
@@ -6814,18 +6814,897 @@ def mlx_rwkv4(
     return (y, final_state) if return_final_state else y
 
 
+# =============================================================================
+# xLSTM mLSTM (stabilizer scan kernel + the RWKV-7 kernels)
+# =============================================================================
+
+_MLSTM_SCAN_THREADS = 256
+
+_MLX_MLSTM_SCAN_IO = {
+    "fwd": (
+        ["lf", "ig", "m0", "params"],
+        ["m"],
+        """
+mlstm_scan_fwd_impl(
+    MA_CONST_PTR(float, lf), MA_CONST_PTR(float, ig), MA_CONST_PTR(float, m0),
+    MA_CONST_PTR(uint, params), (device float*)(m), thread_position_in_grid.xy);
+""",
+    ),
+    "bwd": (
+        ["lf", "ig", "m0", "m", "gm", "params"],
+        ["dlf", "dig", "dm0"],
+        """
+mlstm_scan_bwd_impl(
+    MA_CONST_PTR(float, lf), MA_CONST_PTR(float, ig), MA_CONST_PTR(float, m0),
+    MA_CONST_PTR(float, m), MA_CONST_PTR(float, gm), MA_CONST_PTR(uint, params),
+    (device float*)(dlf), (device float*)(dig), (device float*)(dm0),
+    thread_position_in_grid.xy);
+""",
+    ),
+}
+
+
+def _mlstm_subheads(k_dim: int) -> tuple[int, int]:
+    """``(padded K, sub-head K)``: K zero-padded to a multiple of 32, split for the RWKV-7 kernels."""
+    k_pad = _ceil_div(k_dim, 32) * 32
+    for k_sub in (128, 64, 32):
+        if k_pad % k_sub == 0:
+            return k_pad, k_sub
+    raise AssertionError("unreachable")
+
+
+def _mlx_mlstm_scan_kernel(pass_kind: Literal["fwd", "bwd"]) -> Any:
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier("mlx", cfg)
+    key = SpecializationKey(
+        framework="mlx",
+        op_name="mlstm",
+        pass_kind=f"scan_{pass_kind}",
+        effective_tier=effective_tier,
+        io_dtype="fp32",
+    )
+    inputs, outputs, body = _MLX_MLSTM_SCAN_IO[pass_kind]
+
+    def _compile(header_src: str, body_src: str) -> Any:
+        return mx.fast.metal_kernel(
+            name=f"ma_mlstm_scan_{pass_kind}_{effective_tier.lower()}",
+            input_names=inputs,
+            output_names=outputs,
+            source=body_src,
+            header=header_src,
+            ensure_row_contiguous=True,
+        )
+
+    kernel, cache_hit = get_or_compile_shader(
+        key,
+        shader_file="mlstm.metal",
+        entry_name=f"mlstm_scan_{pass_kind}",
+        compiler_fn=_compile,
+        mlx_body=body,
+    )
+    record_dispatch(
+        op_name="mlstm",
+        pass_kind=pass_kind,
+        framework="mlx",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="metal",
+        cache_hit=cache_hit,
+    )
+    return kernel
+
+
+def _mlx_mlstm_scan(lf: Any, ig: Any, m0: Any | None) -> Any:
+    """``m_t = max(lf_t + m_{t-1}, ig_t)`` over fp32 ``(B, T, H)`` with a custom VJP."""
+    batch, seq_len, heads = (int(s) for s in lf.shape)
+    has_m0 = m0 is not None
+    params = mx.array([batch, seq_len, heads, 1 if has_m0 else 0, 0, 0, 0, 0], dtype=mx.uint32)
+    grid = (heads, batch, 1)
+    group = (min(_MLSTM_SCAN_THREADS, heads), 1, 1)
+
+    def _fn_impl(*primals: Any) -> Any:
+        (m,) = _mlx_mlstm_scan_kernel("fwd")(
+            inputs=[
+                _mlx_f32_or_dummy(primals[0]),
+                _mlx_f32_or_dummy(primals[1]),
+                _mlx_f32_or_dummy(primals[2] if has_m0 else None),
+                params,
+            ],
+            grid=grid,
+            threadgroup=group,
+            output_shapes=[(batch, seq_len, heads)],
+            output_dtypes=[mx.float32],
+        )
+        return m
+
+    def _fn_vjp(primals: Any, cotangents: Any, outputs: Any) -> Any:
+        gm = cotangents[0] if isinstance(cotangents, (tuple, list)) else cotangents
+        m = outputs[0] if isinstance(outputs, (tuple, list)) else outputs
+        dlf, dig, dm0 = _mlx_mlstm_scan_kernel("bwd")(
+            inputs=[
+                _mlx_f32_or_dummy(primals[0]),
+                _mlx_f32_or_dummy(primals[1]),
+                _mlx_f32_or_dummy(primals[2] if has_m0 else None),
+                _mlx_f32_or_dummy(m),
+                _mlx_f32_or_dummy(gm),
+                params,
+            ],
+            grid=grid,
+            threadgroup=group,
+            output_shapes=[(batch, seq_len, heads), (batch, seq_len, heads), (batch, heads)],
+            output_dtypes=[mx.float32] * 3,
+        )
+        return (dlf, dig, dm0) if has_m0 else (dlf, dig)
+
+    fn: Any = mx.custom_function(_fn_impl)
+    fn.vjp(_fn_vjp)
+    return fn(*([lf, ig, m0] if has_m0 else [lf, ig]))
+
+
+# Chunk length of the chunk-parallel path, and the largest per-head state ``K * (V + 1)``
+# that still goes to the sequential RWKV-7 kernels (see the PyTorch dispatcher; MLX cannot
+# tell whether a gradient will be taken, so one limit serves both passes).
+_MLSTM_CHUNK = 128
+_MLSTM_KERNEL_MAX_STATE = 2048
+
+
+def _mlstm_record(pass_kind: str, execution_path: str) -> None:
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier("mlx", cfg)
+    record_dispatch(
+        op_name="mlstm",
+        pass_kind=pass_kind,
+        framework="mlx",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path=execution_path,
+        cache_hit=False,
+    )
+
+
+def _mlx_mlstm_step(
+    q: Any, k: Any, v: Any, i32: Any, lf: Any, state: tuple[Any, Any, Any] | None, eps: float
+) -> tuple[Any, tuple[Any, Any, Any]]:
+    """One token (decoding): the recurrence itself, on fp32 inputs of one token.
+    Returns ``h`` ``(B, 1, H, V)`` in fp32 and the new state."""
+    lf_m, ig = lf[:, 0], i32[:, 0]
+    if state is not None:
+        lf_m = lf_m + state[2]
+    m = mx.maximum(lf_m, ig)
+    n = mx.exp(ig - m)[..., None] * k[:, 0]
+    c = n[..., None] * v[:, 0, :, None, :]
+    if state is not None:
+        keep = mx.exp(lf_m - m)
+        c = c + keep[..., None, None] * state[0]
+        n = n + keep[..., None] * state[1]
+    qs = q[:, 0] * int(q.shape[-1]) ** -0.5
+    num = (qs[..., None] * c).sum(axis=-2)
+    denom = mx.maximum(mx.abs((qs * n).sum(axis=-1)), mx.exp(-m)) + eps
+    return (num / denom[..., None])[:, None], (c, n, m)
+
+
+def _mlx_mlstm_kernels(
+    q: Any, k: Any, v_aug: Any, i32: Any, lf: Any, m: Any, state: Any | None, m0: Any | None
+) -> tuple[Any, Any]:
+    """The matrix memory on the RWKV-7 kernels (fp32): decay ``lf_t + m_{t-1} - m_t``, keys
+    ``e^{i_t - m_t} k_t``.  ``m`` enters as a constant: the memory only depends on it
+    through the overall factor ``e^{-m_t}``, whose gradient ``corr`` adds back exactly.
+    """
+    f32 = mx.float32
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_cols = int(v_aug.shape[-1])
+    m_sg = mx.stop_gradient(m)
+    m_first = m0[:, None] if m0 is not None else mx.zeros((batch, 1, heads), dtype=f32)
+    w = lf + mx.concatenate([m_first, m_sg[:, :-1]], axis=1) - m_sg
+    gain = mx.exp(i32 - m_sg)
+
+    k_pad, k_sub = _mlstm_subheads(k_dim)
+    subs = k_pad // k_sub
+    sub_shape = (batch, seq_len, heads * subs, k_sub)
+
+    def _split(t: Any) -> Any:
+        if k_pad != k_dim:
+            t = mx.pad(t, [(0, 0), (0, 0), (0, 0), (0, k_pad - k_dim)])
+        return t.reshape(sub_shape)
+
+    w_s = mx.broadcast_to(w[..., None, None], (batch, seq_len, heads, subs, k_sub)).reshape(
+        sub_shape
+    )
+    v_s = mx.broadcast_to(v_aug[:, :, :, None], (batch, seq_len, heads, subs, v_cols)).reshape(
+        batch, seq_len, heads * subs, v_cols
+    )
+    zeros = mx.zeros(sub_shape, dtype=f32)
+    if state is not None:
+        if k_pad != k_dim:
+            state = mx.pad(state, [(0, 0), (0, 0), (0, k_pad - k_dim), (0, 0)])
+        state = state.reshape(batch, heads * subs, k_sub, v_cols)
+    y_s, fin_s = mlx_rwkv7(
+        _split(q),
+        w_s,
+        _split(k * gain[..., None]),
+        v_s,
+        zeros,
+        zeros,
+        scale=k_dim**-0.5,
+        initial_state=state,
+        return_final_state=True,
+    )
+    corr = mx.exp(m_sg - m)  # == 1; restores d/dm of the e^{-m_t} factor of the memory
+    y = y_s.reshape(batch, seq_len, heads, subs, v_cols).sum(axis=3) * corr[..., None]
+    fin = fin_s.reshape(batch, heads, k_pad, v_cols)[:, :, :k_dim]
+    return y, fin * corr[:, -1, :, None, None]
+
+
+def _mlx_mlstm_chunked(
+    q: Any,
+    k: Any,
+    v_aug: Any,
+    i32: Any,
+    lf: Any,
+    m: Any,
+    state: Any | None,
+    m0: Any | None,
+    *,
+    exact_fp32: bool,
+) -> tuple[Any, Any]:
+    """The matrix memory in chunks of ``_MLSTM_CHUNK`` tokens, on batched matmuls (fp32).
+
+    With ``w_t = lf_t + m_{t-1} - m_t`` and ``g_t = i_t - m_t`` (both ``<= 0`` by the
+    definition of ``m``, so nothing overflows), token ``t`` of a chunk sees the state
+    before the chunk with weight ``exp(sum_{r <= t} w_r)`` and token ``u <= t`` of the
+    chunk with ``D[t, u] = exp(sum_{u < r <= t} w_r + g_u)``.  Each range sum is
+    accumulated from its own start rather than taken as a difference of prefix sums,
+    which would cancel after a strong forget.  Only the chunk-boundary states are formed
+    (the last row of ``D`` weights a chunk's own tokens).
+    """
+    f32 = mx.float32
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_cols = int(v_aug.shape[-1])
+    length = min(_MLSTM_CHUNK, seq_len)
+    n_chunks = _ceil_div(seq_len, length)
+    pad = n_chunks * length - seq_len
+
+    def _chunks(t: Any, fill: float = 0.0) -> Any:
+        """``(B, T, H, ...)`` -> ``(B, H, n_chunks, length, ...)``"""
+        if pad:
+            widths = [(0, 0), (0, pad)] + [(0, 0)] * (t.ndim - 2)
+            t = mx.pad(t, widths, constant_values=fill)
+        t = t.reshape(batch, n_chunks, length, heads, *t.shape[3:])
+        return t.transpose(0, 3, 1, 2, *range(4, t.ndim))
+
+    m_first = m0[:, None] if m0 is not None else mx.zeros((batch, 1, heads), dtype=f32)
+    # Padding tokens: no decay (w = 0) and no input (g = -inf), so the state stays put.
+    w_c = _chunks(lf + mx.concatenate([m_first, m[:, :-1]], axis=1) - m)
+    g_c = _chunks(i32 - m, -1e30)
+    q_c, k_c, v_c = _chunks(q) * k_dim**-0.5, _chunks(k), _chunks(v_aug)
+    w_prev = mx.exp(mx.cumsum(w_c, axis=-1))
+    causal = mx.tril(mx.ones((length, length), dtype=mx.bool_))
+    below = mx.tril(mx.ones((length, length), dtype=f32), k=-1)
+    log_d = mx.cumsum(w_c[..., :, None] * below, axis=-2) + g_c[..., None, :]
+    d = mx.exp(mx.where(causal, log_d, -1e30))
+
+    local = _mlx_matmul((k_c * d[..., -1, :, None]).swapaxes(-1, -2), v_c, exact_fp32=exact_fp32)
+    decay = w_prev[..., -1]
+    if state is None:
+        state = mx.zeros((batch, heads, k_dim, v_cols), dtype=f32)
+    before = []
+    for c in range(n_chunks):
+        before.append(state)
+        state = state * decay[:, :, c, None, None] + local[:, :, c]
+    y = _mlx_matmul(q_c, mx.stack(before, axis=2), exact_fp32=exact_fp32) * w_prev[..., None]
+    qk = _mlx_matmul(q_c, k_c.swapaxes(-1, -2), exact_fp32=exact_fp32)
+    y = y + _mlx_matmul(qk * d, v_c, exact_fp32=exact_fp32)
+    y = y.transpose(0, 2, 3, 1, 4).reshape(batch, n_chunks * length, heads, v_cols)
+    return (y[:, :seq_len] if pad else y), state
+
+
+# Chunk-parallel forward for large heads on Metal 4 tensor ops (mlstm_tc.metal): one
+# kernel builds the 64 x 64 chunk maps for all chunks at once, one walks the chunks per
+# tile of value columns with the state tile in threadgroup memory.
+_MLX_MLSTM_TC_TIERS: frozenset[str] = frozenset({"TIER_M5"})
+_MLSTM_TC_ENABLED = True
+_MLSTM_TC_MIN_STATE = 2048
+_MLSTM_TC_MAX_K = 832
+
+_MLX_MLSTM_TC_IO = {
+    "prep": (
+        ["q", "k", "lf", "ig", "q_tail", "k_tail", "lf_tail", "ig_tail", "params"],
+        ["P", "gv"],
+        """
+threadgroup float _tc_d[64 * 64];
+threadgroup float _tc_v[2 * 64];
+ma_mlstm_tc::prep_impl<{relaxed}>(
+    MA_IO_CONST_PTR(q), MA_IO_CONST_PTR(k), MA_CONST_PTR(float, lf), MA_CONST_PTR(float, ig),
+    MA_IO_CONST_PTR(q_tail), MA_IO_CONST_PTR(k_tail), MA_CONST_PTR(float, lf_tail),
+    MA_CONST_PTR(float, ig_tail), MA_CONST_PTR(uint, params),
+    (device float*)(P), (device float*)(gv),
+    threadgroup_position_in_grid, thread_index_in_threadgroup, _tc_d, _tc_v);
+""",
+    ),
+    "scan": (
+        ["q", "k", "v", "q_tail", "k_tail", "v_tail", "P", "gv", "c0", "n0", "m0", "params"],
+        ["y", "rden", "cfin", "nfin", "mfin"],
+        """
+threadgroup float _tc_s[D_STATE * {vt}];
+threadgroup float _tc_vd[64 * {vt}];
+threadgroup float _tc_o[64 * {vt}];
+threadgroup float _tc_ar[3 * 64];
+ma_mlstm_tc::scan_impl<{relaxed}, {vt}, 4>(
+    MA_IO_CONST_PTR(q), MA_IO_CONST_PTR(k), MA_IO_CONST_PTR(v),
+    MA_IO_CONST_PTR(q_tail), MA_IO_CONST_PTR(k_tail), MA_IO_CONST_PTR(v_tail),
+    MA_CONST_PTR(float, P), MA_CONST_PTR(float, gv), MA_CONST_PTR(float, c0),
+    MA_CONST_PTR(float, n0), MA_CONST_PTR(float, m0), MA_CONST_PTR(uint, params),
+    (device float*)(y), (device float*)(rden), (device float*)(cfin),
+    (device float*)(nfin), (device float*)(mfin),
+    threadgroup_position_in_grid, thread_index_in_threadgroup, _tc_s, _tc_vd, _tc_o, _tc_ar);
+""",
+    ),
+}
+
+
+def _mlstm_tc_vt(k_dim: int) -> int:
+    """Value columns per scan threadgroup (``SCAN_VT`` in ``mlstm_tc.metal``)."""
+    return 32 if k_dim <= 96 else (16 if k_dim <= 352 else 8)
+
+
+def _mlx_mlstm_tc_kernel(pass_kind: str, k_dim: int, v_dim: int, relaxed: bool) -> Any:
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier("mlx", cfg)
+    vt = _mlstm_tc_vt(k_dim)
+    key = SpecializationKey(
+        framework="mlx",
+        op_name="mlstm",
+        pass_kind=f"tc_{pass_kind}_r{int(relaxed)}",
+        effective_tier=effective_tier,
+        io_dtype="fp32",
+        head_dim=v_dim,
+        d_state=k_dim,
+    )
+    inputs, outputs, body = _MLX_MLSTM_TC_IO[pass_kind]
+
+    def _compile(header_src: str, body_src: str) -> Any:
+        return mx.fast.metal_kernel(
+            name=(
+                f"ma_mlstm_tc_{pass_kind}_r{int(relaxed)}_{effective_tier.lower()}"
+                f"_v{v_dim}_k{k_dim}"
+            ),
+            input_names=inputs,
+            output_names=outputs,
+            source=body_src,
+            header=header_src,
+            ensure_row_contiguous=True,
+        )
+
+    kernel, cache_hit = get_or_compile_shader(
+        key,
+        shader_file="mlstm_tc.metal",
+        entry_name=f"mlstm_tc_{pass_kind}_r{int(relaxed)}",
+        compiler_fn=_compile,
+        mlx_body=body.format(relaxed="true" if relaxed else "false", vt=vt),
+    )
+    record_dispatch(
+        op_name="mlstm",
+        pass_kind="fwd",
+        framework="mlx",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="tensor_ops",
+        cache_hit=cache_hit,
+    )
+    return kernel
+
+
+def _mlx_mlstm_tc_fwd(
+    q: Any,
+    k: Any,
+    v: Any,
+    i32: Any,
+    lf: Any,
+    state: tuple[Any, Any, Any] | None,
+    *,
+    eps: float,
+    relaxed: bool,
+) -> tuple[Any, Any, Any, Any]:
+    """Large-head forward on the tensor-op kernels (fp32 inputs).
+
+    Returns ``h`` ``(B, T, H, V)`` in fp32 and the final ``(C, n, m)``.
+    """
+    f32 = mx.float32
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_dim = int(v.shape[-1])
+    vt = _mlstm_tc_vt(k_dim)
+    n_chunks = _ceil_div(seq_len, 64)
+    rem = seq_len % 64
+    q, k, v = mx.contiguous(q), mx.contiguous(k), mx.contiguous(v)
+    lf_k, ig_k = _mlx_f32_or_dummy(lf), _mlx_f32_or_dummy(i32)
+    if rem:
+        start = seq_len - rem
+
+        def _tail(t: Any, fill: float = 0.0) -> Any:
+            widths = [(0, 0), (0, 64 - rem)] + [(0, 0)] * (t.ndim - 2)
+            return mx.pad(t[:, start:], widths, constant_values=fill)
+
+        q_t, k_t, v_t = _tail(q), _tail(k), _tail(v)
+        lf_t, ig_t = _tail(lf), _tail(i32, -1e30)
+    else:
+        q_t, k_t, v_t, lf_t, ig_t = q, k, v, lf_k, ig_k
+    has_state = state is not None
+    params = mx.array(
+        [
+            batch,
+            seq_len,
+            heads,
+            1 if has_state else 0,
+            _f32_to_u32_bits(k_dim**-0.5),
+            _f32_to_u32_bits(eps),
+            n_chunks,
+            0,
+        ],
+        dtype=mx.uint32,
+    )
+    group = (128, 1, 1)
+    p_maps, gv = _mlx_mlstm_tc_kernel("prep", k_dim, v_dim, relaxed)(
+        inputs=[q, k, lf_k, ig_k, q_t, k_t, lf_t, ig_t, params],
+        grid=(n_chunks * 128, heads, batch),
+        threadgroup=group,
+        output_shapes=[(batch, n_chunks, heads, 64, 64), (batch, n_chunks, heads, 4, 64)],
+        output_dtypes=[f32, f32],
+    )
+    c0, n0, m0 = state if state is not None else (None, None, None)
+    y, rden, c_fin, n_fin, m_fin = _mlx_mlstm_tc_kernel("scan", k_dim, v_dim, relaxed)(
+        inputs=[
+            q,
+            k,
+            v,
+            q_t,
+            k_t,
+            v_t,
+            p_maps,
+            gv,
+            _mlx_f32_or_dummy(c0),
+            _mlx_f32_or_dummy(n0),
+            _mlx_f32_or_dummy(m0),
+            params,
+        ],
+        grid=((v_dim // vt + 1) * 128, heads, batch),
+        threadgroup=group,
+        output_shapes=[
+            (batch, seq_len, heads, v_dim),
+            (batch, seq_len, heads),
+            (batch, heads, k_dim, v_dim),
+            (batch, heads, k_dim),
+            (batch, heads),
+        ],
+        output_dtypes=[f32] * 5,
+    )
+    return y * rden[..., None], c_fin, n_fin, m_fin
+
+
+def _mlx_mlstm_seq(
+    q32: Any,
+    k32: Any,
+    v32: Any,
+    i32: Any,
+    lf: Any,
+    c0: Any | None,
+    n0: Any | None,
+    m0: Any | None,
+    *,
+    eps: float,
+    exact_fp32: bool,
+    record: bool = True,
+) -> tuple[Any, Any, Any, Any]:
+    """``(h, C, n, m)`` in fp32 on the differentiable routes: the stabilizer scan, then
+    the RWKV-7 kernels (small heads) or chunked batched matmuls (large heads)."""
+    f32 = mx.float32
+    batch, seq_len, heads, k_dim = (int(s) for s in q32.shape)
+    v_dim = int(v32.shape[-1])
+    v_aug = mx.concatenate([v32, mx.ones((batch, seq_len, heads, 1), dtype=f32)], axis=-1)
+    state = None
+    if c0 is not None and n0 is not None:
+        state = mx.concatenate([c0, n0[..., None]], axis=-1)
+    m = _mlx_mlstm_scan(lf, i32, m0)
+    if k_dim * (v_dim + 1) <= _MLSTM_KERNEL_MAX_STATE:
+        y, fin = _mlx_mlstm_kernels(q32, k32, v_aug, i32, lf, m, state, m0)
+    else:
+        if record:
+            _mlstm_record("fwd", "hybrid_matmul")
+        y, fin = _mlx_mlstm_chunked(q32, k32, v_aug, i32, lf, m, state, m0, exact_fp32=exact_fp32)
+    denom = mx.maximum(mx.abs(y[..., v_dim]), mx.exp(-m)) + eps
+    return y[..., :v_dim] / denom[..., None], fin[..., :v_dim], fin[..., v_dim], m[:, -1]
+
+
+def _mlstm_tc_available() -> bool:
+    _, effective_tier = resolve_tier("mlx", get_config())
+    return _MLSTM_TC_ENABLED and effective_tier in _MLX_MLSTM_TC_TIERS
+
+
+def _mlx_mlstm_use_tc(k_dim: int, v_dim: int) -> bool:
+    """Large heads go to the tensor-op kernels where the tier has them."""
+    return (
+        k_dim * (v_dim + 1) > _MLSTM_TC_MIN_STATE
+        and k_dim % 8 == 0
+        and k_dim <= _MLSTM_TC_MAX_K
+        and v_dim % _mlstm_tc_vt(k_dim) == 0
+        and _mlstm_tc_available()
+    )
+
+
+def _mlx_mlstm_tc(
+    q32: Any,
+    k32: Any,
+    v32: Any,
+    i32: Any,
+    lf: Any,
+    state: tuple[Any, Any, Any] | None,
+    *,
+    eps: float,
+    relaxed: bool,
+    exact_fp32: bool,
+) -> tuple[Any, Any, Any, Any]:
+    """The tensor-op forward.  A gradient, if one is taken, is that of the chunked-matmul
+    route evaluated on the same inputs (the two agree to rounding), so the forward stays
+    on the fast kernels whether or not a gradient follows."""
+    has_state = state is not None
+
+    def _fn_impl(*primals: Any) -> Any:
+        q_p, k_p, v_p, i_p, lf_p = primals[:5]
+        st = (primals[5], primals[6], primals[7]) if has_state else None
+        return _mlx_mlstm_tc_fwd(q_p, k_p, v_p, i_p, lf_p, st, eps=eps, relaxed=relaxed)
+
+    def _fn_vjp(primals: Any, cotangents: Any, outputs: Any) -> Any:
+        def _ref(*p: Any) -> list[Any]:
+            q_p, k_p, v_p, i_p, lf_p = p[:5]
+            c0, n0, m0 = (p[5], p[6], p[7]) if has_state else (None, None, None)
+            return list(
+                _mlx_mlstm_seq(
+                    q_p,
+                    k_p,
+                    v_p,
+                    i_p,
+                    lf_p,
+                    c0,
+                    n0,
+                    m0,
+                    eps=eps,
+                    exact_fp32=exact_fp32,
+                    record=False,
+                )
+            )
+
+        _, grads = mx.vjp(_ref, list(primals), list(cotangents))
+        return tuple(grads)
+
+    fn: Any = mx.custom_function(_fn_impl)
+    fn.vjp(_fn_vjp)
+    args = [q32, k32, v32, i32, lf, *(state if state is not None else ())]
+    h, c_fin, n_fin, m_fin = fn(*args)
+    return h, c_fin, n_fin, m_fin
+
+
+def mlx_mlstm(
+    q: Any,
+    k: Any,
+    v: Any,
+    igate: Any,
+    fgate: Any,
+    *,
+    eps: float = 1e-6,
+    initial_state: tuple[Any, Any, Any] | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Dispatch the xLSTM mLSTM recurrence on MLX.
+
+    The stabilizer ``m`` is scanned by ``mlstm.metal`` (exact, sequential, fp32).  The
+    matrix memory, with one extra value column of ones that carries the normalizer ``n``,
+    then runs on the RWKV-7 kernels for small heads and on chunked batched matmuls for
+    large ones; a single token is computed directly.  On tiers with Metal 4 tensor ops,
+    large heads run on the chunk-parallel kernels of ``mlstm_tc.metal`` instead.
+    """
+    f32 = mx.float32
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_dim = int(v.shape[-1])
+    c0 = n0 = m0 = None
+    if initial_state is not None:
+        c0, n0, m0 = (t.astype(f32) for t in initial_state)
+
+    if seq_len == 0 or batch * heads == 0:
+        h = mx.zeros((batch, seq_len, heads, v_dim), dtype=v.dtype)
+        if not return_final_state:
+            return h
+        if c0 is None or n0 is None or m0 is None:
+            c0 = mx.zeros((batch, heads, k_dim, v_dim), dtype=f32)
+            n0 = mx.zeros((batch, heads, k_dim), dtype=f32)
+            m0 = mx.zeros((batch, heads), dtype=f32)
+        return h, (c0, n0, m0)
+
+    q32, k32, i32 = q.astype(f32), k.astype(f32), igate.astype(f32)
+    lf = -_mlx_softplus_f32(-fgate.astype(f32))
+    if seq_len == 1:
+        _mlstm_record("step", "framework")
+        step_state = (c0, n0, m0) if c0 is not None and n0 is not None and m0 is not None else None
+        h, fin_state = _mlx_mlstm_step(q32, k32, v.astype(f32), i32, lf, step_state, eps)
+        h = h.astype(v.dtype)
+        if get_config().check_faults:
+            _check_mlx_finite((h,), "mlstm")
+        return (h, fin_state) if return_final_state else h
+
+    v32 = v.astype(f32)
+    exact = _use_exact_fp32_matmul(v.dtype)
+    if _mlx_mlstm_use_tc(k_dim, v_dim):
+        tc_state = (c0, n0, m0) if c0 is not None and n0 is not None and m0 is not None else None
+        h32, c_fin, n_fin, m_fin = _mlx_mlstm_tc(
+            q32,
+            k32,
+            v32,
+            i32,
+            lf,
+            tc_state,
+            eps=eps,
+            relaxed=not _use_full_fp32_tensor_ops(v.dtype),
+            exact_fp32=exact,
+        )
+    else:
+        h32, c_fin, n_fin, m_fin = _mlx_mlstm_seq(
+            q32, k32, v32, i32, lf, c0, n0, m0, eps=eps, exact_fp32=exact
+        )
+    h = h32.astype(v.dtype)
+    if get_config().check_faults:
+        _check_mlx_finite((h,), "mlstm")
+    if not return_final_state:
+        return h
+    return h, (c_fin, n_fin, m_fin)
+
+
+# =============================================================================
+# xLSTM sLSTM (one threadgroup per (batch, head), one thread per hidden unit)
+# =============================================================================
+
+_SLSTM_CHUNK = 32
+_SLSTM_SCR = 7
+_SLSTM_HAS_STATE = 1
+_SLSTM_SAVE_CKPT = 2
+_SLSTM_HAS_BIAS = 4
+
+_MLX_SLSTM_IO = {
+    "fwd": (
+        ["x", "rk", "bias", "init_state", "params"],
+        ["y", "final_state", "ckpt"],
+        """
+threadgroup float _ma_ybuf[2 * SLSTM_D];
+slstm_fwd_impl(
+    MA_IO_CONST_PTR(x), MA_CONST_PTR(float, rk), MA_CONST_PTR(float, bias),
+    MA_CONST_PTR(float, init_state), MA_CONST_PTR(uint, params), MA_IO_PTR(y),
+    (device float*)(final_state), (device float*)(ckpt),
+    threadgroup_position_in_grid.x, threadgroup_position_in_grid.y,
+    thread_position_in_threadgroup.x, _ma_ybuf);
+""",
+    ),
+    "bwd": (
+        ["x", "dy", "rk", "rtk", "bias", "ckpt", "params"],
+        ["delta", "hprev", "scratch"],
+        """
+threadgroup float _ma_ybuf[2 * SLSTM_D];
+threadgroup float _ma_dbuf[4 * SLSTM_D];
+slstm_bwd_impl(
+    MA_IO_CONST_PTR(x), MA_IO_CONST_PTR(dy), MA_CONST_PTR(float, rk),
+    MA_CONST_PTR(float, rtk), MA_CONST_PTR(float, bias), MA_CONST_PTR(float, ckpt),
+    MA_CONST_PTR(uint, params), (device float*)(delta), (device float*)(hprev),
+    (device float*)(scratch),
+    threadgroup_position_in_grid.x, threadgroup_position_in_grid.y,
+    thread_position_in_threadgroup.x, _ma_ybuf, _ma_dbuf);
+""",
+    ),
+}
+
+
+def _mlx_slstm_setup(
+    x: Any, pass_kind: Literal["fwd", "bwd"], head_dim: int
+) -> tuple[Any, bool, Any]:
+    cfg = get_config()
+    io_dtype = _mlx_dtype_to_io_name(x.dtype, "slstm")
+    requested_tier, effective_tier = resolve_tier("mlx", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+    key = SpecializationKey(
+        framework="mlx",
+        op_name="slstm",
+        pass_kind=pass_kind,
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+        head_dim=head_dim,
+    )
+    inputs, outputs, body = _MLX_SLSTM_IO[pass_kind]
+
+    def _compile(header_src: str, body_src: str) -> Any:
+        return mx.fast.metal_kernel(
+            name=f"ma_slstm_{pass_kind}_{effective_tier.lower()}_{io_dtype}_d{head_dim}",
+            input_names=inputs,
+            output_names=outputs,
+            source=body_src,
+            header=header_src,
+            ensure_row_contiguous=True,
+        )
+
+    kernel, cache_hit = get_or_compile_shader(
+        key,
+        shader_file="slstm.metal",
+        entry_name=f"slstm_{pass_kind}",
+        compiler_fn=_compile,
+        mlx_body=body,
+    )
+    record_dispatch(
+        op_name="slstm",
+        pass_kind=pass_kind,
+        framework="mlx",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="metal",
+        cache_hit=cache_hit,
+    )
+    return kernel, bitcast_bf16, mx.uint16 if bitcast_bf16 else x.dtype
+
+
+def _mlx_slstm_params(
+    x: Any, bias: Any | None, initial_state: Any | None, save_ckpt: bool, n_chunks: int
+) -> Any:
+    batch, seq_len, _gates, heads, _head_dim = (int(s) for s in x.shape)
+    flags = (
+        (_SLSTM_HAS_STATE if initial_state is not None else 0)
+        | (_SLSTM_SAVE_CKPT if save_ckpt else 0)
+        | (_SLSTM_HAS_BIAS if bias is not None else 0)
+    )
+    return mx.array([batch, seq_len, heads, flags, n_chunks, 0, 0, 0], dtype=mx.uint32)
+
+
+def _run_mlx_slstm_fwd(
+    x: Any, r: Any, bias: Any | None, initial_state: Any | None
+) -> tuple[Any, Any, Any]:
+    batch, seq_len, _gates, heads, head_dim = (int(s) for s in x.shape)
+    n_chunks = max(1, _ceil_div(seq_len, _SLSTM_CHUNK))
+    state_shape = (batch, 4, heads, head_dim)
+    ckpt_shape = (batch, n_chunks, 4, heads, head_dim)
+    if batch * heads == 0 or seq_len == 0:
+        fin = (
+            initial_state.astype(mx.float32)
+            if initial_state is not None
+            else mx.zeros(state_shape, dtype=mx.float32)
+        )
+        y0 = mx.zeros((batch, seq_len, heads, head_dim), dtype=x.dtype)
+        return y0, fin, mx.zeros(ckpt_shape, dtype=mx.float32)
+    kernel, bitcast_bf16, kernel_dtype = _mlx_slstm_setup(x, "fwd", head_dim)
+    raw_y, final_state, ckpt = kernel(
+        inputs=[
+            _to_kernel_io(x, bitcast_bf16=bitcast_bf16, force_contiguous=True),
+            _mlx_f32_or_dummy(r.astype(mx.float32).transpose(1, 2, 3, 0)),
+            _mlx_f32_or_dummy(bias),
+            _mlx_f32_or_dummy(initial_state),
+            _mlx_slstm_params(x, bias, initial_state, True, n_chunks),
+        ],
+        grid=(head_dim * heads, batch, 1),
+        threadgroup=(head_dim, 1, 1),
+        output_shapes=[(batch, seq_len, heads, head_dim), state_shape, ckpt_shape],
+        output_dtypes=[kernel_dtype, mx.float32, mx.float32],
+    )
+    y = _from_kernel_io(raw_y, orig_dtype=x.dtype, bitcast_bf16=bitcast_bf16)
+    return y, final_state, ckpt
+
+
+def _run_mlx_slstm_bwd(
+    x: Any, r: Any, bias: Any | None, dy: Any, ckpt: Any
+) -> tuple[Any, Any, Any]:
+    """Returns fp32 ``(dx, dr, dbias)``."""
+    batch, seq_len, _gates, heads, head_dim = (int(s) for s in x.shape)
+    f32 = mx.float32
+    if batch * heads == 0 or seq_len == 0:
+        return (
+            mx.zeros(x.shape, dtype=f32),
+            mx.zeros(r.shape, dtype=f32),
+            mx.zeros((4, heads, head_dim), dtype=f32),
+        )
+    n_chunks = _ceil_div(seq_len, _SLSTM_CHUNK)
+    kernel, bitcast_bf16, _kernel_dtype = _mlx_slstm_setup(x, "bwd", head_dim)
+    x_io, dy_io = (
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        for t in (x, dy.astype(x.dtype))
+    )
+    r32 = r.astype(f32)
+    delta, hprev, _scratch = kernel(
+        inputs=[
+            x_io,
+            dy_io,
+            _mlx_f32_or_dummy(r32.transpose(1, 2, 3, 0)),
+            _mlx_f32_or_dummy(r32.transpose(1, 3, 2, 0)),
+            _mlx_f32_or_dummy(bias),
+            _mlx_f32_or_dummy(ckpt),
+            _mlx_slstm_params(x, bias, None, False, n_chunks),
+        ],
+        grid=(head_dim * heads, batch, 1),
+        threadgroup=(head_dim, 1, 1),
+        output_shapes=[
+            (batch, seq_len, 4, heads, head_dim),
+            (batch, seq_len, heads, head_dim),
+            (batch * heads * _SLSTM_CHUNK * head_dim * _SLSTM_SCR,),
+        ],
+        output_dtypes=[f32] * 3,
+    )
+    # dR[g, h, j, l] = sum_{b, t} delta[b, t, g, h, j] * y_{t-1}[b, t, h, l]
+    d_rows = delta.transpose(3, 2, 4, 0, 1).reshape(heads, 4 * head_dim, batch * seq_len)
+    h_cols = hprev.transpose(2, 0, 1, 3).reshape(heads, batch * seq_len, head_dim)
+    dr = _mlx_matmul(d_rows, h_cols, exact_fp32=_use_exact_fp32_matmul(x.dtype))
+    dr = dr.reshape(heads, 4, head_dim, head_dim).transpose(1, 0, 2, 3)
+    return delta, dr, delta.sum(axis=(0, 1))
+
+
+def mlx_slstm(
+    x: Any,
+    r: Any,
+    bias: Any | None = None,
+    *,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Dispatch the xLSTM sLSTM recurrence on MLX with a custom VJP.
+
+    No gradient flows into ``initial_state`` (zeros are returned for it).
+    """
+    given: list[Any] = [x, r, bias, initial_state]
+    present = [i for i, t in enumerate(given) if t is not None]
+
+    def _unpack(primals: Any) -> list[Any]:
+        full: list[Any] = [None] * len(given)
+        for slot, i in enumerate(present):
+            full[i] = primals[slot]
+        return full
+
+    def _fn_impl(*primals: Any) -> Any:
+        a = _unpack(primals)
+        return _run_mlx_slstm_fwd(a[0], a[1], a[2], a[3])
+
+    def _fn_vjp(primals: Any, cotangents: Any, outputs: Any) -> Any:
+        a = _unpack(primals)
+        dy = cotangents[0] if cotangents[0] is not None else mx.zeros_like(outputs[0])
+        dx, dr, dbias = _run_mlx_slstm_bwd(a[0], a[1], a[2], dy, outputs[2])
+        grads: list[Any] = [dx, dr, dbias, mx.zeros_like(a[3]) if a[3] is not None else None]
+        return tuple(grads[i].astype(given[i].dtype) for i in present)
+
+    fn: Any = mx.custom_function(_fn_impl)
+    fn.vjp(_fn_vjp)
+    y, final_state, _ckpt = fn(*[given[i] for i in present])
+    if get_config().check_faults:
+        _check_mlx_finite((y, final_state), "slstm")
+    return (y, final_state) if return_final_state else y
+
+
+def mlx_linear(x: mx.array, weight: mx.array, bias: mx.array | None = None) -> Any:
+    """Dense layer ``x @ weight.T + bias`` on MLX.
+
+    MLX's fp32 matmul already runs on the Metal 4 tensor ops in TF32 where the GPU has
+    them; this only applies ``fp32_matmul_precision``: the default ``"highest"`` keeps
+    fp32 results fp32-accurate there (three TF32 products), ``"high"`` is a plain matmul.
+    """
+    y = _mlx_matmul(x, mx.swapaxes(weight, -1, -2), exact_fp32=_use_exact_fp32_matmul(x.dtype))
+    if bias is not None:
+        y = y + bias
+    if get_config().check_faults:
+        _check_mlx_finite((y,), "linear")
+    return y
+
+
 __all__ = [
     "mlx_causal_conv1d",
     "mlx_causal_conv1d_update",
     "mlx_gated_deltanet",
     "mlx_gated_deltanet_quant_step",
     "mlx_gated_deltanet_step",
+    "mlx_linear",
     "mlx_mamba2_quant_step",
     "mlx_mamba2_ssd",
     "mlx_mamba2_step",
+    "mlx_mlstm",
     "mlx_rmsnorm_gated",
     "mlx_rwkv4",
     "mlx_rwkv7",
     "mlx_selective_scan",
     "mlx_selective_scan_step",
+    "mlx_slstm",
 ]

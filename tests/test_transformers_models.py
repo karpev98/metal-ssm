@@ -1,4 +1,4 @@
-"""``patch_transformers()`` on real Hugging Face model classes (small random-weight configs).
+"""``patch_hf_models()`` on real Hugging Face model classes (small random-weight configs).
 
 Each test checks that the patched model runs on the Metal kernels (dispatch telemetry) and
 matches the unpatched PyTorch path, for prefill, cached decode and a training step.
@@ -14,7 +14,7 @@ import pytest
 
 import metal_ssm
 from metal_ssm.config import override_config
-from metal_ssm.shims import uninstall_import_shims, unpatch_transformers
+from metal_ssm.shims import uninstall_import_shims, unpatch_hf_models
 
 pytestmark = pytest.mark.requires_torch_mps
 
@@ -159,6 +159,21 @@ def _qwen3_next() -> Any:
     return transformers.Qwen3NextForCausalLM(cfg)
 
 
+def _xlstm(chunk_size: int = 256) -> Any:
+    # chunk_size above the test lengths: the unpatched reference then runs the
+    # token-by-token kernel (see test_xlstm_default_chunk_size).
+    cfg = transformers.xLSTMConfig(
+        vocab_size=512,
+        hidden_size=256,
+        embedding_dim=256,
+        num_hidden_layers=2,
+        num_blocks=2,
+        num_heads=4,
+        chunk_size=chunk_size,
+    )
+    return transformers.xLSTMForCausalLM(cfg)
+
+
 # name -> (builder, prefill ops, decode ops)
 # RWKV-4 decodes through the same op (one token), so its decode step has no "step" pass.
 _RWKV4_OPS: tuple[set[str], set[str]] = ({"rwkv4"}, set())
@@ -180,12 +195,14 @@ _MODELS: dict[str, tuple[Callable[[], Any], tuple[set[str], set[str]]]] = {
     "granitemoehybrid": (_granite_hybrid, _MAMBA2_OPS),
     "qwen3_next": (_qwen3_next, _DELTANET_OPS),
 }
+if hasattr(transformers, "xLSTMConfig"):
+    _MODELS["xlstm"] = (_xlstm, ({"mlstm"}, {"mlstm"}))
 
 
 @pytest.fixture(autouse=True)
 def _restore_patches() -> Iterator[None]:
     yield
-    unpatch_transformers()
+    unpatch_hf_models()
     uninstall_import_shims()
 
 
@@ -220,7 +237,7 @@ def test_patched_inference_matches_and_uses_metal(name: str) -> None:
     with torch.no_grad():
         ref = model(ids).logits
         ref_gen = model.generate(ids, **gen)
-        with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+        with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
             metal_ssm.reset_dispatch_telemetry()
             out = model(ids).logits
             assert prefill_ops <= _ops(decode=False), metal_ssm.get_dispatch_telemetry()
@@ -246,7 +263,7 @@ def test_patched_training_step_matches(name: str) -> None:
     model(ids, labels=ids).loss.backward()
     ref = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
     model.zero_grad()
-    with metal_ssm.patch_transformers():
+    with metal_ssm.patch_hf_models():
         model(ids, labels=ids).loss.backward()
 
     scale = max(float(g.abs().max()) for g in ref.values())
@@ -261,7 +278,7 @@ def test_model_built_while_patched(name: str) -> None:
     import torch
 
     build, (prefill_ops, _) = _MODELS[name]
-    with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
         torch.manual_seed(0)
         model = build().to("mps").eval()
         metal_ssm.reset_dispatch_telemetry()
@@ -269,6 +286,106 @@ def test_model_built_while_patched(name: str) -> None:
             logits = model(torch.randint(0, 512, (1, 64), device="mps")).logits
         assert prefill_ops <= _ops(decode=False)
     assert bool(torch.isfinite(logits).all())
+
+
+@pytest.mark.skipif(not hasattr(transformers, "xLSTMConfig"), reason="transformers without xLSTM")
+def test_xlstm_default_chunk_size() -> None:
+    """Sequences of at least ``chunk_size`` tokens (64 by default), which the unpatched
+    model splits into chunks: the patched model gives the token-by-token result."""
+    import torch
+
+    torch.manual_seed(0)
+    reference = _xlstm().to("mps").eval()
+    model = _xlstm(chunk_size=64).to("mps").eval()
+    model.load_state_dict(reference.state_dict())
+    ids = torch.randint(0, 512, (2, 200), device="mps")
+    with torch.no_grad():
+        ref = reference(ids).logits
+        with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+            metal_ssm.reset_dispatch_telemetry()
+            out = model(ids).logits
+            assert "mlstm" in _ops(decode=False)
+    assert _rel(out, ref) < 1e-4
+
+
+@pytest.mark.parametrize("name", list(_MODELS))
+def test_dense_layers(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The model's ``nn.Linear`` layers run through ``ops.linear`` while patched: the same
+    numbers by default, the tensor-op kernel with ``fp32_matmul_precision="high"`` on M5."""
+    import pickle
+
+    import torch
+
+    from metal_ssm.shims import transformers_patch
+    from metal_ssm.torch_backend import dispatch
+
+    def linears(model: Any) -> list[Any]:
+        return [m for m in model.modules() if isinstance(m, torch.nn.Linear)]
+
+    def paths() -> set[str]:
+        return {k[5] for k in metal_ssm.get_dispatch_telemetry() if k[0] == "linear"}
+
+    build, _ = _MODELS[name]
+    torch.manual_seed(0)
+    model = build().to("mps").eval()
+    assert linears(model)
+    ids = torch.randint(0, 512, (2, 96), device="mps")
+    with torch.no_grad():
+        ref = model(ids).logits
+        with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+            metal_ssm.reset_dispatch_telemetry()
+            out = model(ids).logits
+            assert paths() == {"framework"}
+            assert all(type(m) is transformers_patch.MetalLinear for m in linears(model))
+            assert pickle.loads(pickle.dumps(linears(model)[0])).weight.shape == (
+                linears(model)[0].weight.shape
+            )
+
+            # every layer of these small models is below the kernel's size threshold
+            monkeypatch.setattr(dispatch, "_LINEAR_TC_MIN_WORK", 0)
+            with override_config(fp32_matmul_precision="high"):
+                metal_ssm.reset_dispatch_telemetry()
+                fast = model(ids).logits
+                on_tensor_ops = "tensor_ops" in paths()
+                # a decode step has too few rows for the kernel
+                metal_ssm.reset_dispatch_telemetry()
+                model(ids[:1, :1])
+                assert paths() <= {"framework"}
+            with override_config(fp32_matmul_precision="high", force_tier="TIER_M1"):
+                metal_ssm.reset_dispatch_telemetry()
+                slow = model(ids).logits
+                assert paths() == {"framework"}
+        assert all(type(m) is torch.nn.Linear for m in linears(model))
+        after = model(ids).logits
+
+    assert _rel(out, ref) < 1e-4
+    assert _rel(slow, ref) < 1e-4
+    assert torch.equal(after, ref)
+    with override_config(fp32_matmul_precision="high"):
+        _, tier = dispatch.resolve_tier("torch", metal_ssm.get_config())
+        expect_tc = tier in dispatch._TORCH_LINEAR_TC_TIERS and dispatch._linear_tc_verify()
+    assert on_tensor_ops == expect_tc
+    if expect_tc:
+        # TF32 layers.  With random weights a mixture-of-experts model (Qwen3-Next) sends a
+        # few tokens to another expert, so only the typical position is bounded there.
+        per_position = (fast - ref).abs().amax(-1) / ref.abs().max()
+        assert float(per_position.median()) < 1e-2
+        assert name == "qwen3_next" or float(per_position.max()) < 2e-2
+        assert float((fast.argmax(-1) == ref.argmax(-1)).float().mean()) > 0.95
+    else:
+        assert _rel(fast, ref) < 1e-4
+
+    # training through the adopted layers: gradients as without the patch
+    model.train()
+    model(ids, labels=ids).loss.backward()
+    want = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad()
+    with metal_ssm.patch_hf_models(), override_config(fp32_matmul_precision="high"):
+        model(ids, labels=ids).loss.backward()
+    scale = max(float(g.abs().max()) for g in want.values())
+    for n, p in model.named_parameters():
+        if n in want:
+            assert float((p.grad - want[n]).abs().max()) <= 1e-4 * scale, n
 
 
 # Hub RWKV-5 / RWKV-6 models run remote code; pin the reviewed revisions. Only the Python
@@ -311,7 +428,7 @@ def test_remote_code_rwkv_models(name: str) -> None:
     if name == "rwkv6":  # RWKV-5's config uses this field for the head size
         small["num_attention_heads"] = 4
     ids = torch.randint(0, 512, (2, 80), device="mps")
-    with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
         cfg = transformers.AutoConfig.from_pretrained(path, trust_remote_code=True)
         cfg.update(small)
         torch.manual_seed(0)

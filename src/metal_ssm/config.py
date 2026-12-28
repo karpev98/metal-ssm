@@ -42,10 +42,13 @@ VALID_DISABLE_OPS: frozenset[str] = frozenset(
         "gated_deltanet",
         "gated_deltanet_step",
         "gated_deltanet_quant_step",
+        "linear",
+        "mlstm",
         "rwkv4",
         "rwkv7",
         "selective_scan",
         "selective_scan_step",
+        "slstm",
     }
 )
 

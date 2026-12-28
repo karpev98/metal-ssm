@@ -22,11 +22,13 @@ from metal_ssm.reference.pure_ops import (
     ref_mamba2_quant_step,
     ref_mamba2_ssd,
     ref_mamba2_step,
+    ref_mlstm,
     ref_rmsnorm_gated,
     ref_rwkv4,
     ref_rwkv7,
     ref_selective_scan,
     ref_selective_scan_step,
+    ref_slstm,
 )
 from metal_ssm.telemetry import record_dispatch
 
@@ -2781,6 +2783,263 @@ def rwkv4(
     )
 
 
+def mlstm(
+    q: Any,
+    k: Any,
+    v: Any,
+    igate: Any,
+    fgate: Any,
+    *,
+    eps: float = 1e-6,
+    initial_state: tuple[Any, Any, Any] | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """xLSTM mLSTM (matrix memory) recurrence over head-last inputs.
+
+    Per head, with ``lf_t = logsigmoid(fgate_t)`` and the fp32 state ``(C, n, m)``::
+
+        m_t = max(lf_t + m_{t-1}, igate_t)
+        f'  = exp(lf_t + m_{t-1} - m_t),    i' = exp(igate_t - m_t)
+        C_t = f' C_{t-1} + i' k_t v_t^T,    n_t = f' n_{t-1} + i' k_t
+        h_t = q~^T C_t / (max(|q~ . n_t|, exp(-m_t)) + eps),    q~ = q_t / sqrt(K)
+
+    ``q, k`` are ``(B, T, H, K)`` and ``v`` is ``(B, T, H, V)``, all of one dtype (the
+    output's); ``igate`` and ``fgate`` are ``(B, T, H)`` gate pre-activations in any
+    float dtype.  ``initial_state`` is ``(C (B, H, K, V), n (B, H, K), m (B, H))`` in the
+    stabilized form used by ``mlstm_kernels`` and Hugging Face ``transformers`` (the true
+    memory times ``e^{-m}``); the returned final state is fp32 in the same form.  A
+    missing state is all zeros.  Gradients flow to every input, including the state.
+    """
+    op = "mlstm"
+    if q is None or k is None or v is None or igate is None or fgate is None:
+        raise UnsupportedConfigurationError(
+            "mlstm requires valid tensor arguments.", op=op, reason="none_input"
+        )
+    fw = _detect_framework(q, name="q")
+    io_dt = _validate_io_tensor(q, name="q", framework=fw, op_name=op)
+    _validate_io_tensor(k, name="k", framework=fw, op_name=op, expected_dtype=io_dt)
+    _validate_io_tensor(v, name="v", framework=fw, op_name=op, expected_dtype=io_dt)
+    if int(q.ndim) != 4 or _shape(k) != _shape(q):
+        raise InvalidInputLayoutError(
+            f"mlstm expects q and k of one shape (B, T, H, K), got {_shape(q)} and {_shape(k)}.",
+            name="k",
+            shape=_shape(k),
+        )
+    batch, seq_len, heads, k_dim = _shape(q)
+    if int(v.ndim) != 4 or _shape(v)[:3] != (batch, seq_len, heads):
+        raise InvalidInputLayoutError(
+            f"v must have shape ({batch}, {seq_len}, {heads}, V), got {_shape(v)}.",
+            name="v",
+            shape=_shape(v),
+        )
+    v_dim = _shape(v)[3]
+    if heads < 1 or k_dim < 1 or v_dim < 1:
+        raise InvalidInputLayoutError(
+            f"mlstm requires H, K, V >= 1, got q {_shape(q)} and v {_shape(v)}.",
+            name="q",
+            shape=_shape(q),
+        )
+    _check_param(igate, name="igate", framework=fw, shape=(batch, seq_len, heads))
+    _check_param(fgate, name="fgate", framework=fw, shape=(batch, seq_len, heads))
+    if initial_state is not None:
+        if not isinstance(initial_state, (tuple, list)) or len(initial_state) != 3:
+            raise InvalidInputLayoutError(
+                "mlstm initial_state must be a (C, n, m) tuple.", name="initial_state"
+            )
+        state_shapes = ((batch, heads, k_dim, v_dim), (batch, heads, k_dim), (batch, heads))
+        for name, t, shape in zip(("C", "n", "m"), initial_state, state_shapes, strict=True):
+            if t is None:
+                raise InvalidInputLayoutError(
+                    f"mlstm initial_state[{name}] is None.", name="initial_state"
+                )
+            _check_param(t, name=f"initial_state[{name}]", framework=fw, shape=shape)
+        initial_state = (initial_state[0], initial_state[1], initial_state[2])
+    if not eps >= 0.0:
+        raise UnsupportedConfigurationError(
+            f"mlstm eps must be >= 0, got {eps}.", op=op, reason="invalid_eps"
+        )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    # Small heads run their matrix memory on the RWKV-7 kernels, so disabling those
+    # disables this too.
+    if is_op_disabled(op, cfg) or is_op_disabled("rwkv7", cfg):
+        record_dispatch(
+            op_name=op,
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_mlstm(
+            q,
+            k,
+            v,
+            igate,
+            fgate,
+            eps=eps,
+            initial_state=initial_state,
+            return_final_state=return_final_state,
+        )
+        if cfg.check_faults:
+            _check_ref_faults(
+                (res[0], *res[1]) if return_final_state else res, framework=fw, op_name=op
+            )
+        return res
+
+    backend = importlib.import_module(
+        "metal_ssm.mlx_backend" if fw == "mlx" else "metal_ssm.torch_backend"
+    )
+    impl = backend.mlx_mlstm if fw == "mlx" else backend.torch_mlstm
+    return impl(
+        q,
+        k,
+        v,
+        igate,
+        fgate,
+        eps=float(eps),
+        initial_state=initial_state,
+        return_final_state=return_final_state,
+    )
+
+
+# Largest sLSTM head the kernels take: one thread per hidden unit of a head.
+_SLSTM_MAX_HEAD_DIM = 1024
+
+
+def slstm(
+    x: Any,
+    r: Any,
+    bias: Any | None = None,
+    *,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """xLSTM sLSTM (scalar memory with memory mixing inside each head).
+
+    Per head, with the previous hidden vector ``y_{t-1}`` of that head and gates
+    ``g`` in ``(i, f, z, o)``::
+
+        raw_g = x_t[g] + bias[g] + R[g] y_{t-1}
+        m_t   = max(raw_i, m_{t-1} + logsigmoid(raw_f))      (raw_i while n_{t-1} == 0)
+        i'    = exp(raw_i - m_t),    f' = exp(m_{t-1} + logsigmoid(raw_f) - m_t)
+        c_t   = f' c_{t-1} + i' tanh(raw_z),    n_t = f' n_{t-1} + i'
+        y_t   = sigmoid(raw_o) c_t / n_t
+
+    ``x`` is ``(B, T, 4, H, D)`` gate pre-activations (the output's dtype); ``r`` is
+    ``(4, H, D, D)`` indexed ``[gate, head, out, in]`` and ``bias`` is ``(4, H, D)``,
+    both any float dtype.  The output is ``(B, T, H, D)``.  The state is fp32
+    ``(B, 4, H, D)`` with rows ``(y, c, n, m)``; a missing state is all zeros.
+    Gradients flow to ``x``, ``r`` and ``bias``, not into ``initial_state``.
+    """
+    op = "slstm"
+    if x is None or r is None:
+        raise UnsupportedConfigurationError(
+            "slstm requires valid tensor arguments.", op=op, reason="none_input"
+        )
+    fw = _detect_framework(x, name="x")
+    _validate_io_tensor(x, name="x", framework=fw, op_name=op)
+    if int(x.ndim) != 5 or _shape(x)[2] != 4:
+        raise InvalidInputLayoutError(
+            f"slstm expects x of shape (B, T, 4, H, D), got {_shape(x)}.",
+            name="x",
+            shape=_shape(x),
+        )
+    batch, _seq_len, _gates, heads, head_dim = _shape(x)
+    if heads < 1 or head_dim < 1:
+        raise InvalidInputLayoutError(
+            f"slstm requires H >= 1 and D >= 1, got {_shape(x)}.", name="x", shape=_shape(x)
+        )
+    _check_param(r, name="r", framework=fw, shape=(4, heads, head_dim, head_dim))
+    _check_param(bias, name="bias", framework=fw, shape=(4, heads, head_dim))
+    _check_param(
+        initial_state, name="initial_state", framework=fw, shape=(batch, 4, heads, head_dim)
+    )
+
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    if is_op_disabled(op, cfg) or head_dim > _SLSTM_MAX_HEAD_DIM:
+        record_dispatch(
+            op_name=op,
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_slstm(
+            x, r, bias, initial_state=initial_state, return_final_state=return_final_state
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name=op)
+        return res
+
+    backend = importlib.import_module(
+        "metal_ssm.mlx_backend" if fw == "mlx" else "metal_ssm.torch_backend"
+    )
+    impl = backend.mlx_slstm if fw == "mlx" else backend.torch_slstm
+    return impl(x, r, bias, initial_state=initial_state, return_final_state=return_final_state)
+
+
+def linear(x: Any, weight: Any, bias: Any | None = None) -> Any:
+    """Dense layer ``x @ weight.T + bias``: ``x (..., I)``, ``weight (O, I)``, ``bias (O)``.
+
+    The recurrences above are a small part of a model's forward pass next to its
+    projections, and PyTorch's fp32 matmul on MPS does not use the Metal 4 tensor ops of
+    recent GPUs (M5), while its half-precision one and MLX's do.  With
+    ``fp32_matmul_precision="high"``, large fp32 PyTorch layers that need no gradient run
+    on a tensor-op kernel instead: TF32 products (about 5e-4 relative error) accumulated
+    in fp32, about 3x faster.  With the default ``"highest"`` the result is fp32-accurate
+    on both frameworks; other dtypes, training and small inputs always use the
+    framework's own matmul.
+    """
+    op = "linear"
+    if x is None or weight is None:
+        raise UnsupportedConfigurationError(
+            "linear requires valid tensor arguments.", op=op, reason="none_input"
+        )
+    fw = _detect_framework(x, name="x")
+    io_dt = _validate_io_tensor(x, name="x", framework=fw, op_name=op)
+    _validate_io_tensor(weight, name="weight", framework=fw, op_name=op, expected_dtype=io_dt)
+    if int(weight.ndim) != 2 or int(x.ndim) < 1 or _shape(x)[-1] != _shape(weight)[1]:
+        raise InvalidInputLayoutError(
+            f"linear expects x (..., I) and weight (O, I), got {_shape(x)} and {_shape(weight)}.",
+            name="weight",
+            shape=_shape(weight),
+        )
+    if bias is not None:
+        _validate_io_tensor(bias, name="bias", framework=fw, op_name=op, expected_dtype=io_dt)
+        _check_param(bias, name="bias", framework=fw, shape=(_shape(weight)[0],))
+
+    cfg = get_config()
+    if is_op_disabled(op, cfg):
+        requested_tier, effective_tier = resolve_tier(fw, cfg)
+        record_dispatch(
+            op_name=op,
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        if fw == "torch":
+            import torch.nn.functional as F
+
+            return F.linear(x, weight, bias)
+        y = x @ weight.T
+        return y + bias if bias is not None else y
+
+    backend = importlib.import_module(
+        "metal_ssm.mlx_backend" if fw == "mlx" else "metal_ssm.torch_backend"
+    )
+    impl = backend.mlx_linear if fw == "mlx" else backend.torch_linear
+    return impl(x, weight, bias)
+
+
 __all__ = [
     "ActivationMode",
     "causal_conv1d",
@@ -2788,9 +3047,11 @@ __all__ = [
     "gated_deltanet",
     "gated_deltanet_quant_step",
     "gated_deltanet_step",
+    "linear",
     "mamba2_quant_step",
     "mamba2_ssd",
     "mamba2_step",
+    "mlstm",
     "rmsnorm_gated",
     "rwkv4",
     "rwkv5",
@@ -2798,4 +3059,5 @@ __all__ = [
     "rwkv7",
     "selective_scan",
     "selective_scan_step",
+    "slstm",
 ]
