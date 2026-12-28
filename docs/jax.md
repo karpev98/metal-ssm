@@ -23,7 +23,7 @@ Every function of [`metal_ssm.ops`](operators.md) is available, with the same ar
 
 ## How it works
 
-Released JAX builds cannot run a custom Metal kernel inside a compiled program on the GPU. Each operator is therefore a `jax.pure_callback` that hands its arrays to the MLX backend, and the rest of the program runs on JAX's own device, the CPU on a Mac. This has consequences:
+JAX has no official GPU support on Macs. Each operator is therefore a `jax.pure_callback` that hands its arrays to the MLX backend, and the rest of the program runs on JAX's own device, the CPU on a Mac. This has consequences:
 
 - Each call copies its inputs and outputs. On an M1 Pro with a batch of 4, 16 heads of 64 and `d_state` 128 in fp32, against the same call from MLX:
 
@@ -36,5 +36,7 @@ Released JAX builds cannot run a custom Metal kernel inside a compiled program o
 - Dense layers and everything else outside these operators run on the CPU. For speed, use MLX or Keras.
 - The backward pass runs the forward again.
 - `vmap` makes one call per mapped element; prefer the operators' own batch dimension.
-- Reverse mode only: no `jvp`, `jacfwd` or second derivatives. The fused `*_block_step` operators have no gradient and raise if asked for one.
+- Reverse mode only: no `jvp`, `jacfwd` or second derivatives. The `*_block_step` and `*_quant_step` operators have no gradient and raise if asked for one.
 - float64 inputs are rejected.
+
+The community plugin [jax-metallib](https://github.com/erfanzar/jax-metallib) runs JAX on the Mac GPU and documents a way to call custom Metal kernels under `jit`. `metal_ssm.jax` does not use it and has not been tested with it.

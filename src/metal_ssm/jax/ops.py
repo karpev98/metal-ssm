@@ -20,7 +20,7 @@ from metal_ssm.exceptions import UnsupportedConfigurationError
 __all__ = [name for name in _ops.__all__ if name != "ActivationMode"]
 
 # Fused decode steps: the Metal kernels have no backward pass.
-_NO_GRADIENT = frozenset({"mamba2_block_step", "gated_deltanet_block_step", "rwkv7_block_step"})
+_NO_GRADIENT = frozenset(name for name in __all__ if name.endswith(("_block_step", "_quant_step")))
 
 # JAX runs callbacks on threads of its own, and an MLX array belongs to the thread that
 # created it, so all MLX work happens on this one.

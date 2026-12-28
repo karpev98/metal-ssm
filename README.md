@@ -79,7 +79,7 @@ mx.eval(y)
 
 ### Keras
 
-`metal_ssm.keras` has trainable `Mamba`, `Mamba2`, `GatedDeltaNet`, `CausalConv1D` and `GatedRMSNorm` layers for the Keras 3 MLX backend. They work with `fit`, mixed precision and model saving, and have a one-token `step` for decoding ([docs/keras.md](https://github.com/karpev98/metal-ssm/blob/main/docs/keras.md)).
+`metal_ssm.keras` has trainable `Mamba`, `Mamba2`, `GatedDeltaNet`, `KimiDeltaAttention`, `RWKV7`, `MLSTM`, `SLSTM`, `CausalConv1D` and `GatedRMSNorm` layers for the Keras 3 MLX backend. They work with `fit`, mixed precision and model saving, have a one-token `step` for decoding, and `load_hf_weights` copies weights from PyTorch checkpoints ([docs/keras.md](https://github.com/karpev98/metal-ssm/blob/main/docs/keras.md)).
 
 ```python
 import os

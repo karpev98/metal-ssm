@@ -64,12 +64,25 @@ def _gdn_inputs(L: int = 70) -> list[np.ndarray]:
     ]
 
 
+def _kimi_inputs(L: int = 70) -> list[np.ndarray]:
+    q, k, v, _g, beta = _gdn_inputs(L)
+    return [q, k, v, -np.abs(_x(*q.shape, seed=5)) * 0.1, beta]
+
+
+def _mlstm_inputs(L: int = 20) -> list[np.ndarray]:
+    H, K = 2, 16
+    x = [_x(2, L, H, K, seed=i) for i in range(3)]
+    return [*x, _x(2, L, H, seed=3), _x(2, L, H, seed=4) + 2]
+
+
 CASES: dict[str, Any] = {
     "causal_conv1d": lambda: [_x(2, 20, 8), _x(8, 4, seed=1), _x(8, seed=2)],
     "rmsnorm_gated": lambda: [_x(2, 20, 8), _x(2, 20, 8, seed=1), 1 + 0.1 * _x(8, seed=2)],
     "mamba2_ssd": _ssd_inputs,
     "selective_scan": _scan_inputs,
     "gated_deltanet": _gdn_inputs,
+    "kimi_delta_attention": _kimi_inputs,
+    "mlstm": _mlstm_inputs,
 }
 
 
@@ -214,3 +227,53 @@ def test_block_steps_decode_but_refuse_gradients() -> None:
         jax.grad(loss)(args[0])
     grad = jax.grad(lambda x: loss(jax.lax.stop_gradient(x)) + x.sum())(args[0])
     np.testing.assert_array_equal(grad, 1)
+
+
+def _kimi_step_inputs() -> tuple[list[np.ndarray], dict[str, Any]]:
+    H, K, W = 2, 16, 4
+    C = 3 * H * K
+    args = [_x(2, C), -np.abs(_x(2, H * K, seed=1)) * 0.1, _x(2, H, seed=2)]
+    args += [_x(2, C, W - 1, seed=3), _x(2, H, K, K, seed=4), _x(C, W, seed=5)]
+    return args, {}
+
+
+def _mamba1_step_inputs() -> tuple[list[np.ndarray], dict[str, Any]]:
+    D, N, R, W = 32, 16, 4, 4
+    args = [_x(2, 2 * D), _x(2, D, W - 1, seed=1), _x(2, D, N, seed=2), _x(D, W, seed=3)]
+    args += [_x(D, seed=4), _x(R + 2 * N, D, seed=5) * 0.1, _x(D, R, seed=6) * 0.1]
+    return [*args, np.abs(_x(D, N, seed=7)), _x(D, seed=8)], {"dt_bias": _x(D, seed=9) - 2}
+
+
+@pytest.mark.parametrize(
+    ("name", "make"),
+    [
+        ("kimi_delta_attention_block_step", _kimi_step_inputs),
+        ("mamba1_block_step", _mamba1_step_inputs),
+    ],
+)
+def test_new_block_steps_match_mlx_and_refuse_gradients(name: str, make: Any) -> None:
+    args, kwargs = make()
+    step = getattr(ops, name)
+    got = jax.jit(lambda *a: step(*a, **kwargs))(*args)
+    want = getattr(mlx_ops, name)(
+        *(mx.array(a) for a in args), **{k: mx.array(v) for k, v in kwargs.items()}
+    )
+    for g, w in zip(got, want, strict=True):
+        np.testing.assert_allclose(g, np.array(w), atol=1e-5)
+    with pytest.raises(NotImplementedError, match="decode step"):
+        jax.grad(lambda x: step(x, *args[1:], **kwargs)[0].sum())(args[0])
+
+
+def test_quantized_steps_match_mlx_and_refuse_gradients() -> None:
+    H, K, V, D = 4, 16, 16, 128
+    q = mx.quantize(mx.array(_x(H * V, D) * 0.05), group_size=64, bits=4)
+    u, weight, scales, zeros = _x(2, D), *(np.array(a) for a in q)
+    rest = [_x(2, 2, K, seed=1), _x(2, 2, K, seed=2), -np.abs(_x(2, H, seed=3))]
+    rest += [np.abs(_x(2, H, seed=4)) * 0.1, _x(2, H, K, V, seed=5)]
+    args = [u, weight, scales, zeros, *rest]
+    got = ops.gated_deltanet_quant_step(*args)
+    want = mlx_ops.gated_deltanet_quant_step(*(mx.array(a) for a in args))
+    for g, w in zip(got, want, strict=True):
+        np.testing.assert_allclose(g, np.array(w), atol=1e-5)
+    with pytest.raises(NotImplementedError, match="decode step"):
+        jax.grad(lambda u: ops.gated_deltanet_quant_step(u, *args[1:])[0].sum())(u)

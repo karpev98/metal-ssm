@@ -24,12 +24,29 @@ if _keras.backend.backend() != "mlx":
     raise ImportError(f"{_HINT} The active backend is {_keras.backend.backend()!r}.")
 
 from metal_ssm.keras import ops
+from metal_ssm.keras.convert import load_hf_weights
 from metal_ssm.keras.layers import (
+    MLSTM,
+    RWKV7,
+    SLSTM,
     CausalConv1D,
     GatedDeltaNet,
     GatedRMSNorm,
+    KimiDeltaAttention,
     Mamba,
     Mamba2,
 )
 
-__all__ = ["CausalConv1D", "GatedDeltaNet", "GatedRMSNorm", "Mamba", "Mamba2", "ops"]
+__all__ = [
+    "MLSTM",
+    "RWKV7",
+    "SLSTM",
+    "CausalConv1D",
+    "GatedDeltaNet",
+    "GatedRMSNorm",
+    "KimiDeltaAttention",
+    "Mamba",
+    "Mamba2",
+    "load_hf_weights",
+    "ops",
+]
