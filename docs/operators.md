@@ -81,7 +81,7 @@ S   = diag(exp(w)) S - (kk * a) (kk^T S) + k v^T
 out = (GroupNorm(r^T S) + sum(r * k * r_k) * v) * gate
 ```
 
-`r, w, k, a` are `(B, H * K)` and `v, gate, v_first, v_gate` are `(B, H * V)`; `w` and `a` are the LoRA outputs before their sigmoids, the state is fp32 `(B, H, K, V)`, and `k_k`, `k_a`, `r_k` and the GroupNorm weight and bias are the module's parameters (in the IO dtype or fp32). It replaces single-token `rwkv7`, `nn.GroupNorm` and the framework ops around them, keeps intermediate values in fp32, and returns a new state. The token shift, its six mixes and the projections stay in the framework. K in {32, 64, 128}, V up to 1024 (other shapes run the reference), decode only (no gradients).
+`r, w, k, a` are `(B, H * K)` and `v, gate, v_first, v_gate` are `(B, H * V)`; `w` and `a` are the LoRA outputs before their sigmoids, the state is fp32 `(B, H, K, V)`, and `k_k`, `k_a`, `r_k` and the GroupNorm weight and bias are the module's parameters (in the IO dtype or fp32). It replaces single-token `rwkv7`, `nn.GroupNorm` and the framework ops around them, keeps intermediate values in fp32, and returns a new state. The token shift, its six mixes and the projections stay in the framework. K in {32, 64, 128}, V up to 1024 (other shapes run the reference), decode only (no gradients). `metal_ssm.models.rwkv7` calls it for single-token steps that need no gradients.
 
 ```python
 out, state = ops.rwkv7_block_step(

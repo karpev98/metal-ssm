@@ -79,7 +79,16 @@ RWKV-7 time mixing (heads of 64, default LoRA ranks, 4 layers; no channel mixing
 | PyTorch, fp32, 2048 | 1.52 / 1.11 (1.4×) | 3.76 / 3.01 (1.2×) |
 | PyTorch, bf16, 2048 | 1.22 / 0.87 (1.4×) | 2.83 / 2.11 (1.3×) |
 
-The RWKV-7 block gains the most because its separate form is single-token `rwkv7` and a GroupNorm surrounded by framework activations, the key normalization and the output correction; `metal_ssm.models.rwkv7` does not call the fused step yet. Patched into that model's attention forward as an experiment, it cuts whole-model PyTorch decode (channel mixing and LayerNorms included) from 1.40 to 1.01 ms per token in fp32 and 1.31 to 0.89 ms in bf16 at `d_model` 768 with 4 layers on M5 Max, and from 2.64 to 2.26 ms and 1.99 to 1.53 ms at 2048.
+The RWKV-7 block gains the most because its separate form is single-token `rwkv7` and a GroupNorm surrounded by framework activations, the key normalization and the output correction. `metal_ssm.models.rwkv7` runs single-token calls through the fused step. Whole-model PyTorch decode of `RWKV7ForCausalLM` (4 layers, heads of 64, vocabulary of 65536; embedding, LayerNorms, channel mixing and LM head included), ms per token with `rwkv7_block_step` disabled / enabled:
+
+| `d_model`, dtype | M5 Max | M1 Pro |
+| :--- | ---: | ---: |
+| 768, fp32 | 1.74 / 1.36 (1.3×) | 4.19 / 3.44 (1.2×) |
+| 768, bf16 | 1.52 / 1.13 (1.3×) | 3.26 / 2.48 (1.3×) |
+| 2048, fp32 | 3.55 / 3.14 (1.1×) | 10.38 / 9.59 (1.08×) |
+| 2048, bf16 | 2.40 / 2.02 (1.2×) | 6.47 / 5.68 (1.1×) |
+
+On the same input tokens the fp32 logits of the two forms agree to 5e-7. In bf16 they differ by about 1% of the largest logit, because the fused kernel computes the activations and the GroupNorm in fp32 and the separate ops round each intermediate result to bf16. Reproduce with `benchmarks/bench_rwkv7_decode.py`.
 
 The gain is CPU-side dispatch overhead; the kernels themselves were already cheap. What remains is mostly the projections: the same loop with the block body removed takes 1.16 ms (M5 Max) and 3.56 ms (M1 Pro) for Gated DeltaNet in MLX fp32, and 0.44 and 1.02 ms for Mamba-2, so the Gated DeltaNet block has little left to fuse. Not measured on M2–M4. Reproduce with `benchmarks/bench_block_decode.py` (`--arch mamba2`, `--arch gated_deltanet` or `--arch rwkv7`).
 

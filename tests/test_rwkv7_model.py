@@ -202,6 +202,112 @@ def test_decode_matches_prefill() -> None:
     assert _rel(torch.cat(logits, 1), full) < 1e-4
 
 
+def _decode(model: Any, ids: Any, mask: Any, prefill: int) -> tuple[Any, Any, set[str]]:
+    """Prefill, then single-token steps; the logits, cache and ops of the steps."""
+    with override_config(profile_dispatch=True), torch.no_grad():
+        out = model(ids[:, :prefill], attention_mask=mask[:, :prefill], use_cache=True)
+        cache = out.past_key_values
+        metal_ssm.reset_dispatch_telemetry()
+        logits = []
+        for t in range(prefill, ids.shape[1]):
+            out = model(
+                ids[:, t : t + 1],
+                attention_mask=mask[:, : t + 1],
+                past_key_values=cache,
+                use_cache=True,
+            )
+            cache = out.past_key_values
+            logits.append(out.logits.float())
+        return torch.cat(logits, 1), cache, _ops()
+
+
+@pytest.mark.parametrize("dtype", ["fp32", "bf16"])
+def test_single_token_steps_run_the_fused_block_step(dtype: str) -> None:
+    """Cached decoding runs ``rwkv7_block_step`` and matches the separate ops, with masked
+    tokens in the steps and in the prefill."""
+    model = _model().to("mps").eval()
+    ids = torch.randint(0, _VOCAB, (3, 40), device="mps")
+    mask = torch.ones_like(ids)
+    mask[1, 35:37] = 0
+    mask[2, :5] = 0
+    with override_config(disabled_ops=("rwkv7_block_step",)):
+        want, want_cache, ops_separate = _decode(model, ids, mask, 34)
+    assert "rwkv7" in ops_separate and "rwkv7_block_step" not in ops_separate
+
+    if dtype == "bf16":
+        model = model.to(torch.bfloat16)
+    got, cache, ops_fused = _decode(model, ids, mask, 34)
+    assert ops_fused == {"rwkv7_block_step"}, metal_ssm.get_dispatch_telemetry()
+    tol = 1e-4 if dtype == "fp32" else 5e-2
+    assert _rel(got, want) < tol
+    for layer in range(len(cache)):
+        state = cache[layer]["recurrent_state"]
+        assert state.dtype == torch.float32
+        assert _rel(state, want_cache[layer]["recurrent_state"]) < tol
+        assert _rel(cache[layer]["conv_state"], want_cache[layer]["conv_state"]) < tol
+
+
+def test_single_token_first_call_runs_the_fused_block_step() -> None:
+    """Without a cache the step starts from a zero state."""
+    model = _model().to("mps").eval()
+    ids = torch.randint(0, _VOCAB, (2, 1), device="mps")
+    with override_config(profile_dispatch=True), torch.no_grad():
+        metal_ssm.reset_dispatch_telemetry()
+        got = model(ids).logits
+        assert _ops() == {"rwkv7_block_step"}
+        cached = model(ids, use_cache=True)
+    with override_config(disabled_ops=("rwkv7_block_step",)), torch.no_grad():
+        want = model(ids, use_cache=True)
+    assert _rel(got, want.logits) < 1e-4
+    assert _rel(cached.logits, want.logits) < 1e-4
+    for layer in range(3):
+        assert (
+            _rel(
+                cached.past_key_values[layer]["recurrent_state"],
+                want.past_key_values[layer]["recurrent_state"],
+            )
+            < 1e-4
+        )
+
+
+def test_single_token_steps_keep_the_separate_ops_when_needed() -> None:
+    """Gradients, the CPU and head sizes without a kernel don't take the fused step."""
+    model = _model().to("mps").train()
+    ids = torch.randint(0, _VOCAB, (1, 17), device="mps")
+    first = model(ids[:, :16], use_cache=True)
+    with override_config(profile_dispatch=True):
+        metal_ssm.reset_dispatch_telemetry()
+        out = model(ids[:, 16:], past_key_values=first.past_key_values, use_cache=True)
+        assert _ops() == {"rwkv7"}
+    out.logits.float().square().mean().backward()
+    emb = model.model.embeddings.weight.grad
+    assert emb is not None and float(emb[ids[0, :16]].abs().sum()) > 0
+
+    # frozen parameters need no graph, with or without ``no_grad``
+    model.zero_grad()
+    model.requires_grad_(False)
+    with override_config(profile_dispatch=True):
+        metal_ssm.reset_dispatch_telemetry()
+        frozen = model(ids[:, 16:], past_key_values=None, use_cache=True)
+        assert _ops() == {"rwkv7_block_step"}
+    assert not frozen.logits.requires_grad
+
+    small = _model(hidden_size=64, head_dim=16).to("mps").eval()
+    with override_config(profile_dispatch=True), torch.no_grad():
+        full = small(ids).logits
+        metal_ssm.reset_dispatch_telemetry()
+        out = small(ids[:, :16], use_cache=True)
+        step = small(ids[:, 16:], past_key_values=out.past_key_values, use_cache=True)
+        assert "rwkv7_block_step" not in _ops()
+    assert _rel(step.logits, full[:, 16:]) < 1e-4
+
+    cpu = _model().eval()
+    with override_config(profile_dispatch=True), torch.no_grad():
+        metal_ssm.reset_dispatch_telemetry()
+        cpu(ids[:, :1].cpu())
+        assert "rwkv7_block_step" not in _ops()
+
+
 def test_packed_sequences_match_separate() -> None:
     model = _model().to("mps").eval()
     lens = [17, 40, 1, 30]

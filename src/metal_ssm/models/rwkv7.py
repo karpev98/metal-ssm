@@ -9,6 +9,10 @@ The recurrence runs on ``metal_ssm.ops.rwkv7`` for ``mps`` tensors and on the fp
 reference recurrence elsewhere. ``fla``'s fused Triton helpers (token shift, the
 ``x_*`` mixing, the ``k`` update, the output correction and gate) are written out
 in PyTorch; the hybrid-attention option (``config.attn``) is not supported.
+
+Single-token calls that need no gradients (cached decoding, ``generate``) run the time
+mixing between the projections and ``o_proj`` as one ``metal_ssm.ops.rwkv7_block_step``
+kernel on ``mps``.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from __future__ import annotations
 import importlib
 import math
 import warnings
+from collections.abc import Callable
 from typing import Any, cast
 
 import torch
@@ -24,6 +29,8 @@ from torch import nn
 from transformers import GenerationMixin, PretrainedConfig, PreTrainedModel
 from transformers.cache_utils import Cache as _HFCache
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
+
+from metal_ssm.config import is_op_disabled
 
 try:
     from transformers.modeling_layers import GradientCheckpointingLayer as _BlockBase
@@ -265,7 +272,7 @@ def token_shift(
         prev = (
             x.new_zeros(batch, 1, dim) if cache is None else cache.to(x.dtype).view(batch, 1, dim)
         )
-        shifted = torch.cat([prev, x[:, :-1]], dim=1)
+        shifted = prev if x.shape[1] == 1 else torch.cat([prev, x[:, :-1]], dim=1)
         return shifted - x, x[:, -1]
     if batch != 1:
         raise ValueError("token_shift with cu_seqlens requires batch == 1")
@@ -312,6 +319,30 @@ def _wkv(
     if output_final_state:
         return res[0], res[1]
     return res, None
+
+
+def _fused_step(
+    k_dim: int, v_dim: int, *tensors: torch.Tensor | None
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | None:
+    """``metal_ssm.ops.rwkv7_block_step`` when its kernel can replace the separate ops.
+
+    ``None`` keeps the separate path: outside ``mps``, when a gradient is needed (the
+    step is decode only), for head sizes the kernel does not handle and when the op is
+    disabled, so that the recurrence still runs on ``ops.rwkv7``.
+    """
+    if tensors[0] is None or tensors[0].device.type != "mps":
+        return None
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in tensors):
+        return None
+    ops = importlib.import_module("metal_ssm.ops")
+    if (
+        k_dim not in ops._RWKV7_HEAD_DIMS
+        or v_dim > ops._RWKV7_BLOCK_STEP_MAX_V
+        or is_op_disabled("rwkv7_block_step")
+    ):
+        return None
+    step: Callable[..., tuple[torch.Tensor, torch.Tensor]] = ops.rwkv7_block_step
+    return step
 
 
 class _L2Wrap(torch.autograd.Function):
@@ -616,16 +647,67 @@ class RWKV7Attention(nn.Module):
         xg = torch.addcmul(hidden_states, delta, self.x_g)
 
         r = self.r_proj(xr)
-        w = _W_SCALE * self.w_lora(xw).sigmoid()
+        w = self.w_lora(xw)
         k = self.k_proj(xk)
         v = self.v_proj(xv)
+        a = self.a_lora(xa)
+        g = self.g_lora(xg)
+        first = self.layer_idx == 0 or v_first is None
+        v_gate = None if first else self.v_lora(xv)
 
-        if self.layer_idx == 0 or v_first is None:
+        step = None
+        if seq_len == 1 and cu_seqlens is None:
+            step = _fused_step(
+                self.head_dim, self.head_v_dim,
+                r, w, k, v, a, g, v_gate, v_first, recurrent_state,
+                self.k_k, self.k_a, self.r_k, self.g_norm.weight, self.g_norm.bias,
+            )  # fmt: skip
+        if step is not None:
+            if recurrent_state is None:
+                recurrent_state = r.new_zeros(
+                    (batch_size, self.num_heads, self.head_dim, self.head_v_dim),
+                    dtype=torch.float32,
+                )
+            # Masking both inputs of the value mix masks its result, as ``v * am`` below.
+            v_in = v if am is None else v * am
+            vf_in = None
+            if not first:
+                assert v_first is not None
+                vf_in = (v_first if am is None else v_first * am).view(batch_size, -1)
+            o, recurrent_state = step(
+                r.view(batch_size, -1),
+                w.view(batch_size, -1),
+                k.view(batch_size, -1),
+                v_in.view(batch_size, -1),
+                a.view(batch_size, -1),
+                recurrent_state,
+                self.k_k,
+                self.k_a,
+                self.r_k,
+                g.view(batch_size, -1),
+                v_first=vf_in,
+                v_gate=None if v_gate is None else v_gate.view(batch_size, -1),
+                norm_weight=self.g_norm.weight,
+                norm_bias=self.g_norm.bias,
+                norm_eps=self.g_norm.eps,
+            )
+            if past_key_values is not None:
+                past_key_values.update(
+                    recurrent_state=recurrent_state if use_cache else None,
+                    conv_state=conv_state,
+                    layer_idx=self.layer_idx or 0,
+                    offset=seq_len,
+                )
+            o = self.o_proj(o.view(batch_size, 1, -1))
+            return o, None, past_key_values, v if first else cast(torch.Tensor, v_first)
+
+        w = _W_SCALE * w.sigmoid()
+        if v_gate is None:
             v_first = v
         else:
-            v = torch.lerp(v, v_first, self.v_lora(xv).sigmoid())
-        a = self.a_lora(xa).sigmoid()
-        g = self.g_lora(xg)
+            assert v_first is not None
+            v = torch.lerp(v, v_first, v_gate.sigmoid())
+        a = a.sigmoid()
 
         def _heads(t: torch.Tensor, d: int) -> torch.Tensor:
             return t.view(batch_size, seq_len, -1, d)
