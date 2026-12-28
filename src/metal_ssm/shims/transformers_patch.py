@@ -569,6 +569,88 @@ def _remote_rwkv_import_standins(module_path: Any) -> Any:
                     sys.modules[n] = prev
 
 
+def _make_mlstm_backend_forward(orig_forward: Any) -> Any:
+    """``forward`` of an xLSTM mLSTM backend module routed to ``ops.mlstm`` on MPS.
+
+    Serves ``xLSTMBackend`` of ``transformers`` and ``mLSTMBackend`` of ``mlstm_kernels``
+    (which ``transformers`` uses instead when the ``xlstm`` package is installed).  Both
+    take ``(q, k, v, igate, fgate, c_initial, n_initial, m_initial, return_last_states,
+    mode)`` with heads-first ``(B, NH, S, D)`` tensors and gates ``(B, NH, S)``; the state
+    is ``(c (B, NH, DK, DV), n (B, NH, DK), m (B, NH, 1))``.  One op covers what the module
+    splits into chunkwise, sequence and single-step kernels.
+    """
+    params = list(inspect.signature(orig_forward).parameters)[1:]
+
+    @functools.wraps(orig_forward)
+    def _forward(self: Any, *args: Any, **kwargs: Any) -> Any:
+        given: dict[str, Any] = dict(zip(params, args, strict=False))
+        given.update(kwargs)
+        values: list[Any] = [given.get(name) for name in params]
+        if len(values) < 10 or len(given) > len(params):
+            return orig_forward(self, *args, **kwargs)
+        query, key, value, igate, fgate, c_init, n_init, m_init = values[:8]
+        return_last, mode = values[8], values[9]
+        cfg = self.config
+        mode = cfg.mode if mode is None else mode
+        if "inference" in mode:
+            want_states = True  # inference mode always returns the last states
+        elif mode == "train":
+            if return_last is None:
+                return_last = getattr(cfg, "return_last_states", False)
+            want_states = bool(return_last)
+        else:  # "train_with_padding" pads to whole chunks: keep the module's own behaviour
+            return orig_forward(self, *args, **kwargs)
+        if (
+            not all(_is_mps_tensor(t) for t in (query, key, value, igate, fgate))
+            or query.ndim != 4
+            or query.shape[2] == 0
+            # ``mlstm_kernels`` also has sigmoid-input-gate kernels: another recurrence
+            or "siging" in str(getattr(cfg, "chunkwise_kernel", ""))
+        ):
+            return orig_forward(self, *args, **kwargs)
+        import torch
+
+        ops = importlib.import_module("metal_ssm.ops")
+        batch, heads, _seq_len, k_dim = query.shape
+        v_dim = value.shape[-1]
+        state = None
+        if c_init is not None or n_init is not None or m_init is not None:
+            f32, dev = torch.float32, query.device
+            state = (
+                c_init
+                if c_init is not None
+                else torch.zeros((batch, heads, k_dim, v_dim), dtype=f32, device=dev),
+                n_init
+                if n_init is not None
+                else torch.zeros((batch, heads, k_dim), dtype=f32, device=dev),
+                m_init.reshape(batch, heads)
+                if m_init is not None
+                else torch.zeros((batch, heads), dtype=f32, device=dev),
+            )
+        res = ops.mlstm(
+            query.transpose(1, 2),
+            key.to(query.dtype).transpose(1, 2),
+            value.to(query.dtype).transpose(1, 2),
+            igate.transpose(1, 2),
+            fgate.transpose(1, 2),
+            eps=float(getattr(cfg, "eps", 1e-6)),
+            initial_state=state,
+            return_final_state=want_states,
+        )
+        if not want_states:
+            return res.transpose(1, 2)
+        h, (c_fin, n_fin, m_fin) = res
+        return h.transpose(1, 2), (c_fin, n_fin, m_fin[..., None])
+
+    return _forward
+
+
+# Modules whose recurrence is a method of a backend class: (module, class name, wrapper).
+_TARGET_CLASS_FORWARDS: tuple[tuple[str, str, Any], ...] = (
+    ("transformers.models.xlstm.modeling_xlstm", "xLSTMBackend", _make_mlstm_backend_forward),
+    ("mlstm_kernels.torch.backend_module", "mLSTMBackend", _make_mlstm_backend_forward),
+)
+
 # Modules whose recurrence is a module-level function: (module, function name, wrapper).
 _TARGET_MODULE_FUNCTIONS: tuple[tuple[str, str, Any], ...] = (
     ("transformers.models.rwkv.modeling_rwkv", "rwkv_linear_attention", _make_rwkv4_attention),
@@ -824,6 +906,18 @@ class TransformersPatchContext:
             if orig_fn is not None:
                 self._set_mod_attr(mod, fn_name, make(orig_fn))
 
+        for mod_path, cls_name, make in _TARGET_CLASS_FORWARDS:
+            try:
+                mod = importlib.import_module(mod_path)
+            except ImportError:
+                continue
+            backend_cls = getattr(mod, cls_name, None)
+            if backend_cls is None or not hasattr(backend_cls, "forward"):
+                continue
+            orig_fwd = backend_cls.forward
+            self._saved_class_forwards.append((backend_cls, orig_fwd))
+            backend_cls.forward = make(orig_fwd)
+
         self._active = True
         self._hook_remote_code()
         _ACTIVE_PATCHES.append(self)
@@ -862,11 +956,13 @@ class TransformersPatchContext:
 
 
 def patch_transformers() -> TransformersPatchContext:
-    """Patch HuggingFace ``transformers`` RWKV, Mamba models and Qwen3-Next to use the Metal kernels on MPS.
+    """Patch HuggingFace ``transformers`` RWKV, Mamba, Qwen3-Next and xLSTM models to use the
+    Metal kernels on MPS.
 
     Covers RWKV-4, the Hub RWKV-5 (Eagle and World) / RWKV-6 remote-code models (``trust_remote_code``,
     whether loaded before or while the patch is active), the ``fla-hub`` RWKV-7 models
-    (their ``fla.models.rwkv7`` import resolves to ``metal_ssm.models.rwkv7``), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid and Qwen3-Next.
+    (their ``fla.models.rwkv7`` import resolves to ``metal_ssm.models.rwkv7``), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid, Qwen3-Next and
+    xLSTM (the mLSTM backend of ``transformers`` and of the ``xlstm`` package).
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
     classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
     since that model binds its kernels when the layer is constructed.  Falcon-Mamba training

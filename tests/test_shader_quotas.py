@@ -546,6 +546,44 @@ def _ssm_and_deltanet_permutations() -> list[tuple[SpecializationKey, str, str, 
                             (key, "rwkv4.metal", f"rwkv4_{pass_kind}", HARD_THREADGROUP_LIMIT_BYTES)
                         )
 
+    if _shader_exists("mlstm.metal"):
+        for framework in ("mlx", "torch"):
+            for tier in ("TIER_M1", "TIER_M2_M4", "TIER_M5"):
+                for pass_kind in ("scan_fwd", "scan_bwd"):
+                    key = SpecializationKey(
+                        framework=framework,  # type: ignore[arg-type]
+                        op_name="mlstm",
+                        pass_kind=pass_kind,
+                        effective_tier=tier,
+                        io_dtype="fp32",
+                    )
+                    items.append(
+                        (key, "mlstm.metal", f"mlstm_{pass_kind}", HARD_THREADGROUP_LIMIT_BYTES)
+                    )
+
+    if _shader_exists("slstm.metal"):
+        for framework in ("mlx", "torch"):
+            for tier in ("TIER_M1", "TIER_M2_M4", "TIER_M5"):
+                for io_dtype in ("fp16", "bf16", "fp32"):
+                    for head_dim in (1, 64, 1024):
+                        for pass_kind in ("fwd", "bwd"):
+                            key = SpecializationKey(
+                                framework=framework,  # type: ignore[arg-type]
+                                op_name="slstm",
+                                pass_kind=pass_kind,
+                                effective_tier=tier,
+                                io_dtype=io_dtype,  # type: ignore[arg-type]
+                                head_dim=head_dim,
+                            )
+                            items.append(
+                                (
+                                    key,
+                                    "slstm.metal",
+                                    f"slstm_{pass_kind}",
+                                    HARD_THREADGROUP_LIMIT_BYTES,
+                                )
+                            )
+
     if _shader_exists("selective_scan.metal"):
         for framework in ("mlx", "torch"):
             for tier in ("TIER_M1", "TIER_M2_M4", "TIER_M5"):

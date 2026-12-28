@@ -1,6 +1,6 @@
 # metal-ssm
 
-Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, Mamba-2, Gated DeltaNet, RWKV-4 to RWKV-7 and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`).
+Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, Mamba-2, Gated DeltaNet, RWKV-4 to RWKV-7, xLSTM (mLSTM and sLSTM) and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`).
 
 - **Training and inference:** forward, backward, and single-token decode steps.
 - **Variable-length batches:** packed sequences via `cu_seqlens`, with per-sequence initial and final states.
@@ -76,7 +76,7 @@ mx.eval(y)
 
 ## Hugging Face models
 
-`patch_transformers()` routes the RWKV, Mamba, Mamba-2 and Gated DeltaNet layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code:
+`patch_transformers()` routes the RWKV, Mamba, Mamba-2, Gated DeltaNet and xLSTM layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code:
 
 ```python
 import torch
@@ -110,6 +110,7 @@ print(tokenizer.decode(out[0]))
 | `GraniteMoeHybrid` | Granite 4.0 hybrid (H) | conv, SSD scan, decode step |
 | `NemotronH` | Nemotron-H | conv, SSD scan, decode step (not tested) |
 | `Qwen3Next` | Qwen3-Next | conv, Gated DeltaNet, decode step |
+| `xLSTM` | xLSTM-7B (`NX-AI/xLSTM-7b`) | mLSTM recurrence, decode step |
 
 Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path, using small random-weight configs (`tests/test_transformers_models.py`, `transformers` 4.57). For Falcon-Mamba training, the patch follows the model's own forward, which RMS-normalizes `time_step` before `dt_proj`. The upstream fused CUDA training kernel normalizes `delta` after `dt_proj` instead, so a patched training step matches the model's PyTorch path but not a CUDA one.
 
@@ -137,6 +138,8 @@ with metal_ssm.patch_transformers():
 
 The recurrence runs on `ops.rwkv7` on `mps` (the fp32 reference elsewhere) for prefill, cached decoding (`generate`, a per-layer cache with the two token-shift states and the fp32 wkv state), packed sequences (`cu_seqlens`), left padding and training. `fla`'s fused Triton helpers are plain PyTorch here, and its fused cross-entropy is the unfused one (the `use_l2warp` gradient term is kept). Hybrid configs with attention layers (`config.attn`) are not supported. The tests (`tests/test_rwkv7_model.py`) compare the forward with an independent per-token implementation of the official RWKV-7 recurrence, decoding and packing with full forwards, Metal gradients with the reference ops, and load the pinned `fla-hub/rwkv7-0.1B-g1` modeling file and config (no weights); they don't compare against `fla` itself or a real checkpoint.
 
+For xLSTM, the patch replaces the forward of the mLSTM backend: the one built into `transformers`, and the one of the `xlstm` package (`mlstm_kernels`) that `transformers` prefers when it is installed. It applies to the `native` kernels (the default configuration) on `mps`, and leaves `train_with_padding` and the `siging` kernels alone. The result is the exact recurrence, whatever `chunk_size` says. In `transformers` 4.57 the built-in backend fails on sequences of `chunk_size` (64 by default) or more tokens with `TypeError: 'Tensor' object is not callable`, on CPU as well as on `mps`; the patched model runs them. The tests cover a small random-weight model, not the xLSTM-7B checkpoint.
+
 `install_import_shims()` alone registers drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules for other code that imports those packages.
 
 ## Operators
@@ -151,6 +154,8 @@ The recurrence runs on `ops.rwkv7` on `mps` (the fp32 reference elsewhere) for p
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |
 | `selective_scan`, `selective_scan_step` | Mamba-1 selective scan (S6), `d_state <= 16` | yes | `selective_scan_step` | — |
 | `rwkv6`, `rwkv5` | RWKV-6 / RWKV-5 linear attention with bonus (runs on the `rwkv7` kernels) | yes | — | yes |
+| `mlstm` | xLSTM mLSTM (matrix memory with exponential gating) | yes | single-token calls | — |
+| `slstm` | xLSTM sLSTM (scalar memory with recurrent memory mixing), `D <= 1024` | yes | single-token calls | — |
 | `mamba2_quant_step`, `gated_deltanet_quant_step` | Decode step fused with a group-64 `uint4` GEMV (opt-in) | — | yes | — |
 
 ### `causal_conv1d` / `causal_conv1d_update`
@@ -234,6 +239,50 @@ There is no separate kernel. RWKV-6 is RWKV-7 with `a = b = 0` on `w, k, v` shif
 y, final_state = ops.rwkv6(r, w, k, v, u, scale=1.0, return_final_state=True)
 ```
 
+### `mlstm`
+
+The mLSTM of [xLSTM](https://arxiv.org/abs/2405.04517): a matrix memory `C` with a normalizer `n`, exponential input gate and the log-space stabilizer `m`:
+
+```text
+m_t = max(logsigmoid(f_t) + m_{t-1}, i_t)
+f'  = exp(logsigmoid(f_t) + m_{t-1} - m_t),    i' = exp(i_t - m_t)
+C_t = f' C_{t-1} + i' k_t v_t^T,    n_t = f' n_{t-1} + i' k_t
+h_t = q~^T C_t / (max(|q~ . n_t|, exp(-m_t)) + eps),    q~ = q_t / sqrt(K)
+```
+
+`q, k` have shape `(B, T, H, K)`, `v` has shape `(B, T, H, V)`, and `igate`, `fgate` are the `(B, T, H)` gate pre-activations. The state is `(C (B, H, K, V), n (B, H, K), m (B, H))` in the stabilized form of `mlstm_kernels` and `transformers` (the true memory times `exp(-m)`), so states can be passed between the two. Supports `initial_state` and `return_final_state` (fp32); gradients flow to every input, including the initial state. Any K and V.
+
+```python
+h, (C, n, m) = ops.mlstm(q, k, v, igate, fgate, return_final_state=True)
+```
+
+A Metal kernel (`mlstm.metal`) scans `m` exactly in fp32, so gates far outside the fp32 `exp` range stay finite. With `m` known, the memory is a linear recurrence with a scalar decay, and it runs on one of two routes, chosen by the per-head state size `K * (V + 1)`:
+
+- **Small heads** (up to 2048 entries; up to 8192 on PyTorch without gradients): the `rwkv7` kernels with `a = b = 0`. An extra value column of ones carries `n`, and K is split into sub-heads of 128, 64 or 32 (zero-padded to a multiple of 32).
+- **Large heads:** 128-token chunks on the framework's batched matmuls; only the states at chunk boundaries are formed. xLSTM-7B (8 heads, 256×512) runs here.
+
+A single token (decoding) is computed directly. Disabling `rwkv7` sends `mlstm` to the reference too.
+
+### `slstm`
+
+The sLSTM of xLSTM: scalar memory cells with exponential gating, where each head's gates read the head's previous hidden state through a recurrent matrix `R` (memory mixing):
+
+```text
+raw_g = x_t[g] + bias[g] + R[g] y_{t-1}                       g in (i, f, z, o)
+m_t   = max(raw_i, m_{t-1} + logsigmoid(raw_f))               (raw_i while n_{t-1} == 0)
+i'    = exp(raw_i - m_t),    f' = exp(m_{t-1} + logsigmoid(raw_f) - m_t)
+c_t   = f' c_{t-1} + i' tanh(raw_z),    n_t = f' n_{t-1} + i'
+y_t   = sigmoid(raw_o) c_t / n_t
+```
+
+`x` has shape `(B, T, 4, H, D)` (gate pre-activations from the layer's input projections), `r` is `(4, H, D, D)` indexed `[gate, head, out, in]`, `bias` is `(4, H, D)`, and the output is `(B, T, H, D)`. The state is fp32 `(B, 4, H, D)` with rows `(y, c, n, m)`. This is the recurrence of the official `xlstm` package's sLSTM cell, which uses the sigmoid forget gate; the paper's exponential forget gate is not offered. Supports `initial_state` and `return_final_state`; gradients flow to `x`, `r` and `bias`, not into the initial state. Metal kernels (`slstm.metal`) cover `D <= 1024`; larger heads fall back to the reference.
+
+```python
+y, final_state = ops.slstm(x, r, bias, return_final_state=True)
+```
+
+The recurrence is nonlinear in the state, so it cannot be chunked: one threadgroup runs one `(batch, head)` pair token by token, with one thread per hidden unit computing its row of `R y`. The forward saves the state every 32 tokens; the backward replays each segment from its checkpoint.
+
 ## Performance
 
 Unless noted: Apple M5, bf16 inputs, one sequence, forward+backward timed as a training step (`value_and_grad` on MLX). "Peak" is peak GPU memory during the step.
@@ -312,6 +361,28 @@ bf16, forward / forward+backward. The last column is the per-token PyTorch loop 
 | 8, 1K, 4096 | 1.2 / 6.6 ms | 5.3 / 26 ms | 115 / 191 ms |
 | 1, 4K, 4096 | 2.2 / 12 ms | 6.2 / 21 ms | — |
 
+### xLSTM (M1 Pro, fp32)
+
+mLSTM at the xLSTM-7B head size (8 heads, 256×512), forward / forward+backward. "Chunkwise PyTorch" is the `chunkwise--native_autograd` kernel of the `xlstm` package (`mlstm_kernels` 2.0.6) on `mps`, timed through the patched and unpatched backend module:
+
+| Batch, tokens | `mlstm` (PyTorch) | Chunkwise PyTorch |
+| :--- | ---: | ---: |
+| 1, 512 | 9.4 ms / — | 10 ms / — |
+| 1, 2K | 20 ms / — | 32 ms / — |
+| 4, 1K | 36 ms / — | 46 ms / — |
+| 2, 256 | — / 17 ms | — / 23 ms |
+| 2, 1K | — / 65 ms | — / 114 ms |
+
+At this size both sides are batched matmuls, and the gain comes from forming fewer intermediates. Small heads run on the Metal kernels: 16 heads of 32×32 at 2K tokens take 6.4 ms forward on the kernels and 10.7 ms on the matmul route (PyTorch); a decode step costs about the same as the unpatched one (2.5 ms per backend call at the 7B head size).
+
+sLSTM, 4 heads, forward / forward+backward:
+
+| Batch, tokens, `D` | PyTorch | MLX | PyTorch loop |
+| :--- | ---: | ---: | ---: |
+| 8, 1K, 64 | 8.3 / 27 ms | 6.5 / 21 ms | 286 / 1752 ms |
+| 8, 1K, 256 | 57 / 254 ms | 51 / 225 ms | 810 ms / out of memory |
+| 1, 4K, 256 | 106 / 380 ms | 101 / 360 ms | — |
+
 ### Capping memory with `METAL_SSM_CHUNK_BLOCK_MB`
 
 The chunk-parallel `mamba2_ssd` and `gated_deltanet` paths keep the fp32 intermediates of the whole sequence alive by default. A cap processes the chunks in blocks instead, with the same results, trading speed for memory. M5, 32K tokens (Mamba-2: 32 heads, `head_dim` 64, `d_state` 128; DeltaNet: 16 value heads, K = V = 128; varlen: 16 sequences):
@@ -359,7 +430,7 @@ with metal_ssm.override_config(fp32_matmul_precision="high", chunk_block_mb=1024
 
 | Variable | Values | Effect |
 | :--- | :--- | :--- |
-| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv4`, `rwkv7`, `selective_scan` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
+| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv4`, `rwkv7`, `selective_scan`, `mlstm`, `slstm` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
 | `METAL_SSM_FORCE_TIER` | `TIER_M1` (`M1`), `TIER_M2_M4` (`M2_M4`), `TIER_M5` (`M5`) | Use an equal or lower hardware tier; raises `UnsupportedConfigurationError` above the host GPU. |
 | `METAL_SSM_FP32_MATMUL_PRECISION` | `highest` (default), `high` | MLX, fp32 inputs on GPUs with TF32 (M5): `highest` keeps full fp32 accuracy (3×TF32 matmuls, full-fp32 tensor ops); `high` uses one TF32 pass (~1e-3 relative error, faster). bf16 / fp16 inputs always use TF32. The reference fallback honors it too. |
 | `METAL_SSM_CHUNK_BLOCK_MB` | unset / `0` (default), MiB | MLX: cap the fp32 intermediates of the chunk-parallel `mamba2_ssd` and `gated_deltanet` paths (see [the table above](https://github.com/karpev98/metal-ssm#capping-memory-with-metal_ssm_chunk_block_mb)). |

@@ -5394,6 +5394,599 @@ def torch_rwkv4(
     return (y, final_state) if return_final_state else y
 
 
+# =============================================================================
+# xLSTM mLSTM (stabilizer scan kernel + the RWKV-7 kernels)
+# =============================================================================
+
+_MLSTM_SCAN_THREADS = 256
+
+
+def _mlstm_subheads(k_dim: int) -> tuple[int, int]:
+    """``(padded K, sub-head K)``: K zero-padded to a multiple of 32, split for the RWKV-7 kernels."""
+    k_pad = _ceil_div(k_dim, 32) * 32
+    for k_sub in (128, 64, 32):
+        if k_pad % k_sub == 0:
+            return k_pad, k_sub
+    raise AssertionError("unreachable")
+
+
+def _torch_mlstm_scan_lib(pass_kind: str) -> Any:
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier("torch", cfg)
+    lib, cache_hit = _get_torch_shader(
+        "mlstm",
+        f"scan_{pass_kind}",
+        "mlstm.metal",
+        f"mlstm_scan_{pass_kind}",
+        effective_tier=effective_tier,
+        io_dtype="fp32",
+    )
+    record_dispatch(
+        op_name="mlstm",
+        pass_kind=pass_kind,
+        framework="torch",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="metal",
+        cache_hit=cache_hit,
+    )
+    return lib
+
+
+def _mlstm_scan_grid(heads: int, batch: int) -> dict[str, tuple[int, int, int]]:
+    return {
+        "threads": (heads, batch, 1),
+        "group_size": (min(_MLSTM_SCAN_THREADS, heads), 1, 1),
+    }
+
+
+def _mlstm_scan_impl(lf: torch.Tensor, ig: torch.Tensor, m0: torch.Tensor | None) -> torch.Tensor:
+    """``m_t = max(lf_t + m_{t-1}, ig_t)`` over fp32 ``(B, T, H)``; ``m0`` is ``(B, H)``."""
+    batch, seq_len, heads = (int(s) for s in lf.shape)
+    m = torch.empty((batch, seq_len, heads), dtype=torch.float32, device=lf.device)
+    if batch * seq_len * heads > 0:
+        params = _make_params_tensor(
+            [batch, seq_len, heads, 1 if m0 is not None else 0], device=lf.device
+        )
+        _torch_mlstm_scan_lib("fwd").mlstm_scan_fwd(
+            lf.contiguous(),
+            ig.contiguous(),
+            _f32_or_dummy(m0, lf.device),
+            params,
+            m,
+            **_mlstm_scan_grid(heads, batch),
+        )
+    return m
+
+
+def _mlstm_scan_fake(lf: torch.Tensor, ig: torch.Tensor, m0: torch.Tensor | None) -> torch.Tensor:
+    del ig, m0
+    return torch.empty_like(lf)
+
+
+_mlstm_scan_op: Any = torch.library.custom_op("metal_ssm::_mlstm_scan", mutates_args=())(
+    _mlstm_scan_impl
+)
+_mlstm_scan_op.register_fake(_mlstm_scan_fake)
+
+
+def _mlstm_scan_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    lf, ig, m0 = inputs
+    ctx.save_for_backward(lf, ig, m0, output)
+
+
+def _mlstm_scan_autograd_bwd_impl(
+    ctx: Any, grad_m: torch.Tensor | None
+) -> tuple[torch.Tensor | None, ...]:
+    lf, ig, m0, m = ctx.saved_tensors
+    if grad_m is None:
+        return None, None, None
+    batch, seq_len, heads = (int(s) for s in lf.shape)
+    f32 = torch.float32
+    dlf = torch.zeros((batch, seq_len, heads), dtype=f32, device=lf.device)
+    dig = torch.zeros_like(dlf)
+    dm0 = torch.zeros((batch, heads), dtype=f32, device=lf.device)
+    if batch * seq_len * heads > 0:
+        params = _make_params_tensor(
+            [batch, seq_len, heads, 1 if m0 is not None else 0], device=lf.device
+        )
+        _torch_mlstm_scan_lib("bwd").mlstm_scan_bwd(
+            lf.contiguous(),
+            ig.contiguous(),
+            _f32_or_dummy(m0, lf.device),
+            m.contiguous(),
+            grad_m.to(f32).contiguous(),
+            params,
+            dlf,
+            dig,
+            dm0,
+            **_mlstm_scan_grid(heads, batch),
+        )
+    else:
+        dm0 = grad_m.to(f32).sum(1) if seq_len > 0 else dm0
+    return dlf, dig, (dm0 if m0 is not None else None)
+
+
+def _mlstm_scan_autograd_bwd(
+    ctx: Any, grad_m: torch.Tensor | None
+) -> tuple[torch.Tensor | None, ...]:
+    with _trace_cpp_autograd_thread():
+        return _mlstm_scan_autograd_bwd_impl(ctx, grad_m)
+
+
+_mlstm_scan_op.register_autograd(_mlstm_scan_autograd_bwd, setup_context=_mlstm_scan_setup_ctx)
+
+
+# Chunk length of the chunk-parallel path, and the largest per-head state ``K * (V + 1)``
+# that still goes to the sequential RWKV-7 kernels (measured on an M1 Pro: those win for
+# small heads, the matmul path for large ones and, by a wider margin, in the backward).
+_MLSTM_CHUNK = 128
+_MLSTM_KERNEL_MAX_STATE = 8192
+_MLSTM_KERNEL_MAX_STATE_GRAD = 2048
+
+
+def _mlstm_record(pass_kind: str, execution_path: str) -> None:
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier("torch", cfg)
+    record_dispatch(
+        op_name="mlstm",
+        pass_kind=pass_kind,
+        framework="torch",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path=execution_path,
+        cache_hit=False,
+    )
+
+
+def _torch_mlstm_step(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v_aug: torch.Tensor,
+    i32: torch.Tensor,
+    lf: torch.Tensor,
+    state: torch.Tensor | None,
+    m0: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """One token (decoding): the recurrence itself.  Returns ``(y, state, m)`` like the
+    sequence paths, with ``y`` ``(B, 1, H, V + 1)`` and ``m`` ``(B, 1, H)``."""
+    lf_m = lf[:, 0] + m0 if m0 is not None else lf[:, 0]
+    m = torch.maximum(lf_m, i32[:, 0])
+    new = (torch.exp(i32[:, 0] - m)[..., None] * k[:, 0])[..., None] * v_aug[:, 0, :, None, :]
+    if state is not None:
+        new = new + torch.exp(lf_m - m)[..., None, None] * state
+    y = (q[:, 0, :, None, :] @ new) * int(q.shape[-1]) ** -0.5
+    return y.transpose(1, 2), new, m[:, None]
+
+
+def _torch_mlstm_kernels(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v_aug: torch.Tensor,
+    i32: torch.Tensor,
+    lf: torch.Tensor,
+    m: torch.Tensor,
+    state: torch.Tensor | None,
+    m0: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The matrix memory on the RWKV-7 kernels (fp32): decay ``lf_t + m_{t-1} - m_t``, keys
+    ``e^{i_t - m_t} k_t``.  ``m`` enters as a constant: the memory only depends on it
+    through the overall factor ``e^{-m_t}``, whose gradient ``corr`` adds back exactly.
+    """
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_cols = int(v_aug.shape[-1])
+    m_sg = m.detach()
+    m_first = m0[:, None] if m0 is not None else torch.zeros_like(m_sg[:, :1])
+    w = lf + torch.cat([m_first, m_sg[:, :-1]], dim=1) - m_sg
+    gain = torch.exp(i32 - m_sg)
+
+    k_pad, k_sub = _mlstm_subheads(k_dim)
+    subs = k_pad // k_sub
+    sub_shape = (batch, seq_len, heads * subs, k_sub)
+
+    def _split(t: torch.Tensor) -> torch.Tensor:
+        if k_pad != k_dim:
+            t = F.pad(t, (0, k_pad - k_dim))
+        return t.reshape(sub_shape)
+
+    w_s = w[..., None, None].expand(batch, seq_len, heads, subs, k_sub).reshape(sub_shape)
+    v_s = (
+        v_aug[:, :, :, None]
+        .expand(batch, seq_len, heads, subs, v_cols)
+        .reshape(batch, seq_len, heads * subs, v_cols)
+    )
+    zeros = torch.zeros(sub_shape, dtype=torch.float32, device=q.device)
+    if state is not None:
+        if k_pad != k_dim:
+            state = F.pad(state, (0, 0, 0, k_pad - k_dim))
+        state = state.reshape(batch, heads * subs, k_sub, v_cols)
+    y_s, fin_s = torch_rwkv7(
+        _split(q),
+        w_s,
+        _split(k * gain[..., None]),
+        v_s,
+        zeros,
+        zeros,
+        scale=k_dim**-0.5,
+        initial_state=state,
+        return_final_state=True,
+    )
+    corr = torch.exp(m_sg - m)  # == 1; restores d/dm of the e^{-m_t} factor of the memory
+    y = y_s.reshape(batch, seq_len, heads, subs, v_cols).sum(3) * corr[..., None]
+    fin = fin_s.reshape(batch, heads, k_pad, v_cols)[:, :, :k_dim]
+    return y, fin * corr[:, -1, :, None, None]
+
+
+def _torch_mlstm_chunked(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v_aug: torch.Tensor,
+    i32: torch.Tensor,
+    lf: torch.Tensor,
+    m: torch.Tensor,
+    state: torch.Tensor | None,
+    m0: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The matrix memory in chunks of ``_MLSTM_CHUNK`` tokens, on batched matmuls (fp32).
+
+    With ``w_t = lf_t + m_{t-1} - m_t`` and ``g_t = i_t - m_t`` (both ``<= 0`` by the
+    definition of ``m``, so nothing overflows), token ``t`` of a chunk sees the state
+    before the chunk with weight ``exp(sum_{r <= t} w_r)`` and token ``u <= t`` of the
+    chunk with ``D[t, u] = exp(sum_{u < r <= t} w_r + g_u)``.  Each range sum is
+    accumulated from its own start rather than taken as a difference of prefix sums,
+    which would cancel after a strong forget.  Only the chunk-boundary states are formed
+    (the last row of ``D`` weights a chunk's own tokens).
+    """
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_cols = int(v_aug.shape[-1])
+    f32, device = torch.float32, q.device
+    length = min(_MLSTM_CHUNK, seq_len)
+    n_chunks = _ceil_div(seq_len, length)
+    pad = n_chunks * length - seq_len
+
+    def _chunks(t: torch.Tensor, fill: float = 0.0) -> torch.Tensor:
+        """``(B, T, H, ...)`` -> ``(B, H, n_chunks, length, ...)``"""
+        if pad:
+            t = F.pad(t, (0, 0) * (t.ndim - 2) + (0, pad), value=fill)
+        t = t.reshape(batch, n_chunks, length, heads, *t.shape[3:])
+        return t.permute(0, 3, 1, 2, *range(4, t.ndim))
+
+    m_first = m0[:, None] if m0 is not None else torch.zeros_like(m[:, :1])
+    # Padding tokens: no decay (w = 0) and no input (g = -inf), so the state stays put.
+    w_c = _chunks(lf + torch.cat([m_first, m[:, :-1]], dim=1) - m)
+    g_c = _chunks(i32 - m, -1e30)
+    q_c, k_c, v_c = _chunks(q) * k_dim**-0.5, _chunks(k), _chunks(v_aug)
+    w_prev = torch.exp(torch.cumsum(w_c, dim=-1))
+    causal = torch.ones((length, length), dtype=torch.bool, device=device).tril()
+    below = causal.tril(-1).to(f32)
+    log_d = torch.cumsum(w_c[..., :, None] * below, dim=-2) + g_c[..., None, :]
+    d = torch.exp(log_d.masked_fill(~causal, -1e30))
+
+    local = (k_c * d[..., -1, :, None]).transpose(-1, -2) @ v_c
+    decay = w_prev[..., -1]
+    if state is None:
+        state = torch.zeros((batch, heads, k_dim, v_cols), dtype=f32, device=device)
+    before = []
+    for c in range(n_chunks):
+        before.append(state)
+        state = state * decay[:, :, c, None, None] + local[:, :, c]
+    y = (q_c @ torch.stack(before, dim=2)) * w_prev[..., None]
+    y = y + ((q_c @ k_c.transpose(-1, -2)) * d) @ v_c
+    y = y.permute(0, 2, 3, 1, 4).reshape(batch, n_chunks * length, heads, v_cols)
+    return (y[:, :seq_len] if pad else y), state
+
+
+def torch_mlstm(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    igate: torch.Tensor,
+    fgate: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    initial_state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Dispatch the xLSTM mLSTM recurrence on PyTorch MPS.
+
+    The stabilizer ``m`` is scanned by ``mlstm.metal`` (exact, sequential, fp32).  The
+    matrix memory, with one extra value column of ones that carries the normalizer ``n``,
+    then runs on the RWKV-7 kernels for small heads and on chunked batched matmuls for
+    large ones; a single token is computed directly.
+    """
+    for name, t in (("q", q), ("k", k), ("v", v), ("igate", igate), ("fgate", fgate)):
+        _ensure_mps_tensor(t, name)
+    f32 = torch.float32
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_dim = int(v.shape[-1])
+    device = q.device
+    c0 = n0 = m0 = None
+    if initial_state is not None:
+        c0, n0, m0 = (t.to(f32) for t in initial_state)
+
+    if seq_len == 0 or batch * heads == 0:
+        h = torch.zeros((batch, seq_len, heads, v_dim), dtype=v.dtype, device=device)
+        if not return_final_state:
+            return h
+        if c0 is None or n0 is None or m0 is None:
+            c0 = torch.zeros((batch, heads, k_dim, v_dim), dtype=f32, device=device)
+            n0 = torch.zeros((batch, heads, k_dim), dtype=f32, device=device)
+            m0 = torch.zeros((batch, heads), dtype=f32, device=device)
+        return h, (c0, n0, m0)
+
+    q32, k32, i32 = q.to(f32), k.to(f32), igate.to(f32)
+    lf = F.logsigmoid(fgate.to(f32))
+    v_aug = torch.cat(
+        [v.to(f32), torch.ones((batch, seq_len, heads, 1), dtype=f32, device=device)], dim=-1
+    )
+    state = torch.cat([c0, n0[..., None]], dim=-1) if c0 is not None and n0 is not None else None
+    if seq_len == 1:
+        _mlstm_record("step", "framework")
+        y, fin, m = _torch_mlstm_step(q32, k32, v_aug, i32, lf, state, m0)
+    else:
+        needs_grad = torch.is_grad_enabled() and any(
+            t is not None and t.requires_grad for t in (q, k, v, igate, fgate, c0, n0, m0)
+        )
+        limit = _MLSTM_KERNEL_MAX_STATE_GRAD if needs_grad else _MLSTM_KERNEL_MAX_STATE
+        m = cast(torch.Tensor, _mlstm_scan_op(lf, i32, m0))
+        if k_dim * (v_dim + 1) <= limit:
+            y, fin = _torch_mlstm_kernels(q32, k32, v_aug, i32, lf, m, state, m0)
+        else:
+            _mlstm_record("fwd", "hybrid_matmul")
+            y, fin = _torch_mlstm_chunked(q32, k32, v_aug, i32, lf, m, state, m0)
+    denom = torch.maximum(y[..., v_dim].abs(), torch.exp(-m)) + eps
+    h = (y[..., :v_dim] / denom[..., None]).to(v.dtype)
+    if get_config().check_faults:
+        _check_torch_finite((h,), "mlstm")
+    if not return_final_state:
+        return h
+    return h, (fin[..., :v_dim], fin[..., v_dim], m[:, -1])
+
+
+# =============================================================================
+# xLSTM sLSTM (one threadgroup per (batch, head), one thread per hidden unit)
+# =============================================================================
+
+_SLSTM_CHUNK = 32
+_SLSTM_SCR = 7
+_SLSTM_HAS_STATE = 1
+_SLSTM_SAVE_CKPT = 2
+_SLSTM_HAS_BIAS = 4
+
+
+def _torch_slstm_setup(x: torch.Tensor, pass_kind: str, head_dim: int) -> tuple[Any, bool]:
+    cfg = get_config()
+    io_dtype = _torch_dtype_to_io_name(x.dtype, "slstm")
+    requested_tier, effective_tier = resolve_tier("torch", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+    lib, cache_hit = _get_torch_shader(
+        "slstm",
+        pass_kind,
+        "slstm.metal",
+        f"slstm_{pass_kind}",
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+        head_dim=head_dim,
+    )
+    record_dispatch(
+        op_name="slstm",
+        pass_kind=pass_kind,
+        framework="torch",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="metal",
+        cache_hit=cache_hit,
+    )
+    return lib, bitcast_bf16
+
+
+def _slstm_grid(heads: int, head_dim: int, batch: int) -> dict[str, tuple[int, int, int]]:
+    return {"threads": (head_dim * heads, batch, 1), "group_size": (head_dim, 1, 1)}
+
+
+def _slstm_flags(initial_state: Any | None, bias: Any | None, save_ckpt: bool) -> int:
+    return (
+        (_SLSTM_HAS_STATE if initial_state is not None else 0)
+        | (_SLSTM_SAVE_CKPT if save_ckpt else 0)
+        | (_SLSTM_HAS_BIAS if bias is not None else 0)
+    )
+
+
+def _run_torch_slstm_fwd(
+    x: torch.Tensor,
+    r: torch.Tensor,
+    bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    *,
+    save_ckpt: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, seq_len, _gates, heads, head_dim = (int(s) for s in x.shape)
+    device = x.device
+    f32 = torch.float32
+    n_chunks = max(1, _ceil_div(seq_len, _SLSTM_CHUNK))
+    lib, bitcast_bf16 = _torch_slstm_setup(x, "fwd", head_dim)
+    y_k = _alloc_kernel_io(
+        (batch, seq_len, heads, head_dim),
+        orig_dtype=x.dtype,
+        bitcast_bf16=bitcast_bf16,
+        device=device,
+    )
+    final_state = torch.empty((batch, 4, heads, head_dim), dtype=f32, device=device)
+    ckpt = (
+        torch.empty((batch, n_chunks, 4, heads, head_dim), dtype=f32, device=device)
+        if save_ckpt
+        else torch.empty((1,), dtype=f32, device=device)
+    )
+    params = _make_params_tensor(
+        [batch, seq_len, heads, _slstm_flags(initial_state, bias, save_ckpt), n_chunks],
+        device=device,
+    )
+    if batch * heads > 0:
+        lib.slstm_fwd(
+            _to_kernel_io(x, bitcast_bf16=bitcast_bf16, force_contiguous=True),
+            r.to(f32).permute(1, 2, 3, 0).contiguous(),
+            _f32_or_dummy(bias, device),
+            _f32_or_dummy(initial_state, device),
+            params,
+            y_k,
+            final_state,
+            ckpt,
+            **_slstm_grid(heads, head_dim, batch),
+        )
+    y = _from_kernel_io(y_k, orig_dtype=x.dtype, bitcast_bf16=bitcast_bf16)
+    return y, final_state, ckpt
+
+
+def _run_torch_slstm_bwd(
+    x: torch.Tensor,
+    r: torch.Tensor,
+    bias: torch.Tensor | None,
+    dy: torch.Tensor,
+    ckpt: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns fp32 ``(dx, dr, dbias)``."""
+    batch, seq_len, _gates, heads, head_dim = (int(s) for s in x.shape)
+    device = x.device
+    f32 = torch.float32
+    delta = torch.zeros((batch, seq_len, 4, heads, head_dim), dtype=f32, device=device)
+    if batch * heads == 0 or seq_len == 0:
+        return delta, torch.zeros(r.shape, dtype=f32, device=device), delta.sum((0, 1))
+    n_chunks = _ceil_div(seq_len, _SLSTM_CHUNK)
+    lib, bitcast_bf16 = _torch_slstm_setup(x, "bwd", head_dim)
+    x_io, dy_io = (
+        _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        for t in (x, dy.to(x.dtype))
+    )
+    r32 = r.to(f32)
+    hprev = torch.empty((batch, seq_len, heads, head_dim), dtype=f32, device=device)
+    scratch = torch.empty(
+        (batch * heads * _SLSTM_CHUNK * head_dim * _SLSTM_SCR,), dtype=f32, device=device
+    )
+    params = _make_params_tensor(
+        [batch, seq_len, heads, _slstm_flags(None, bias, False), n_chunks], device=device
+    )
+    lib.slstm_bwd(
+        x_io,
+        dy_io,
+        r32.permute(1, 2, 3, 0).contiguous(),
+        r32.permute(1, 3, 2, 0).contiguous(),
+        _f32_or_dummy(bias, device),
+        ckpt,
+        params,
+        delta,
+        hprev,
+        scratch,
+        **_slstm_grid(heads, head_dim, batch),
+    )
+    # dR[g, h, j, l] = sum_{b, t} delta[b, t, g, h, j] * y_{t-1}[b, t, h, l]
+    d_rows = delta.permute(3, 2, 4, 0, 1).reshape(heads, 4 * head_dim, batch * seq_len)
+    h_cols = hprev.permute(2, 0, 1, 3).reshape(heads, batch * seq_len, head_dim)
+    dr = torch.bmm(d_rows, h_cols).reshape(heads, 4, head_dim, head_dim).permute(1, 0, 2, 3)
+    return delta, dr, delta.sum((0, 1))
+
+
+def _slstm_fwd_impl(
+    x: torch.Tensor,
+    r: torch.Tensor,
+    bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    save_ckpt: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _run_torch_slstm_fwd(x, r, bias, initial_state, save_ckpt=save_ckpt)
+
+
+def _slstm_fwd_fake(
+    x: torch.Tensor,
+    r: torch.Tensor,
+    bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    save_ckpt: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del r, bias, initial_state
+    batch, seq_len, _gates, heads, head_dim = (int(s) for s in x.shape)
+    n_chunks = max(1, _ceil_div(seq_len, _SLSTM_CHUNK))
+    ckpt_shape = (batch, n_chunks, 4, heads, head_dim) if save_ckpt else (1,)
+    return (
+        torch.empty((batch, seq_len, heads, head_dim), dtype=x.dtype, device=x.device),
+        torch.empty((batch, 4, heads, head_dim), dtype=torch.float32, device=x.device),
+        torch.empty(ckpt_shape, dtype=torch.float32, device=x.device),
+    )
+
+
+_slstm_fwd_op: Any = torch.library.custom_op("metal_ssm::_slstm_fwd", mutates_args=())(
+    _slstm_fwd_impl
+)
+_slstm_fwd_op.register_fake(_slstm_fwd_fake)
+
+
+def _slstm_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    x, r, bias, initial_state, save_ckpt = inputs
+    ctx.save_for_backward(x, r, bias, initial_state, output[2])
+    ctx.has_ckpt = bool(save_ckpt)
+
+
+def _slstm_autograd_bwd_impl(
+    ctx: Any,
+    grad_y: torch.Tensor | None,
+    grad_final: torch.Tensor | None,
+    grad_ckpt: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, ...]:
+    del grad_final, grad_ckpt
+    x, r, bias, initial_state, ckpt = ctx.saved_tensors
+    if grad_y is None:
+        grad_y = torch.zeros(
+            (x.shape[0], x.shape[1], x.shape[3], x.shape[4]), dtype=x.dtype, device=x.device
+        )
+    if not ctx.has_ckpt:
+        _y, _fin, ckpt = _run_torch_slstm_fwd(x, r, bias, initial_state, save_ckpt=True)
+    dx, dr, dbias = _run_torch_slstm_bwd(x, r, bias, grad_y, ckpt)
+    return (
+        dx.to(x.dtype),
+        dr.to(r.dtype),
+        dbias.to(bias.dtype) if bias is not None else None,
+        None,
+        None,
+    )
+
+
+def _slstm_autograd_bwd(
+    ctx: Any,
+    grad_y: torch.Tensor | None,
+    grad_final: torch.Tensor | None,
+    grad_ckpt: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, ...]:
+    with _trace_cpp_autograd_thread():
+        return _slstm_autograd_bwd_impl(ctx, grad_y, grad_final, grad_ckpt)
+
+
+_slstm_fwd_op.register_autograd(_slstm_autograd_bwd, setup_context=_slstm_setup_ctx)
+
+
+def torch_slstm(
+    x: torch.Tensor,
+    r: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    initial_state: torch.Tensor | None = None,
+    return_final_state: bool = False,
+) -> Any:
+    """Dispatch the xLSTM sLSTM recurrence on PyTorch MPS."""
+    for name, t in (("x", x), ("r", r), ("bias", bias), ("initial_state", initial_state)):
+        if t is not None:
+            _ensure_mps_tensor(t, name)
+    save_ckpt = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (x, r, bias)
+    )
+    state = initial_state.to(torch.float32).contiguous() if initial_state is not None else None
+    y, final_state, _ckpt = cast(
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        _slstm_fwd_op(x, r, bias, state, save_ckpt),
+    )
+    if get_config().check_faults:
+        _check_torch_finite((y, final_state), "slstm")
+    return (y, final_state) if return_final_state else y
+
+
 __all__ = [
     "torch_causal_conv1d",
     "torch_causal_conv1d_update",
@@ -5403,9 +5996,11 @@ __all__ = [
     "torch_mamba2_quant_step",
     "torch_mamba2_ssd",
     "torch_mamba2_step",
+    "torch_mlstm",
     "torch_rmsnorm_gated",
     "torch_rwkv4",
     "torch_rwkv7",
     "torch_selective_scan",
     "torch_selective_scan_step",
+    "torch_slstm",
 ]

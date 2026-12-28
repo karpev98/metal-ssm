@@ -62,6 +62,8 @@ _DEFAULT_SHADER_FILES: dict[str, str] = {
     "rwkv4": "rwkv4.metal",
     "rwkv7": "rwkv7.metal",
     "selective_scan": "selective_scan.metal",
+    "mlstm": "mlstm.metal",
+    "slstm": "slstm.metal",
 }
 
 _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
@@ -111,6 +113,10 @@ _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
     ("selective_scan", "fwd"): "selective_scan_fwd",
     ("selective_scan", "bwd"): "selective_scan_bwd",
     ("selective_scan", "step"): "selective_scan_step",
+    ("mlstm", "scan_fwd"): "mlstm_scan_fwd",
+    ("mlstm", "scan_bwd"): "mlstm_scan_bwd",
+    ("slstm", "fwd"): "slstm_fwd",
+    ("slstm", "bwd"): "slstm_bwd",
 }
 
 _LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"\s*$')

@@ -159,6 +159,21 @@ def _qwen3_next() -> Any:
     return transformers.Qwen3NextForCausalLM(cfg)
 
 
+def _xlstm(chunk_size: int = 256) -> Any:
+    # chunk_size above the test lengths: the unpatched reference then runs the
+    # token-by-token kernel (see test_xlstm_default_chunk_size).
+    cfg = transformers.xLSTMConfig(
+        vocab_size=512,
+        hidden_size=256,
+        embedding_dim=256,
+        num_hidden_layers=2,
+        num_blocks=2,
+        num_heads=4,
+        chunk_size=chunk_size,
+    )
+    return transformers.xLSTMForCausalLM(cfg)
+
+
 # name -> (builder, prefill ops, decode ops)
 # RWKV-4 decodes through the same op (one token), so its decode step has no "step" pass.
 _RWKV4_OPS: tuple[set[str], set[str]] = ({"rwkv4"}, set())
@@ -180,6 +195,8 @@ _MODELS: dict[str, tuple[Callable[[], Any], tuple[set[str], set[str]]]] = {
     "granitemoehybrid": (_granite_hybrid, _MAMBA2_OPS),
     "qwen3_next": (_qwen3_next, _DELTANET_OPS),
 }
+if hasattr(transformers, "xLSTMConfig"):
+    _MODELS["xlstm"] = (_xlstm, ({"mlstm"}, {"mlstm"}))
 
 
 @pytest.fixture(autouse=True)
@@ -269,6 +286,26 @@ def test_model_built_while_patched(name: str) -> None:
             logits = model(torch.randint(0, 512, (1, 64), device="mps")).logits
         assert prefill_ops <= _ops(decode=False)
     assert bool(torch.isfinite(logits).all())
+
+
+@pytest.mark.skipif(not hasattr(transformers, "xLSTMConfig"), reason="transformers without xLSTM")
+def test_xlstm_default_chunk_size() -> None:
+    """Sequences of at least ``chunk_size`` tokens (64 by default), which the unpatched
+    model splits into chunks: the patched model gives the token-by-token result."""
+    import torch
+
+    torch.manual_seed(0)
+    reference = _xlstm().to("mps").eval()
+    model = _xlstm(chunk_size=64).to("mps").eval()
+    model.load_state_dict(reference.state_dict())
+    ids = torch.randint(0, 512, (2, 200), device="mps")
+    with torch.no_grad():
+        ref = reference(ids).logits
+        with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+            metal_ssm.reset_dispatch_telemetry()
+            out = model(ids).logits
+            assert "mlstm" in _ops(decode=False)
+    assert _rel(out, ref) < 1e-4
 
 
 # Hub RWKV-5 / RWKV-6 models run remote code; pin the reviewed revisions. Only the Python

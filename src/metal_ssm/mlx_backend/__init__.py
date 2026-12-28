@@ -16,11 +16,13 @@ from metal_ssm.mlx_backend.dispatch import (
     mlx_mamba2_quant_step,
     mlx_mamba2_ssd,
     mlx_mamba2_step,
+    mlx_mlstm,
     mlx_rmsnorm_gated,
     mlx_rwkv4,
     mlx_rwkv7,
     mlx_selective_scan,
     mlx_selective_scan_step,
+    mlx_slstm,
 )
 
 __all__ = [
@@ -32,9 +34,11 @@ __all__ = [
     "mlx_mamba2_quant_step",
     "mlx_mamba2_ssd",
     "mlx_mamba2_step",
+    "mlx_mlstm",
     "mlx_rmsnorm_gated",
     "mlx_rwkv4",
     "mlx_rwkv7",
     "mlx_selective_scan",
     "mlx_selective_scan_step",
+    "mlx_slstm",
 ]

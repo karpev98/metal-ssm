@@ -16,11 +16,13 @@ from metal_ssm.torch_backend.dispatch import (
     torch_mamba2_quant_step,
     torch_mamba2_ssd,
     torch_mamba2_step,
+    torch_mlstm,
     torch_rmsnorm_gated,
     torch_rwkv4,
     torch_rwkv7,
     torch_selective_scan,
     torch_selective_scan_step,
+    torch_slstm,
 )
 
 __all__ = [
@@ -32,9 +34,11 @@ __all__ = [
     "torch_mamba2_quant_step",
     "torch_mamba2_ssd",
     "torch_mamba2_step",
+    "torch_mlstm",
     "torch_rmsnorm_gated",
     "torch_rwkv4",
     "torch_rwkv7",
     "torch_selective_scan",
     "torch_selective_scan_step",
+    "torch_slstm",
 ]
