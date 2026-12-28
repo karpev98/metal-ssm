@@ -72,6 +72,18 @@ def _rel(x: Any, ref: np.ndarray) -> float:
     return float(np.abs(xa - ref).max() / (np.abs(ref).max() + 1e-12))
 
 
+def _half_chunk_bwd_tol(dtype_name: str) -> float:
+    """Chunked vs recurrent backward tolerance for half-precision IO.
+
+    Both paths accumulate in fp32 and round once to the IO dtype, except on M5, where
+    the chunked path's tensor ops run in TF32 for half inputs (about 1e-3 relative).
+    """
+    tf32 = metal_ssm.get_device_info().detected_tier == "TIER_M5"
+    if dtype_name == "bfloat16":
+        return 1.5e-2 if tf32 else 6e-3
+    return 6e-3 if tf32 else 1.5e-3
+
+
 _CASES = [
     # (batch, seq_len, heads, K, V, cu_seqlens)
     (2, 100, 2, 64, 64, None),
@@ -285,8 +297,7 @@ class TestRWKV7MLX:
         g_chunk = mx.grad(_loss, argnums=argn)(*xs)
         mx.eval(g_chunk)
         assert calls
-        # Both paths accumulate in fp32 and round once to the IO dtype.
-        tol = 6e-3 if dtype_name == "bfloat16" else 1.5e-3
+        tol = _half_chunk_bwd_tol(dtype_name)
         for gc, gr in zip(g_chunk, g_rec, strict=True):
             assert gc.dtype == dt
             assert _rel(gc.astype(mx.float32), np.array(gr.astype(mx.float32))) < tol
@@ -522,8 +533,7 @@ class TestRWKV7Torch:
         assert not calls
         g_chunk = grads(True)
         assert calls
-        # Both paths accumulate in fp32 and round once to the IO dtype.
-        tol = 6e-3 if dtype_name == "bfloat16" else 1.5e-3
+        tol = _half_chunk_bwd_tol(dtype_name)
         for gc, gr in zip(g_chunk, g_rec, strict=True):
             assert _rel(gc, gr) < tol
 

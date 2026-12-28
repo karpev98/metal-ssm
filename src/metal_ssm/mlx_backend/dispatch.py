@@ -6211,14 +6211,18 @@ def _run_mlx_rwkv7_bwd(
 #   the chunked memory is an upper bound): 32 heads x 64: 163 vs 97 ms (4.7 vs 4.5 GB
 #   peak), 16 packed sequences 130 vs 102 ms; 16 heads x 128: 274 vs 137 ms (4.9 vs
 #   6.2 GB), 16 packed sequences 228 vs 140 ms.
-#   M1 Pro, 8K tokens: 32 heads x 64: 225 vs 165 ms (1.28 vs 1.07 GB peak); 16 heads x
-#   128: 510 vs 235 ms (1.38 vs 1.60 GB); fp32 32 x 64: 182 vs 166 ms (1.28 vs 1.48 GB).
-#   Short and batched inputs on M1 Pro are equal or faster too (64 tokens: 3.9 vs 3.8 ms;
-#   8 x 512: 113 vs 81 ms).
+#   M1 Pro, 8K tokens: 16 heads x 128: 390 vs 205 ms (1.38 vs 1.60 GB peak); 32 heads x
+#   64: 140 vs 160 ms (1.28 vs 1.07 GB); fp32 32 x 64: 134 vs 159 ms (1.28 vs 1.48 GB);
+#   32K tokens, 32 x 64: 0.56 vs 0.76 s (4.7 vs 3.8 GB); 64 tokens: 2.1 vs 3.2 ms;
+#   8 x 512: 73 vs 77 ms (0.90 vs 0.63 GB).
+# The M5 recurrent numbers predate the faster recurrent backward kernel (about 1.5x on
+# M1 Pro) and are not re-measured.  On M1 that speedup leaves the chunked backward about
+# 2x ahead for 128-wide heads only; for 64-wide heads it is now 5-25% slower and just
+# saves memory in half precision.
 # M2-M4 are unmeasured and stay on the recurrent backward.  If any chunk's summed decay
 # is below rwkv7_tc.MIN_LOG_DECAY, the chunk maps and gradients come from the recurrent
 # kernels run on every chunk instead; on M1 Pro that is slower than the recurrent
-# backward (4K tokens, 32 x 64: 147 vs 109 ms, 1.30 vs 0.66 GB), but RWKV-7's own decay
+# backward (4K tokens, 32 x 64: 106 vs 69 ms, 1.30 vs 0.66 GB), but RWKV-7's own decay
 # (above -0.61 per token) never reaches it.
 _MLX_RWKV7_CHUNK_BWD_TIERS: frozenset[str] = frozenset({"TIER_M1", "TIER_M5"})
 _MLX_RWKV7_CHUNKED = True

@@ -4949,9 +4949,10 @@ def _run_torch_rwkv7_bwd(
 # skips the recurrent backward's checkpoints.  If a chunk's summed log decay is below
 # rwkv7_tc.MIN_LOG_DECAY (1 / gamma would overflow fp32) the recurrent backward runs,
 # recomputing its checkpoints.  M1 Pro, 8K tokens, forward + backward, recurrent vs
-# chunked: bf16 32 heads x 64: 233 vs 174 ms (0.75 vs 0.65 GB live peak); bf16 16 heads x
-# 128: 551 vs 214 ms (0.91 vs 0.88 GB); fp32 32 x 64: 221 vs 175 ms (0.97 vs 1.08 GB);
-# 256 tokens: equal.  M2-M4 are unmeasured and stay on the recurrent backward.
+# chunked: bf16 16 heads x 128: 430 vs 207 ms (0.91 vs 0.88 GB live peak); bf16 32 heads x
+# 64: about equal at 155-170 ms (0.75 vs 0.65 GB); fp32 32 x 64: 159 vs 171 ms (0.97 vs
+# 1.08 GB).  So the chunked backward only pays off in time for 128-wide heads here.
+# M2-M4 are unmeasured and stay on the recurrent backward.
 _TORCH_RWKV7_CHUNKED = True
 _TORCH_RWKV7_CHUNK_BWD_TIERS: frozenset[str] = frozenset({"TIER_M1", "TIER_M5"})
 

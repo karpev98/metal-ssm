@@ -29,6 +29,10 @@
 //   RWKV7_BWD_SG_COLS columns (lane l owns rows l, l+32, ...), so the reductions over K
 //   (sa, dsa, dv) are simd_sums and the gradients for r/w/k/a/b are per-row
 //   sums over the threadgroup's columns, finished through threadgroup memory.
+//   Device accesses dominate the step time, so each lane touches as few values as it
+//   can: the per-column v / dy / dv go through one lane each (simd_broadcast shares
+//   them), the replayed state moves as float4 blocks, and the per-row sums are
+//   finished four rows at a time.
 //   Each checkpoint segment is replayed forward into `scratch` and then
 //   walked backward.  Persistent 1D grid of ntg threadgroups x (nsg * 32) walking the
 //   (Z, H, ceil(V/RWKV7_BWD_COLS)) groups; scratch holds one replay per threadgroup.
@@ -84,11 +88,15 @@ constant constexpr uint RWKV7_R = RWKV7_K / 32u;
 // Double-buffered gradient reduction (one barrier per step) when it fits in 32 KB.
 constant constexpr uint RWKV7_RED_BUFS = (RWKV7_K <= 64u) ? 2u : 1u;
 constant constexpr uint RWKV7_RED_SIZE = RWKV7_RED_BUFS * RWKV7_BWD_MAX_SG * 5u * RWKV7_K;
-// scratch per step and simdgroup: R*8 state values per lane + 1 lane-distributed sa
-constant constexpr uint RWKV7_SCR_SG = (RWKV7_R * RWKV7_BWD_SG_COLS + 1u) * 32u;
+// scratch per step and simdgroup: R * SG_COLS state values per lane (one contiguous
+// block per lane, moved as float4s) + 1 lane-distributed sa
+constant constexpr uint RWKV7_SCR_LANE = RWKV7_R * RWKV7_BWD_SG_COLS;
+constant constexpr uint RWKV7_SCR_SG = (RWKV7_SCR_LANE + 1u) * 32u;
 
 static_assert(RWKV7_K == 32 || RWKV7_K == 64 || RWKV7_K == 128,
               "rwkv7 kernels support K in {32, 64, 128}");
+static_assert(RWKV7_BWD_SG_COLS % 4u == 0u,
+              "rwkv7 backward: columns per simdgroup must be a multiple of 4");
 static_assert(RWKV7_FWD_LPC >= 4 && RWKV7_FWD_LPC <= 32 && (RWKV7_FWD_LPC & (RWKV7_FWD_LPC - 1)) == 0
               && RWKV7_FWD_LPC <= RWKV7_K && RWKV7_FWD_THREADS <= 1024,
               "rwkv7 forward: lanes per column must be a power of two in [4, min(32, K)]");
@@ -315,13 +323,18 @@ inline void rwkv7_bwd_group(
         col_ok[i] = (c0 + i) < V;
     }
 
+    // Lane i < SG_COLS loads / stores the per-column values (v, dy, dv) of column i
+    // and shares them with simd_broadcast: one device access per step, not one per column.
+    const bool col_mine = lane < RWKV7_BWD_SG_COLS && (c0 + lane) < V;
+
     const ulong state_base = (ulong(z) * H + h) * RWKV7_K * V;
     const ulong g_tg = slot;
-    // scratch: [g][tl][sg][(r, i) | sa][lane]
+    // scratch: [g][tl][sg][ [lane][(r, i)] | sa[lane] ]
     const ulong scr_step = ulong(RWKV7_BWD_MAX_SG) * RWKV7_SCR_SG;
     device float* scr = scratch + g_tg * RWKV7_CKPT_LEN * scr_step
-        + ulong(sg) * RWKV7_SCR_SG + lane;
-    constexpr uint SA_OFF = RWKV7_R * RWKV7_BWD_SG_COLS * 32u;
+        + ulong(sg) * RWKV7_SCR_SG;
+    constexpr uint SA_OFF = RWKV7_SCR_LANE * 32u;
+    constexpr uint C4 = RWKV7_BWD_SG_COLS / 4u;
     uint red_buf = 0u;
 
     float sp[RWKV7_R][RWKV7_BWD_SG_COLS];
@@ -354,9 +367,19 @@ inline void rwkv7_bwd_group(
             const ulong rowg = (tok * H + h) * RWKV7_K + lane;
             const ulong colg = (tok * H + h) * V + c0;
             device float* scr_t = scr + ulong(i_t) * scr_step;
+            device packed_float4* scr_s = reinterpret_cast<device packed_float4*>(
+                scr_t + lane * RWKV7_SCR_LANE);
+            for (uint rr = 0; rr < RWKV7_R; ++rr) {
+                for (uint i4 = 0; i4 < C4; ++i4) {
+                    scr_s[rr * C4 + i4] = float4(
+                        sp[rr][4u * i4], sp[rr][4u * i4 + 1u],
+                        sp[rr][4u * i4 + 2u], sp[rr][4u * i4 + 3u]);
+                }
+            }
+            const float v_mine = col_mine ? io_to_float(v[colg + lane]) : 0.0f;
             float vv[RWKV7_BWD_SG_COLS];
             for (uint i = 0; i < RWKV7_BWD_SG_COLS; ++i) {
-                vv[i] = col_ok[i] ? io_to_float(v[colg + i]) : 0.0f;
+                vv[i] = simd_broadcast(v_mine, ushort(i));
             }
             float ar[RWKV7_R], wr[RWKV7_R], br[RWKV7_R], kr[RWKV7_R];
             for (uint rr = 0; rr < RWKV7_R; ++rr) {
@@ -369,7 +392,6 @@ inline void rwkv7_bwd_group(
             for (uint i = 0; i < RWKV7_BWD_SG_COLS; ++i) {
                 float part = 0.0f;
                 for (uint rr = 0; rr < RWKV7_R; ++rr) {
-                    scr_t[(rr * RWKV7_BWD_SG_COLS + i) * 32u] = sp[rr][i];
                     part = fma(ar[rr], sp[rr][i], part);
                 }
                 const float sa = simd_sum(part);
@@ -378,7 +400,7 @@ inline void rwkv7_bwd_group(
                     sp[rr][i] = fma(sp[rr][i], wr[rr], fma(br[rr], sa, kr[rr] * vv[i]));
                 }
             }
-            scr_t[SA_OFF] = sa_mine;
+            scr_t[SA_OFF + lane] = sa_mine;
         }
 
         // Phase B: walk the segment backward.
@@ -388,10 +410,12 @@ inline void rwkv7_bwd_group(
             const ulong colg = (tok * H + h) * V + c0;
             device const float* scr_t = scr + ulong(i_t) * scr_step;
 
+            const float v_mine = col_mine ? io_to_float(v[colg + lane]) : 0.0f;
+            const float gy_mine = col_mine ? io_to_float(dy[colg + lane]) : 0.0f;
             float vv[RWKV7_BWD_SG_COLS], gy[RWKV7_BWD_SG_COLS];
             for (uint i = 0; i < RWKV7_BWD_SG_COLS; ++i) {
-                vv[i] = col_ok[i] ? io_to_float(v[colg + i]) : 0.0f;
-                gy[i] = col_ok[i] ? io_to_float(dy[colg + i]) : 0.0f;
+                vv[i] = simd_broadcast(v_mine, ushort(i));
+                gy[i] = simd_broadcast(gy_mine, ushort(i));
             }
             float rr_s[RWKV7_R], ar[RWKV7_R], wr[RWKV7_R], wm[RWKV7_R], br[RWKV7_R], kr[RWKV7_R];
             for (uint rr = 0; rr < RWKV7_R; ++rr) {
@@ -409,11 +433,20 @@ inline void rwkv7_bwd_group(
                 p_r[rr] = 0.0f; p_w[rr] = 0.0f; p_k[rr] = 0.0f; p_a[rr] = 0.0f; p_b[rr] = 0.0f;
             }
 
-            const float sa_mine = scr_t[SA_OFF];
-            for (uint i = 0; i < RWKV7_BWD_SG_COLS; ++i) {
-                for (uint rr = 0; rr < RWKV7_R; ++rr) {
-                    sp[rr][i] = scr_t[(rr * RWKV7_BWD_SG_COLS + i) * 32u];
+            const float sa_mine = scr_t[SA_OFF + lane];
+            device const packed_float4* scr_s = reinterpret_cast<device const packed_float4*>(
+                scr_t + lane * RWKV7_SCR_LANE);
+            for (uint rr = 0; rr < RWKV7_R; ++rr) {
+                for (uint i4 = 0; i4 < C4; ++i4) {
+                    const float4 s4 = scr_s[rr * C4 + i4];
+                    sp[rr][4u * i4] = s4.x;
+                    sp[rr][4u * i4 + 1u] = s4.y;
+                    sp[rr][4u * i4 + 2u] = s4.z;
+                    sp[rr][4u * i4 + 3u] = s4.w;
                 }
+            }
+            float dv_mine = 0.0f;
+            for (uint i = 0; i < RWKV7_BWD_SG_COLS; ++i) {
                 const float sa = simd_broadcast(sa_mine, ushort(i));
                 float pdsa = 0.0f;
                 float pdv = 0.0f;
@@ -430,13 +463,15 @@ inline void rwkv7_bwd_group(
                 }
                 const float dsa = simd_sum(pdsa);
                 const float dvi = simd_sum(pdv);
-                if (lane == 0u && col_ok[i]) {
-                    dv[colg + i] = dvi;
-                }
+                dv_mine = (lane == i) ? dvi : dv_mine;
                 for (uint rr = 0; rr < RWKV7_R; ++rr) {
                     p_a[rr] = fma(sp[rr][i], dsa, p_a[rr]);
                     ds[rr][i] = fma(wr[rr], ds[rr][i], ar[rr] * dsa);
                 }
+            }
+
+            if (col_mine) {
+                dv[colg + lane] = dv_mine;
             }
 
             // Finish the per-row sums over this threadgroup's columns.
@@ -450,19 +485,24 @@ inline void rwkv7_bwd_group(
                 rb[(sg * 5u + 4u) * RWKV7_K + j] = p_b[rr];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = tid; idx < 5u * RWKV7_K; idx += nthreads) {
-                const uint qq = idx / RWKV7_K;
-                const uint j = idx % RWKV7_K;
-                float acc = 0.0f;
+            // Four rows at a time: 5 * K / 4 float4 sums spread over the first threads.
+            for (uint idx = tid; idx < 5u * (RWKV7_K / 4u); idx += nthreads) {
+                const uint qq = idx / (RWKV7_K / 4u);
+                const uint j = 4u * (idx % (RWKV7_K / 4u));
+                float4 acc = float4(0.0f);
                 for (uint s2 = 0; s2 < nsg; ++s2) {
-                    acc += rb[(s2 * 5u + qq) * RWKV7_K + j];
+                    acc += float4(*reinterpret_cast<threadgroup const packed_float4*>(
+                        rb + (s2 * 5u + qq) * RWKV7_K + j));
                 }
                 device float* dst = dparts + ulong(qq) * q_stride + (tok * H + h) * RWKV7_K + j;
                 if (CB == 1u) {
-                    *dst = acc;
+                    *reinterpret_cast<device packed_float4*>(dst) = acc;
                 } else {
-                    atomic_fetch_add_explicit(
-                        reinterpret_cast<device atomic_float*>(dst), acc, memory_order_relaxed);
+                    for (uint e = 0; e < 4u; ++e) {
+                        atomic_fetch_add_explicit(
+                            reinterpret_cast<device atomic_float*>(dst + e), acc[e],
+                            memory_order_relaxed);
+                    }
                 }
             }
             if (RWKV7_RED_BUFS == 1u) {

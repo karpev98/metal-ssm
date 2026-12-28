@@ -118,7 +118,7 @@ Forward+backward, chunked / recurrent backward:
 | 64×64, 16 sequences in 32K | 102 / 130 ms | 127 / 138 ms |
 | 128×128, 16 sequences in 32K | 140 / 228 ms | 167 / 251 ms |
 
-The forward takes 2.7 ms at 4K and 21 ms at 32K with 64×64 state (4.3 and 33 ms with 128×128). That matches mlx-lm's forward-only `wkv7_kernel` with K = 128 (33 vs 31 ms at 32K) and is about 25% faster with K = 64 (20 vs 27 ms). On M1 Pro (bf16, MLX), the forward takes 84 ms at 32K (32 heads, K = V = 64). Forward+backward at 8K, chunked / recurrent: 165 / 225 ms (1.07 / 1.28 GB peak) with 32 heads of 64×64 and 235 / 510 ms (1.60 / 1.38 GB) with 16 heads of 128×128; at 32K with 64×64 state, 0.71 / 0.87 s (3.8 / 4.7 GB) on a 16 GB machine.
+The forward takes 2.7 ms at 4K and 21 ms at 32K with 64×64 state (4.3 and 33 ms with 128×128). That matches mlx-lm's forward-only `wkv7_kernel` with K = 128 (33 vs 31 ms at 32K) and is about 25% faster with K = 64 (20 vs 27 ms). On M1 Pro (bf16, MLX), the forward takes 84 ms at 32K (32 heads, K = V = 64). Forward+backward at 8K, chunked / recurrent: 205 / 390 ms (1.60 / 1.38 GB peak) with 16 heads of 128×128 and 160 / 140 ms (1.07 / 1.28 GB) with 32 heads of 64×64; at 32K with 64×64 state, 0.76 / 0.56 s (3.8 / 4.7 GB) on a 16 GB machine. With 64-wide heads the chunked backward is thus the leaner but slower choice on M1. The recurrent figures in the M5 table above predate a rewrite of the recurrent backward's memory access (about 1.5× faster on M1 Pro) and have not been re-measured.
 
 ## Mamba-1 selective scan (PyTorch)
 
