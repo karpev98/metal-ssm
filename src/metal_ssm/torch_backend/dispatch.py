@@ -3946,6 +3946,37 @@ _gated_deltanet_fwd_op.register_autograd(
 )
 
 
+def _delta_chunk_scan(
+    w_v: torch.Tensor,
+    w_k: torch.Tensor,
+    q_in: torch.Tensor,
+    k_out: torch.Tensor,
+    intra: torch.Tensor,
+    carry: torch.Tensor,
+    state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Carry the state ``(B, H, K, V)`` of a delta rule from chunk to chunk (dim 2).
+
+    ``w_v`` and ``w_k`` are the solved values and keys, ``q_in`` the queries that read the
+    incoming state, ``k_out`` the keys as they enter the outgoing one, ``intra`` the
+    query-key products inside a chunk and ``carry`` the decay of the state over it.
+    """
+    outs = []
+    for wv, wk, qi, ko, att, c in zip(
+        w_v.unbind(2),
+        w_k.unbind(2),
+        q_in.unbind(2),
+        k_out.transpose(-1, -2).unbind(2),
+        intra.unbind(2),
+        carry.unbind(2),
+        strict=True,
+    ):
+        new = wv - wk @ state
+        outs.append(qi @ state + att @ new)
+        state = state * c + ko @ new
+    return torch.cat(outs, dim=2), state
+
+
 def _gated_deltanet_matmul(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -3996,22 +4027,21 @@ def _gated_deltanet_matmul(
     )
     w_v, w_k = solved.split((v_dim, k_dim), dim=-1)
 
-    q_in = (qc * cum_exp).unbind(2)
-    k_out = (kc * (cum[..., -1:, :] - cum).exp()).transpose(-1, -2).unbind(2)
-    carry = cum_exp[..., -1:, :].unbind(2)
     state = (
         torch.zeros((batch, h_v, k_dim, v_dim), dtype=f32, device=q.device)
         if initial_state is None
         else initial_state.to(f32)
     )
-    outs = []
-    for wv, wk, qi, ko, att, c in zip(
-        w_v.unbind(2), w_k.unbind(2), q_in, k_out, intra.unbind(2), carry, strict=True
-    ):
-        new = wv - wk @ state
-        outs.append(qi @ state + att @ new)
-        state = state * c + ko @ new
-    out = torch.cat(outs, dim=2)[:, :, :seq_len].transpose(1, 2)
+    out, state = _delta_chunk_scan(
+        w_v,
+        w_k,
+        qc * cum_exp,
+        kc * (cum[..., -1:, :] - cum).exp(),
+        intra,
+        cum_exp[..., -1:, :],
+        state,
+    )
+    out = out[:, :, :seq_len].transpose(1, 2)
     return out.to(v.dtype, memory_format=torch.contiguous_format), state.to(v.dtype)
 
 

@@ -43,6 +43,31 @@ out, conv_state, state = ops.gated_deltanet_block_step(
 h = h + o_proj(out)
 ```
 
+## `kimi_delta_attention` / `kimi_delta_attention_block_step`
+
+Kimi Delta Attention, the linear attention of Kimi Linear, GLM-5-Next and Bailing Hybrid: Gated DeltaNet with one decay per key channel instead of one per head.
+
+```text
+S'  = diag(exp(g_t)) S_{t-1}
+S_t = S' + beta_t k_t (v_t - S'^T k_t)^T,    out_t = S_t^T (scale * q_t)
+```
+
+`q, k, g` have shape `(B, L, H, K)`, `v` `(B, L, H, V)`, `beta` `(B, L, H)` and the state `(B, H, K, V)`; `g` is the log decay, at most 0, and `scale` defaults to `K ** -0.5`. Everything runs in fp32 and the state stays fp32 whatever the inputs are.
+
+On PyTorch each chunk of 64 tokens is one triangular solve, as for `gated_deltanet`. A decay per channel does not factor out of the key products of the solve, so one kernel computes them token by token and another their gradient; nothing of size 64 × 64 × `K` is formed. See [the measurements](performance.md#kimi-delta-attention-on-pytorch). Packed sequences (`cu_seqlens`) are not supported. MLX has no kernel yet: there the op runs a reference recurrence, one token at a time.
+
+`kimi_delta_attention_block_step` decodes one token of a whole block, from the projections before the short convolution to `o_proj`. The decay input `f` `(B, H * K)` becomes `-decay_rate * softplus(f + dt_bias)`, or with `decay_lower_bound` `bound * sigmoid(decay_rate * (f + dt_bias))`, the form of GLM-5-Next. The output is RMS-normalized per head and multiplied by `sigmoid(gate)`. Conv widths 2 to 4, decode only (no gradients), PyTorch only as a kernel.
+
+```python
+out, state = ops.kimi_delta_attention(
+    q, k, v, g, beta, use_qk_l2norm_in_kernel=True, return_final_state=True
+)
+out, conv_state, state = ops.kimi_delta_attention_block_step(
+    qkv, f, b, conv_state, state, conv_weight, None, gate,
+    decay_rate=A_log.exp(), dt_bias=dt_bias, norm_weight=norm_weight,
+)
+```
+
 ## `rwkv4`
 
 RWKV-4 WKV recurrence per channel, with `w = -exp(time_decay)` and `u = time_first`:

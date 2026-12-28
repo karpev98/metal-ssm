@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import math
 from typing import Any, Literal
@@ -21,6 +22,8 @@ from metal_ssm.reference.pure_ops import (
     ref_gated_deltanet_block_step,
     ref_gated_deltanet_quant_step,
     ref_gated_deltanet_step,
+    ref_kimi_delta_attention,
+    ref_kimi_delta_attention_block_step,
     ref_mamba2_block_step,
     ref_mamba2_quant_step,
     ref_mamba2_ssd,
@@ -2284,6 +2287,236 @@ def gated_deltanet_block_step(
     return out, next_conv, next_state
 
 
+def _kda_shapes(op: str, specs: tuple[tuple[str, Any, tuple[int, ...]], ...]) -> None:
+    for name, t, want in specs:
+        if t is None or tuple(t.shape) != want:
+            raise _block_step_layout_error(name, t, str(want), op)
+
+
+def _kda_reference(op: str, fw: str, pass_kind: str, cfg: Any) -> bool:
+    """Whether ``op`` takes the reference path; records the dispatch if so."""
+    if fw == "torch" and not is_op_disabled(op, cfg):
+        return False
+    requested_tier, effective_tier = resolve_tier(fw, cfg)
+    record_dispatch(
+        op_name=op,
+        pass_kind=pass_kind,
+        framework=fw,
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="reference",
+        cache_hit=False,
+    )
+    return True
+
+
+def kimi_delta_attention(
+    q: Any,
+    k: Any,
+    v: Any,
+    g: Any,
+    beta: Any,
+    *,
+    scale: float | None = None,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> Any:
+    """Kimi Delta Attention: Gated DeltaNet with one decay per key channel.
+
+    ``S_t = diag(exp(g_t)) S_{t-1} + beta_t k_t (v_t - S'^T k_t)^T`` with ``S'`` the decayed
+    state, read out as ``S_t^T (scale * q_t)``.
+
+    Args:
+        q, k: ``(B, L, H, K)``; v: ``(B, L, H, V)``.
+        g: ``(B, L, H, K)`` log decay, ``<= 0``.
+        beta: ``(B, L, H)``.
+        scale: factor on ``q``, ``K ** -0.5`` by default.
+        initial_state: ``(B, H, K, V)`` or ``None`` for zeros.
+
+    Returns the output ``(B, L, H, V)`` in the dtype of ``v``; with ``return_final_state``
+    also the state, in fp32.  All arguments may differ in dtype: the op computes in fp32.
+
+    The kernels are for PyTorch.  MLX arrays take the reference recurrence, which is
+    differentiable but walks the tokens one at a time.
+    """
+    op = "kimi_delta_attention"
+    fw = _detect_framework(q, name="q")
+    if len(q.shape) != 4 or v is None or len(v.shape) != 4:
+        raise _block_step_layout_error("q", q, "(B, L, H, K) with v of shape (B, L, H, V)", op)
+    batch, seq_len, heads, k_dim = (int(d) for d in q.shape)
+    v_dim = int(v.shape[3])
+    _kda_shapes(
+        op,
+        (
+            ("k", k, (batch, seq_len, heads, k_dim)),
+            ("v", v, (batch, seq_len, heads, v_dim)),
+            ("g", g, (batch, seq_len, heads, k_dim)),
+            ("beta", beta, (batch, seq_len, heads)),
+        ),
+    )
+    if initial_state is not None:
+        _kda_shapes(op, (("initial_state", initial_state, (batch, heads, k_dim, v_dim)),))
+    for name, t in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)):
+        _validate_io_tensor(t, name=name, framework=fw, op_name=op)
+
+    cfg = get_config()
+    kwargs: dict[str, Any] = {
+        "scale": scale,
+        "initial_state": initial_state,
+        "return_final_state": return_final_state,
+        "use_qk_l2norm_in_kernel": use_qk_l2norm_in_kernel,
+    }
+    if _kda_reference(op, fw, "fwd", cfg):
+        res = ref_kimi_delta_attention(q, k, v, g, beta, **kwargs)
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name=op)
+        return res
+    backend = importlib.import_module("metal_ssm.torch_backend")
+    return backend.torch_kimi_delta_attention(q, k, v, g, beta, cfg=cfg, **kwargs)
+
+
+def kimi_delta_attention_block_step(
+    qkv: Any,
+    f: Any,
+    b: Any,
+    conv_state: Any,
+    state: Any,
+    conv_weight: Any,
+    conv_bias: Any | None = None,
+    gate: Any | None = None,
+    *,
+    decay_rate: Any | None = None,
+    dt_bias: Any | None = None,
+    decay_lower_bound: float | None = None,
+    beta_sigmoid: bool = True,
+    conv_activation: ActivationMode = "silu",
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    norm_weight: Any | None = None,
+    norm_eps: float = 1e-5,
+) -> tuple[Any, Any, Any]:
+    """Fused ``L = 1`` Kimi Delta Attention block decode step.
+
+    Everything between the input projections and ``o_proj`` for one token: the causal-conv
+    update over ``[q | k | v]``, the decay and beta activations, the delta-rule state update
+    with its readout, the per-head RMSNorm and the sigmoid output gate.
+
+    Args:
+        qkv: ``(B, 2 * H * K + H * V)`` projections before the short convolution.
+        f: ``(B, H * K)`` decay input.  Without ``decay_rate`` it is the log decay itself.
+            With ``decay_rate`` (``(H,)``, ``exp(A_log)``) and ``x = f + dt_bias`` the log
+            decay is ``-decay_rate * softplus(x)`` (Kimi Linear), or
+            ``decay_lower_bound * sigmoid(decay_rate * x)`` with a bound (GLM-5-Next).
+        b: ``(B, H)`` beta input, through a sigmoid unless ``beta_sigmoid=False``.
+        conv_state: ``(B, 2 * H * K + H * V, KW - 1)``, ``KW`` in 2..4.
+        state: ``(B, H, K, V)`` in fp32, whatever the dtype of the other tensors.
+        conv_weight: ``(2 * H * K + H * V, KW)``; dt_bias: ``(H * K,)``;
+        norm_weight: ``(V,)``.
+        gate: ``(B, H * V)`` or ``None``; the output is multiplied by ``sigmoid(gate)``.
+
+    Returns:
+        ``(out, next_conv_state, next_state)`` with ``out`` of shape ``(B, H * V)``.
+
+    Decode only: no gradients flow through this op.  MLX arrays take the reference path.
+    """
+    op = "kimi_delta_attention_block_step"
+    fw = _detect_framework(qkv, name="qkv")
+    if state is None or len(state.shape) != 4:
+        raise _block_step_layout_error("state", state, "(B, H, K, V)", op)
+    if conv_weight is None or len(conv_weight.shape) != 2:
+        raise _block_step_layout_error("conv_weight", conv_weight, "(C, KW)", op)
+    batch, heads, k_dim, v_dim = (int(d) for d in state.shape)
+    conv_ch, conv_width = 2 * heads * k_dim + heads * v_dim, int(conv_weight.shape[1])
+    if not 2 <= conv_width <= 4:
+        raise UnsupportedConfigurationError(
+            f"{op} supports conv_width in 2..4, got {conv_width}.",
+            op=op,
+            framework=fw,
+            reason="unsupported_conv_width",
+        )
+    if conv_activation not in ("none", "silu", "swish"):
+        raise UnsupportedConfigurationError(
+            f"Unsupported activation {conv_activation!r} for {op}.",
+            op=op,
+            framework=fw,
+            reason="invalid_activation",
+        )
+    if decay_rate is None and (dt_bias is not None or decay_lower_bound is not None):
+        raise InvalidInputLayoutError(
+            f"{op}: dt_bias and decay_lower_bound require decay_rate.", name="decay_rate"
+        )
+    _kda_shapes(
+        op,
+        (
+            ("qkv", qkv, (batch, conv_ch)),
+            ("f", f, (batch, heads * k_dim)),
+            ("b", b, (batch, heads)),
+            ("conv_state", conv_state, (batch, conv_ch, conv_width - 1)),
+            ("conv_weight", conv_weight, (conv_ch, conv_width)),
+        ),
+    )
+    optional = (
+        ("conv_bias", conv_bias, (conv_ch,)),
+        ("gate", gate, (batch, heads * v_dim)),
+        ("decay_rate", decay_rate, (heads,)),
+        ("dt_bias", dt_bias, (heads * k_dim,)),
+        ("norm_weight", norm_weight, (v_dim,)),
+    )
+    _kda_shapes(op, tuple(spec for spec in optional if spec[1] is not None))
+    io_dt = qkv.dtype
+    _validate_io_tensor(qkv, name="qkv", framework=fw, op_name=op)
+    for name, t, fp32_ok in (
+        ("conv_state", conv_state, False),
+        ("conv_weight", conv_weight, False),
+        ("conv_bias", conv_bias, False),
+        ("f", f, True),
+        ("b", b, True),
+        ("gate", gate, True),
+        ("decay_rate", decay_rate, True),
+        ("dt_bias", dt_bias, True),
+        ("norm_weight", norm_weight, True),
+    ):
+        if t is not None and t.dtype != io_dt:
+            _validate_io_tensor(
+                t,
+                name=name,
+                framework=fw,
+                op_name=op,
+                expected_dtype=io_dt,
+                allow_fp32_param=fp32_ok,
+            )
+
+    cfg = get_config()
+    kwargs: dict[str, Any] = {
+        "decay_rate": decay_rate,
+        "dt_bias": dt_bias,
+        "decay_lower_bound": decay_lower_bound,
+        "beta_sigmoid": beta_sigmoid,
+        "conv_activation": conv_activation,
+        "scale": scale,
+        "use_qk_l2norm_in_kernel": use_qk_l2norm_in_kernel,
+        "norm_weight": norm_weight,
+        "norm_eps": norm_eps,
+    }
+    args = (qkv, f, b, conv_state, state, conv_weight, conv_bias, gate)
+    if (
+        k_dim > _BLOCK_STEP_MAX_D_STATE
+        or batch * heads * v_dim * k_dim >= _BLOCK_STEP_MAX_STATE_ELEMS
+    ):
+        cfg = dataclasses.replace(cfg, disabled_ops=cfg.disabled_ops | {op})
+    if _kda_reference(op, fw, "block_step", cfg):
+        res = ref_kimi_delta_attention_block_step(*args, **kwargs)
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name=op)
+        return res
+    backend = importlib.import_module("metal_ssm.torch_backend")
+    out, next_conv, next_state = backend.torch_kimi_delta_attention_block_step(
+        *args, cfg=cfg, **kwargs
+    )
+    return out, next_conv, next_state
+
+
 def gated_deltanet_quant_step(
     u_in: Any,
     qweight: Any,
@@ -3629,6 +3862,8 @@ __all__ = [
     "gated_deltanet_block_step",
     "gated_deltanet_quant_step",
     "gated_deltanet_step",
+    "kimi_delta_attention",
+    "kimi_delta_attention_block_step",
     "linear",
     "mamba2_block_step",
     "mamba2_quant_step",

@@ -2088,6 +2088,148 @@ def ref_gated_deltanet_block_step(
     return cast(out, qkv), next_conv, cast(next_state, state)
 
 
+def ref_kimi_delta_attention(
+    q: Any,
+    k: Any,
+    v: Any,
+    g: Any,
+    beta: Any,
+    *,
+    scale: float | None = None,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> Any:
+    """Reference Kimi Delta Attention: the fp32 recurrence, one token at a time."""
+    fw = _detect_framework(q)
+    batch, seq_len, heads, k_dim = (int(d) for d in q.shape)
+    v_dim = int(v.shape[3])
+    exp: Any
+    stack: Any
+    state: Any
+    if fw == "torch":
+        import torch
+
+        def f32(t: Any) -> Any:
+            return t.to(torch.float32)
+
+        exp, stack = torch.exp, torch.stack
+        state = q.new_zeros((batch, heads, k_dim, v_dim), dtype=torch.float32)
+    else:
+        import mlx.core as mx
+
+        def f32(t: Any) -> Any:
+            return t.astype(mx.float32)
+
+        exp, stack = mx.exp, mx.stack
+        state = mx.zeros((batch, heads, k_dim, v_dim), dtype=mx.float32)
+    if initial_state is not None:
+        state = f32(initial_state)
+    qf, kf, vf, gf, bf = (f32(t) for t in (q, k, v, g, beta))
+    if use_qk_l2norm_in_kernel:
+        qf = qf * ((qf * qf).sum(-1)[..., None] + 1e-6) ** -0.5
+        kf = kf * ((kf * kf).sum(-1)[..., None] + 1e-6) ** -0.5
+    qf = qf * (k_dim**-0.5 if scale is None else scale)
+
+    outs = []
+    for t in range(seq_len):
+        state = state * exp(gf[:, t])[..., None]
+        kt = kf[:, t][..., None]
+        delta = (vf[:, t] - (state * kt).sum(-2)) * bf[:, t][..., None]
+        state = state + kt * delta[:, :, None]
+        outs.append((state * qf[:, t][..., None]).sum(-2))
+    out: Any = stack(outs, 1) if outs else f32(v)
+    out = out.to(v.dtype) if fw == "torch" else out.astype(v.dtype)
+    return (out, state) if return_final_state else out
+
+
+def ref_kimi_delta_attention_block_step(
+    qkv: Any,
+    f: Any,
+    b: Any,
+    conv_state: Any,
+    state: Any,
+    conv_weight: Any,
+    conv_bias: Any | None = None,
+    gate: Any | None = None,
+    *,
+    decay_rate: Any | None = None,
+    dt_bias: Any | None = None,
+    decay_lower_bound: float | None = None,
+    beta_sigmoid: bool = True,
+    conv_activation: ActivationMode = "silu",
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    norm_weight: Any | None = None,
+    norm_eps: float = 1e-5,
+) -> tuple[Any, Any, Any]:
+    """Reference Kimi Delta Attention block decode step; see the op for the arguments."""
+    fw = _detect_framework(qkv)
+    batch, heads, k_dim, v_dim = (int(d) for d in state.shape)
+    key_dim = heads * k_dim
+    sigmoid: Any
+    softplus: Any
+    if fw == "torch":
+        import torch
+
+        def f32(t: Any) -> Any:
+            return t.to(torch.float32)
+
+        sigmoid, softplus = torch.sigmoid, torch.nn.functional.softplus
+    else:
+        import mlx.core as mx
+
+        def f32(t: Any) -> Any:
+            return t.astype(mx.float32)
+
+        def mx_softplus(t: Any) -> Any:
+            return mx.logaddexp(t, mx.zeros_like(t))
+
+        sigmoid, softplus = mx.sigmoid, mx_softplus
+
+    # State bits roll forward in the I/O dtype; the convolved values stay in fp32.
+    _, next_conv = ref_causal_conv1d_update(
+        qkv, conv_state, conv_weight, conv_bias, activation=conv_activation
+    )
+    qkv_c, _ = ref_causal_conv1d_update(
+        f32(qkv),
+        f32(conv_state),
+        f32(conv_weight),
+        f32(conv_bias) if conv_bias is not None else None,
+        activation=conv_activation,
+    )
+    g = f32(f)
+    if decay_rate is not None:
+        if dt_bias is not None:
+            g = g + f32(dt_bias)
+        rate = f32(decay_rate)[:, None]
+        g = g.reshape(batch, heads, k_dim)
+        if decay_lower_bound is None:
+            g = -rate * softplus(g)
+        else:
+            g = decay_lower_bound * sigmoid(rate * g)
+    beta = sigmoid(f32(b)) if beta_sigmoid else f32(b)
+    out, next_state = ref_kimi_delta_attention(
+        qkv_c[:, :key_dim].reshape(batch, 1, heads, k_dim),
+        qkv_c[:, key_dim : 2 * key_dim].reshape(batch, 1, heads, k_dim),
+        qkv_c[:, 2 * key_dim :].reshape(batch, 1, heads, v_dim),
+        g.reshape(batch, 1, heads, k_dim),
+        beta[:, None],
+        scale=scale,
+        initial_state=state,
+        return_final_state=True,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+    out = out * ((out * out).mean(-1)[..., None] + norm_eps) ** -0.5
+    if norm_weight is not None:
+        out = out * f32(norm_weight)
+    out = out.reshape(batch, heads * v_dim)
+    if gate is not None:
+        out = out * sigmoid(f32(gate))
+    out = out.to(qkv.dtype) if fw == "torch" else out.astype(qkv.dtype)
+    return out, next_conv, next_state
+
+
 def ref_gated_deltanet(
     q: Any,
     k: Any,
@@ -2544,6 +2686,8 @@ __all__ = [
     "ref_gated_deltanet_block_step",
     "ref_gated_deltanet_quant_step",
     "ref_gated_deltanet_step",
+    "ref_kimi_delta_attention",
+    "ref_kimi_delta_attention_block_step",
     "ref_mamba2_block_step",
     "ref_mamba2_quant_step",
     "ref_mamba2_ssd",

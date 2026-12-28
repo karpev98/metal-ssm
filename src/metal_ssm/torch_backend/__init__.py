@@ -28,6 +28,10 @@ from metal_ssm.torch_backend.dispatch import (
     torch_selective_scan_step,
     torch_slstm,
 )
+from metal_ssm.torch_backend.kimi_delta import (
+    torch_kimi_delta_attention,
+    torch_kimi_delta_attention_block_step,
+)
 
 __all__ = [
     "torch_causal_conv1d",
@@ -36,6 +40,8 @@ __all__ = [
     "torch_gated_deltanet_block_step",
     "torch_gated_deltanet_quant_step",
     "torch_gated_deltanet_step",
+    "torch_kimi_delta_attention",
+    "torch_kimi_delta_attention_block_step",
     "torch_linear",
     "torch_mamba2_block_step",
     "torch_mamba2_quant_step",

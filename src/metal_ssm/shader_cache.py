@@ -60,6 +60,8 @@ _DEFAULT_SHADER_FILES: dict[str, str] = {
     "gated_deltanet_step": "gated_deltanet.metal",
     "gated_deltanet_quant_step": "gated_deltanet.metal",
     "gated_deltanet_block_step": "gated_deltanet.metal",
+    "kimi_delta_attention": "kimi_delta.metal",
+    "kimi_delta_attention_block_step": "kimi_delta.metal",
     "varlen_tile_map": "varlen_tile_map.metal",
     "rwkv4": "rwkv4.metal",
     "rwkv7": "rwkv7.metal",
@@ -116,6 +118,10 @@ _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
     ("gated_deltanet_block_step", "step"): "deltanet_block_decode_step",
     ("gated_deltanet_block_step", "block_step"): "deltanet_block_decode_step",
     ("gated_deltanet", "bwd"): "deltanet_recompute_bwd",
+    ("kimi_delta_attention", "fwd"): "kda_gram_fwd",
+    ("kimi_delta_attention", "bwd"): "kda_gram_bwd",
+    ("kimi_delta_attention", "block_step"): "kda_block_decode_step",
+    ("kimi_delta_attention_block_step", "block_step"): "kda_block_decode_step",
     ("varlen_tile_map", "fwd"): "build_varlen_tile_map",
     ("rwkv4", "fwd"): "rwkv4_fwd",
     ("rwkv4", "bwd"): "rwkv4_bwd",
@@ -654,6 +660,32 @@ def _warmup_torch_single(
         except UnsupportedConfigurationError:
             pass
 
+    if op_filter in (None, "kimi_delta_attention", "kimi_delta_attention_block_step"):
+        try:
+
+            def _zeros(*shape: int, grad: bool = False, dtype: Any = t_dtype) -> Any:
+                return torch_mod.zeros(shape, dtype=dtype, device="mps", requires_grad=grad)
+
+            y_kda = ops_mod.kimi_delta_attention(
+                _zeros(1, 64, 1, d_state, grad=True),
+                _zeros(1, 64, 1, d_state, grad=True),
+                _zeros(1, 64, 1, head_dim, grad=True),
+                _zeros(1, 64, 1, d_state, grad=True),
+                _zeros(1, 64, 1, grad=True),
+            )
+            y_kda.sum().backward()
+            ch = 2 * d_state + head_dim
+            ops_mod.kimi_delta_attention_block_step(
+                _zeros(1, ch),
+                _zeros(1, d_state),
+                _zeros(1, 1),
+                _zeros(1, ch, 3),
+                _zeros(1, 1, d_state, head_dim, dtype=torch_mod.float32),
+                _zeros(ch, 4),
+            )
+        except UnsupportedConfigurationError:
+            pass
+
 
 def warmup(configs: Iterable[SpecializationKey] | None = None) -> int:
     """Pre-compile and cache shaders for ``configs`` (or canonical ``chunk_size=64`` shapes).
@@ -769,6 +801,8 @@ def warmup(configs: Iterable[SpecializationKey] | None = None) -> int:
             "gated_deltanet",
             "gated_deltanet_step",
             "gated_deltanet_block_step",
+            "kimi_delta_attention",
+            "kimi_delta_attention_block_step",
         ):
             with override_config(
                 disabled_ops=frozenset(),
