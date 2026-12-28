@@ -138,23 +138,25 @@ def _granite_hybrid() -> Any:
     return transformers.GraniteMoeHybridForCausalLM(cfg)
 
 
-def _qwen3_next() -> Any:
-    cfg = transformers.Qwen3NextConfig(
+def _qwen3_next(**overrides: Any) -> Any:
+    kwargs: dict[str, Any] = {
         **_BASE,
         **_ATTN,
-        num_hidden_layers=2,
-        head_dim=64,
-        linear_num_key_heads=4,
-        linear_num_value_heads=4,
-        linear_key_head_dim=64,
-        linear_value_head_dim=64,
-        num_experts=4,
-        num_experts_per_tok=2,
-        moe_intermediate_size=128,
-        shared_expert_intermediate_size=128,
-        layer_types=["linear_attention", "full_attention"],
+        "num_hidden_layers": 2,
+        "head_dim": 64,
+        "linear_num_key_heads": 4,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 64,
+        "linear_value_head_dim": 64,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 128,
+        "shared_expert_intermediate_size": 128,
+        "layer_types": ["linear_attention", "full_attention"],
+    }
+    return transformers.Qwen3NextForCausalLM(
+        transformers.Qwen3NextConfig(**{**kwargs, **overrides})
     )
-    return transformers.Qwen3NextForCausalLM(cfg)
 
 
 def _xlstm(chunk_size: int = 256) -> Any:
@@ -176,12 +178,9 @@ def _xlstm(chunk_size: int = 256) -> Any:
 # RWKV-4 decodes through the same op (one token), so its decode step has no "step" pass.
 _RWKV4_OPS: tuple[set[str], set[str]] = ({"rwkv4"}, set())
 _MAMBA1_OPS = ({"causal_conv1d", "selective_scan"}, {"causal_conv1d_update", "selective_scan"})
-# Mamba-2 models decode one token on the fused block step.
+# Mamba-2 and Gated DeltaNet models decode one token on the fused block step.
 _MAMBA2_OPS = ({"causal_conv1d", "mamba2_ssd"}, {"mamba2_block_step"})
-_DELTANET_OPS = (
-    {"causal_conv1d", "gated_deltanet"},
-    {"causal_conv1d_update", "gated_deltanet_step"},
-)
+_DELTANET_OPS = ({"causal_conv1d", "gated_deltanet"}, {"gated_deltanet_block_step"})
 _MODELS: dict[str, tuple[Callable[[], Any], tuple[set[str], set[str]]]] = {
     "rwkv": (_rwkv, _RWKV4_OPS),
     "mamba": (_mamba, _MAMBA1_OPS),
@@ -256,8 +255,10 @@ _MIXERS = (
     "BambaMixer",
     "Zamba2MambaMixer",
     "GraniteMoeHybridMambaLayer",
+    "Qwen3NextGatedDeltaNet",
 )
 _MAMBA2_SEPARATE = {"causal_conv1d_update", "mamba2_step"}
+_DELTANET_SEPARATE = {"causal_conv1d_update", "gated_deltanet_step"}
 # name -> (builder, config overrides, fused op, the separate decode ops it replaces)
 _FUSED_DECODE: dict[str, tuple[Callable[..., Any], dict[str, Any], str, set[str]]] = {
     "mamba2": (_mamba2, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
@@ -281,6 +282,13 @@ _FUSED_DECODE: dict[str, tuple[Callable[..., Any], dict[str, Any], str, set[str]
     "zamba2": (_zamba2, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
     "zamba2_groups": (_zamba2, {"mamba_ngroups": 2}, "mamba2_block_step", _MAMBA2_SEPARATE),
     "granitemoehybrid": (_granite_hybrid, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
+    "qwen3_next": (_qwen3_next, {}, "gated_deltanet_block_step", _DELTANET_SEPARATE),
+    "qwen3_next_value_heads": (
+        _qwen3_next,
+        {"linear_num_value_heads": 8},
+        "gated_deltanet_block_step",
+        _DELTANET_SEPARATE,
+    ),
 }
 # Largest difference of a mixer output from the separate kernels, relative to its largest
 # entry: accumulation order in fp32, one rounding per fused stage in the half dtypes.

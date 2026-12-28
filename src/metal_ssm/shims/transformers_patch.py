@@ -796,8 +796,8 @@ def _accepted_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
 # -- Fused single-token decode -----------------------------------------------------------
 #
 # A cached one-token call runs everything between the input and output projections of the
-# block in ``ops.mamba2_block_step`` instead of the separate conv-update, state-update and
-# norm calls.  The helpers below return
+# block in ``ops.mamba2_block_step`` / ``ops.gated_deltanet_block_step`` instead of the
+# separate conv-update, state-update and norm calls.  The helpers below return
 # ``_NOT_FUSED`` whenever the call is not exactly the model's own single-token branch (or
 # the fused op cannot take it), and the caller then runs that branch unchanged.
 
@@ -994,12 +994,111 @@ def _make_mamba_mixer_mps_forward(
     return _wrapped_forward
 
 
-def _make_deltanet_mps_forward(orig_forward: Any) -> Any:
+def _deltanet_fused_decode(
+    self: Any,
+    mod: types.ModuleType,
+    hidden_states: Any,
+    cache_params: Any,
+    cache_position: Any,
+    attention_mask: Any,
+) -> Any:
+    """The cached one-token branch of ``Qwen3NextGatedDeltaNet`` on the fused block step."""
+    if (
+        cache_params is None
+        or cache_position is None
+        or hidden_states.ndim != 3
+        or hidden_states.shape[1] != 1
+        or not cache_params.has_previous_state
+    ):
+        return _NOT_FUSED
+    cfg = get_config()
+    if cfg.disabled_ops and is_op_disabled("gated_deltanet_block_step", cfg):
+        return _NOT_FUSED
+
+    ops = importlib.import_module("metal_ssm.ops")
+    conv_state = cache_params.conv_states[self.layer_idx]
+    state = cache_params.recurrent_states[self.layer_idx]
+    weight = self.conv1d.weight  # (conv_dim, 1, KW)
+    io_dt = hidden_states.dtype
+    batch = int(hidden_states.shape[0])
+    hist_len = int(weight.shape[-1]) - 1
+    k_dim, v_dim = int(self.head_k_dim), int(self.head_v_dim)
+    norm = self.norm
+    if (
+        conv_state is None
+        or state is None
+        or state.ndim != 4
+        or conv_state.ndim != 3
+        or tuple(state.shape) != (batch, int(self.num_v_heads), k_dim, v_dim)
+        or conv_state.shape[0] != batch
+        or not 1 <= hist_len <= 3
+        or conv_state.shape[2] < hist_len
+        or conv_state.dtype != io_dt
+        or state.dtype != io_dt
+        or weight.dtype != io_dt
+        or self.activation not in ("silu", "swish")
+        or type(norm).__name__ != "Qwen3NextRMSNormGated"
+        or k_dim > ops._BLOCK_STEP_MAX_D_STATE
+        or batch * int(self.value_dim) * k_dim >= ops._BLOCK_STEP_MAX_STATE_ELEMS
+        or _needs_grad(self, hidden_states)
+    ):
+        return _NOT_FUSED
+
+    hidden_states = mod.apply_mask_to_padding_states(hidden_states, attention_mask)
+    if hidden_states.shape[1] != 1:
+        return _NOT_FUSED
+    query, key, value, z, b, a = self.fix_query_key_value_ordering(
+        self.in_proj_qkvz(hidden_states), self.in_proj_ba(hidden_states)
+    )
+    torch = sys.modules["torch"]
+    qkv = torch.cat([t.reshape(batch, -1) for t in (query, key, value)], dim=-1)
+    if qkv.dtype != io_dt:  # autocast
+        return _NOT_FUSED
+    window = conv_state
+    if conv_state.shape[2] != hist_len:
+        window = conv_state[:, :, -hist_len:].contiguous()
+    out, next_window, next_state = ops.gated_deltanet_block_step(
+        qkv,
+        a.reshape(batch, -1),
+        b.reshape(batch, -1),
+        window,
+        state,
+        weight.squeeze(1),
+        self.conv1d.bias,
+        z.reshape(batch, -1),
+        A=-torch.exp(self.A_log.float()),
+        dt_bias=self.dt_bias,
+        conv_activation=self.activation,
+        use_qk_l2norm_in_kernel=True,
+        norm_weight=norm.weight,
+        norm_eps=float(norm.variance_epsilon),
+    )
+    # As in the model: the conv state is updated in place, the recurrent state replaced.
+    _commit_conv_state(conv_state, next_window, hist_len)
+    cache_params.recurrent_states[self.layer_idx] = next_state
+    return self.out_proj(out[:, None])
+
+
+def _make_deltanet_mps_forward(orig_forward: Any, mod: types.ModuleType | None = None) -> Any:
+    names = tuple(inspect.signature(orig_forward).parameters)[1:]
+
     @functools.wraps(orig_forward)
     def _wrapped_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
         hidden_states = _extract_hidden_states(args, kwargs)
         if not _is_mps_tensor(hidden_states):
             return orig_forward(self, *args, **kwargs)
+
+        if mod is not None:
+            out = _deltanet_fused_decode(
+                self,
+                mod,
+                hidden_states,
+                _forward_arg(names, "cache_params", args, kwargs),
+                _forward_arg(names, "cache_position", args, kwargs),
+                _forward_arg(names, "attention_mask", args, kwargs),
+            )
+            if out is not _NOT_FUSED:
+                return out
 
         saved = {name: self.__dict__.get(name, _SENTINEL) for name in _DELTANET_INSTANCE_KERNELS}
         for name, fn in _DELTANET_INSTANCE_KERNELS.items():
@@ -1183,7 +1282,7 @@ class TransformersPatchContext:
                 orig_fwd = mixer_cls.forward
                 self._saved_class_forwards.append((mixer_cls, orig_fwd))
                 if cls_name == "Qwen3NextGatedDeltaNet":
-                    mixer_cls.forward = _make_deltanet_mps_forward(orig_fwd)
+                    mixer_cls.forward = _make_deltanet_mps_forward(orig_fwd, mod)
                 else:
                     mixer_cls.forward = _make_mamba_mixer_mps_forward(
                         orig_fwd, _MAMBA2_DECODE_SPECS.get(cls_name), mod
@@ -1294,9 +1393,9 @@ def patch_hf_models() -> TransformersPatchContext:
     the attention layers of hybrid models; the attention product itself stays on PyTorch.
 
     A cached one-token call of the Mamba-2 models (Mamba-2, Falcon-H1, Bamba, Zamba2, Granite
-    4.0 hybrid) runs on the fused ``ops.mamba2_block_step`` when no gradient is needed;
-    disabling that op (``disabled_ops``) keeps the separate conv-update, state-update and
-    norm kernels.
+    4.0 hybrid) and of Qwen3-Next runs on the fused ``ops.mamba2_block_step`` /
+    ``ops.gated_deltanet_block_step`` when no gradient is needed; disabling that op
+    (``disabled_ops``) keeps the separate conv-update, state-update and norm kernels.
 
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
     classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
