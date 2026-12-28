@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 try:
     import torch
     import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint as torch_checkpoint
 except ImportError as exc:
     raise ImportError("Install PyTorch support via `pip install metal-ssm[torch]`") from exc
 
@@ -4098,9 +4099,17 @@ def torch_gated_deltanet(
             cache_hit=True,
         )
         with torch.autograd.profiler.record_function("metal_ssm::gated_deltanet_matmul"):
-            y, final = _gated_deltanet_matmul(
-                q, k, v, g, beta, initial_state, eff_scale, use_qk_l2norm_in_kernel
-            )
+            args = (q, k, v, g, beta, initial_state, eff_scale, use_qk_l2norm_in_kernel)
+            if torch.is_grad_enabled() and any(
+                t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+            ):
+                # The intermediates take about 5 times the memory of the inputs: the backward
+                # recomputes them, so that a model holds those of one layer at a time.
+                y, final = torch_checkpoint(
+                    _gated_deltanet_matmul, *args, use_reentrant=False, preserve_rng_state=False
+                )
+            else:
+                y, final = _gated_deltanet_matmul(*args)
         if cfg.check_faults:
             _check_torch_finite((y, final), "gated_deltanet")
         return (y, final) if return_final_state else y

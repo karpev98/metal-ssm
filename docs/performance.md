@@ -28,6 +28,17 @@ Unless noted: Apple M5, bf16 inputs, one sequence, forward+backward timed as a t
 | 16, 32, 128, 8192 | 38 / 147 ms | 92 / 450 ms | 175 / 742 ms | 815 / 5830 ms | 2219 / 403 MB |
 | 8, 8, 64, 2048 | 4.1 / 13 ms | 13 / 25 ms | 14 / 38 ms | 35 / 99 ms | 90 / 16 MB |
 
+The forward+backward and memory columns above, and the training steps below, were measured while the intermediates were kept for the backward. The backward now recomputes them, which makes a training step slower and keeps far less memory. On M1 Pro, forward+backward and the memory held between the two, on top of the inputs:
+
+| Heads (q/k, v), size, tokens | Kept intermediates | Recomputed (current) | Kernels |
+| :--- | ---: | ---: | ---: |
+| 16, 32, 128, 256 | 27 ms, 69 MB | 34 ms, 2 MB | 187 ms, 13 MB |
+| 16, 32, 128, 2048 | 196 ms, 555 MB | 256 ms, 17 MB | 1521 ms, 101 MB |
+| 16, 32, 128, 8192 | 781 ms, 2220 MB | 1086 ms, 67 MB | 5820 ms, 404 MB |
+| 8, 8, 64, 2048 | 64 ms, 91 MB | 84 ms, 2 MB | 100 ms, 17 MB |
+
+A stack of 8 layers (`d_model` 2048, 16 heads of 128, 2048 tokens, bf16) takes 1.44 / 1.80 / 6.73 s per training step and adds 3.7 / 1.2 / 1.1 GB at its peak, in the same order.
+
 In a whole model (`Qwen3Next`, `d_model` 2048, 3 Gated DeltaNet layers and 1 attention layer, dense MLPs, random weights) on M5 Max, unpatched / patched:
 
 | dtype, tokens | Prefill, 4.57.6 | Training step, 4.57.6 | Prefill, 5.27.1 | Training step, 5.27.1 |

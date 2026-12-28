@@ -1250,3 +1250,24 @@ def test_torch_matmul_path_matches_kernels(seq_len: int, l2norm: bool, scale: fl
     for name, got, want in zip(("out", "state", *names), *results, strict=True):
         err = float((got - want).abs().max() / want.abs().max().clamp_min(1e-12))
         assert err < 2e-5, (name, err)
+
+
+@pytest.mark.requires_torch_mps
+def test_torch_matmul_training_holds_no_intermediates() -> None:
+    """Between forward and backward the dense path keeps little more than its output."""
+    import torch
+
+    rng = np.random.default_rng(78)
+    data = _sample_deltanet_np(rng, batch=1, seq_len=1024, h_k=4, h_v=4, k_dim=64, v_dim=64)
+    args = [
+        torch.tensor(data[n], device="mps", requires_grad=True)
+        for n in ("q", "k", "v", "g", "beta")
+    ]
+    metal_ssm.ops.gated_deltanet(*args).sum().backward()
+    torch.mps.synchronize()
+    before = torch.mps.current_allocated_memory()
+    out = metal_ssm.ops.gated_deltanet(*args)
+    torch.mps.synchronize()
+    held = torch.mps.current_allocated_memory() - before
+    assert held < 3 * out.numel() * out.element_size(), held
+    out.sum().backward()
