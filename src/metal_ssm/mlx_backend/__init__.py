@@ -28,6 +28,10 @@ from metal_ssm.mlx_backend.dispatch import (
     mlx_selective_scan_step,
     mlx_slstm,
 )
+from metal_ssm.mlx_backend.kimi_delta import (
+    mlx_kimi_delta_attention,
+    mlx_kimi_delta_attention_block_step,
+)
 
 __all__ = [
     "mlx_causal_conv1d",
@@ -36,6 +40,8 @@ __all__ = [
     "mlx_gated_deltanet_block_step",
     "mlx_gated_deltanet_quant_step",
     "mlx_gated_deltanet_step",
+    "mlx_kimi_delta_attention",
+    "mlx_kimi_delta_attention_block_step",
     "mlx_linear",
     "mlx_mamba2_block_step",
     "mlx_mamba2_quant_step",

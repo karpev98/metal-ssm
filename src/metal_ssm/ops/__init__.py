@@ -2295,7 +2295,7 @@ def _kda_shapes(op: str, specs: tuple[tuple[str, Any, tuple[int, ...]], ...]) ->
 
 def _kda_reference(op: str, fw: str, pass_kind: str, cfg: Any) -> bool:
     """Whether ``op`` takes the reference path; records the dispatch if so."""
-    if fw == "torch" and not is_op_disabled(op, cfg):
+    if not is_op_disabled(op, cfg):
         return False
     requested_tier, effective_tier = resolve_tier(fw, cfg)
     record_dispatch(
@@ -2337,7 +2337,7 @@ def kimi_delta_attention(
     Returns the output ``(B, L, H, V)`` in the dtype of ``v``; with ``return_final_state``
     also the state, in fp32.  All arguments may differ in dtype: the op computes in fp32.
 
-    The kernels are for PyTorch.  MLX arrays take the reference recurrence, which is
+    Disabling the op (``disabled_ops``) takes the reference recurrence, which is
     differentiable but walks the tokens one at a time.
     """
     op = "kimi_delta_attention"
@@ -2372,8 +2372,8 @@ def kimi_delta_attention(
         if cfg.check_faults:
             _check_ref_faults(res, framework=fw, op_name=op)
         return res
-    backend = importlib.import_module("metal_ssm.torch_backend")
-    return backend.torch_kimi_delta_attention(q, k, v, g, beta, cfg=cfg, **kwargs)
+    backend = importlib.import_module(f"metal_ssm.{fw}_backend")
+    return getattr(backend, f"{fw}_{op}")(q, k, v, g, beta, cfg=cfg, **kwargs)
 
 
 def kimi_delta_attention_block_step(
@@ -2418,7 +2418,7 @@ def kimi_delta_attention_block_step(
     Returns:
         ``(out, next_conv_state, next_state)`` with ``out`` of shape ``(B, H * V)``.
 
-    Decode only: no gradients flow through this op.  MLX arrays take the reference path.
+    Decode only: no gradients flow through this op.
     """
     op = "kimi_delta_attention_block_step"
     fw = _detect_framework(qkv, name="qkv")
@@ -2510,10 +2510,8 @@ def kimi_delta_attention_block_step(
         if cfg.check_faults:
             _check_ref_faults(res, framework=fw, op_name=op)
         return res
-    backend = importlib.import_module("metal_ssm.torch_backend")
-    out, next_conv, next_state = backend.torch_kimi_delta_attention_block_step(
-        *args, cfg=cfg, **kwargs
-    )
+    backend = importlib.import_module(f"metal_ssm.{fw}_backend")
+    out, next_conv, next_state = getattr(backend, f"{fw}_{op}")(*args, cfg=cfg, **kwargs)
     return out, next_conv, next_state
 
 

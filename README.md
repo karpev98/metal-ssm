@@ -142,8 +142,8 @@ Per-family notes, the remote-code details and the checks on the xLSTM-7B, Granit
 | `mamba2_block_step` | Mamba-2 block decode: conv update, SSD step, gate and RMSNorm in one call | — | yes | — |
 | `gated_deltanet`, `gated_deltanet_step` | Gated DeltaNet | yes | `gated_deltanet_step` | yes |
 | `gated_deltanet_block_step` | Gated DeltaNet block decode: conv update, decay and beta activations, delta-rule step, gate and per-head RMSNorm in one call | — | yes | — |
-| `kimi_delta_attention` | Kimi Delta Attention: Gated DeltaNet with a decay per key channel (Metal on PyTorch, reference recurrence on MLX) | yes | — | — |
-| `kimi_delta_attention_block_step` | Kimi Delta Attention block decode: conv update, decay and beta activations, delta-rule step, per-head RMSNorm and gate in one call (Metal on PyTorch) | — | yes | — |
+| `kimi_delta_attention` | Kimi Delta Attention: Gated DeltaNet with a decay per key channel | yes | — | — |
+| `kimi_delta_attention_block_step` | Kimi Delta Attention block decode: conv update, decay and beta activations, delta-rule step, per-head RMSNorm and gate in one call | — | yes | — |
 | `rwkv4` | RWKV-4 WKV (`transformers` `Rwkv` state format) | yes | single-token calls | — |
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |
 | `rwkv7_block_step` | RWKV-7 time-mixing decode: decay, learning-rate and value-mix activations, key normalization, state update, per-head GroupNorm, output correction and gate in one call | — | yes | — |

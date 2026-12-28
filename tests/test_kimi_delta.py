@@ -33,6 +33,8 @@ def _to(fw: str, x: Any, dtype: str = "fp32") -> Any:
 
 
 def _np(x: Any) -> np.ndarray:
+    if isinstance(x, np.ndarray):
+        return x
     if type(x).__module__.startswith("torch"):
         return x.detach().float().cpu().numpy()
     import mlx.core as mx
@@ -96,42 +98,74 @@ def test_op_matches_the_float64_recurrence(fw: str, decay: float, shape: tuple[i
     assert _rel(state, want_state) < 2e-5
 
 
-@pytest.mark.requires_torch_mps
+def _vjp(fw: str, x: list[np.ndarray], dy: np.ndarray, ds: np.ndarray) -> list[np.ndarray]:
+    """Gradients of ``(out * dy).sum() + (state * ds).sum()`` for the arguments in ``x``."""
+
+    def loss(*args: Any) -> Any:
+        out, state = ops.kimi_delta_attention(
+            *args[:5],
+            initial_state=args[5],
+            return_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+        return (out * _to(fw, dy)).sum() + (state * _to(fw, ds)).sum()
+
+    leaves = [_to(fw, t) for t in x]
+    if fw == "torch":
+        loss(*(t.requires_grad_() for t in leaves)).backward()
+        return [_np(t.grad) for t in leaves]
+    import mlx.core as mx
+
+    return [_np(t) for t in mx.grad(loss, argnums=tuple(range(6)))(*leaves)]
+
+
+@pytest.mark.parametrize("fw", FRAMEWORKS)
 @pytest.mark.parametrize("decay", [0.1, 5.0])
-def test_gradients_match_the_reference(decay: float) -> None:
-    x = _inputs(2, 150, 2, 40, 24, decay)
+@pytest.mark.parametrize("shape", [(2, 150, 2, 40, 24), (1, 64, 3, 128, 128), (2, 5, 1, 7, 9)])
+def test_gradients_match_the_reference(fw: str, decay: float, shape: tuple[int, ...]) -> None:
+    x = _inputs(*shape, decay)  # type: ignore[arg-type]
     rng = np.random.default_rng(1)
-    dy, ds = _to("torch", rng.normal(size=x[2].shape)), _to("torch", rng.normal(size=x[5].shape))
-    grads = []
-    for disabled in (frozenset({"kimi_delta_attention"}), frozenset()):
-        leaves = [_to("torch", t).requires_grad_() for t in x]
-        with metal_ssm.override_config(disabled_ops=disabled):
-            out, state = ops.kimi_delta_attention(
-                *leaves[:5],
-                initial_state=leaves[5],
-                return_final_state=True,
-                use_qk_l2norm_in_kernel=True,
-            )
-            ((out * dy).sum() + (state * ds).sum()).backward()
-        grads.append([t.grad for t in leaves])
-    for want, got in zip(*grads, strict=True):
-        assert _rel(got, _np(want)) < 5e-5
+    dy, ds = rng.normal(size=x[2].shape), rng.normal(size=x[5].shape)
+    with metal_ssm.override_config(disabled_ops=frozenset({"kimi_delta_attention"})):
+        want = _vjp(fw, x, dy, ds)
+    metal_ssm.reset_dispatch_telemetry()
+    with metal_ssm.override_config(profile_dispatch=True):
+        got = _vjp(fw, x, dy, ds)
+    paths = {(k[1], k[5]) for k in metal_ssm.get_dispatch_telemetry()}
+    # Autograd of PyTorch runs on its own thread, which does not see the override.
+    assert paths == {("fwd", "metal")} | ({("bwd", "metal")} if fw == "mlx" else set())
+    for g, w in zip(got, want, strict=True):
+        assert _rel(w, g) < 5e-5
 
 
-@pytest.mark.requires_torch_mps
-def test_half_inputs_and_split_sequences() -> None:
-    import torch
-
+@pytest.mark.parametrize("fw", FRAMEWORKS)
+def test_half_inputs_and_split_sequences(fw: str) -> None:
     x = _inputs(2, 100, 2, 32, 32, 0.5)
-    half = [_to("torch", t, "bf16") for t in x[:5]]
+    half = [_to(fw, t, "bf16") for t in x[:5]]
     full, state = ops.kimi_delta_attention(*half, return_final_state=True)
-    assert full.dtype == torch.bfloat16 and state.dtype == torch.float32
+    assert full.dtype == half[0].dtype and state.dtype == _to(fw, x[5]).dtype
     head, mid = ops.kimi_delta_attention(*(t[:, :37] for t in half), return_final_state=True)
     tail, last = ops.kimi_delta_attention(
         *(t[:, 37:] for t in half), initial_state=mid, return_final_state=True
     )
-    assert _rel(torch.cat([head, tail], 1), _np(full)) < 1e-2
-    assert _rel(last, _np(state)) < 1e-5
+    assert _rel(np.concatenate([_np(head), _np(tail)], 1), _np(full)) < 1e-2
+    # MLX multiplies the matrices of half inputs in TF32 on M5.
+    assert _rel(last, _np(state)) < (1e-5 if fw == "torch" else 5e-3)
+
+
+@pytest.mark.requires_mlx
+def test_mlx_compile_and_grad_only_of_some_arguments() -> None:
+    import mlx.core as mx
+
+    x = [_to("mlx", t) for t in _inputs(1, 70, 2, 16, 8, 0.5)[:5]]
+
+    def loss(v: Any, g: Any) -> Any:
+        return mx.square(ops.kimi_delta_attention(x[0], x[1], v, g, x[4])).sum()
+
+    want = mx.grad(loss, argnums=(0, 1))(x[2], x[3])
+    got = mx.compile(mx.grad(loss, argnums=(0, 1)))(x[2], x[3])
+    for g, w in zip(got, want, strict=True):
+        assert _rel(g, _np(w)) < 1e-6
 
 
 # batch, heads, K, V, conv width, conv bias, decay mode, dt bias, norm weight, gate
@@ -223,10 +257,10 @@ def test_block_step(fw: str, dtype: str, case: tuple[Any, ...]) -> None:
         assert _rel(g, w) < tol
 
 
-@pytest.mark.requires_torch_mps
-def test_block_step_fault_checks_and_errors() -> None:
+@pytest.mark.parametrize("fw", FRAMEWORKS)
+def test_block_step_fault_checks_and_errors(fw: str) -> None:
     args, _ = _step_inputs(STEP_CASES[2])
-    inputs = [_to("torch", t) for t in args]
+    inputs = [_to(fw, t) for t in args]
     with pytest.raises(InvalidInputLayoutError):
         ops.kimi_delta_attention_block_step(*inputs, decay_lower_bound=-5.0)
     with pytest.raises(InvalidInputLayoutError):
@@ -241,9 +275,9 @@ def test_block_step_fault_checks_and_errors() -> None:
         ops.kimi_delta_attention_block_step(*inputs)
 
 
-@pytest.mark.requires_torch_mps
-def test_empty_inputs() -> None:
-    x = [_to("torch", t) for t in _inputs(2, 5, 2, 16, 8, 0.1)]
+@pytest.mark.parametrize("fw", FRAMEWORKS)
+def test_empty_inputs(fw: str) -> None:
+    x = [_to(fw, t) for t in _inputs(2, 5, 2, 16, 8, 0.1)]
     out, state = ops.kimi_delta_attention(
         *(t[:, :0] for t in x[:5]), initial_state=x[5], return_final_state=True
     )

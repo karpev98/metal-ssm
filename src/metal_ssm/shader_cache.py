@@ -511,6 +511,29 @@ def _warmup_mlx_single(
         except UnsupportedConfigurationError:
             pass
 
+    if op_filter in (None, "kimi_delta_attention", "kimi_delta_attention_block_step"):
+        try:
+
+            def _kda_loss(*args: Any) -> Any:
+                return mx.sum(ops_mod.kimi_delta_attention(*args))
+
+            shapes = [(1, 64, 1, d) for d in (d_state, d_state, head_dim, d_state)]
+            seqs = [mx.zeros(s, dtype=mx_dtype) for s in (*shapes, (1, 64, 1))]
+            mx.eval(mx.value_and_grad(_kda_loss, argnums=(0, 1, 2, 3, 4))(*seqs))
+            kda_ch = 2 * d_state + head_dim
+            mx.eval(
+                ops_mod.kimi_delta_attention_block_step(
+                    mx.zeros((1, kda_ch), dtype=mx_dtype),
+                    mx.zeros((1, d_state), dtype=mx_dtype),
+                    mx.zeros((1, 1), dtype=mx_dtype),
+                    mx.zeros((1, kda_ch, 3), dtype=mx_dtype),
+                    mx.zeros((1, 1, d_state, head_dim)),
+                    mx.zeros((kda_ch, 4), dtype=mx_dtype),
+                )
+            )
+        except UnsupportedConfigurationError:
+            pass
+
 
 def _warmup_torch_single(
     ops_mod: Any,

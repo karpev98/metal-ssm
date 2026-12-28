@@ -60,6 +60,31 @@ Whole models with random weights: 3 Kimi Delta Attention layers and 1 attention 
 
 A dash is a case that was not run. The released checkpoints have mixture-of-experts MLPs, which take a larger share of the time and were not measured. For cached decoding see [the fused steps](#block-decode-fused-steps).
 
+## Kimi Delta Attention on MLX
+
+`ops.kimi_delta_attention` against the reference recurrence in MLX ops (`disabled_ops=("kimi_delta_attention",)`). 32 heads, K = V = 128, bf16, batch 1, in-kernel q/k normalization; reference / kernels. "Peak" is the peak memory of a training step on M5 Max, above the inputs.
+
+| Tokens | M5 Max, forward | M5 Max, fwd + bwd | M1 Pro, forward | M1 Pro, fwd + bwd | Peak |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1.0 / 1.4 ms | 2.6 / 2.9 ms | 3.3 / 2.9 ms | 10.7 / 5.0 ms | 0.23 / 0.06 GB |
+| 256 | 11.9 / 1.0 ms | 57 / 3.1 ms | 52 / 4.9 ms | 266 / 14.6 ms | 2.48 / 0.29 GB |
+| 2048 | — / 6.3 ms | — / 20 ms | — / 37 ms | — / 115 ms | — / 1.64 GB |
+| 8192 | — / 26 ms | — / 84 ms | — / 157 ms | — / 386 ms | — / 5.05 GB |
+| 32768 | — / 116 ms | — / 358 ms | — | — | — / 19.6 GB |
+
+A dash is a case that was not run. Sequences are padded to whole chunks of 64 tokens, so very short ones gain nothing on M5. fp32 inputs take 13.6 / 42 ms (forward / forward and backward) for 2048 tokens on M5 Max, where they need three TF32 products for each fp32 one, and the same time as bf16 on M1 Pro.
+
+Decoding, ms per token, for 4 layers with the projections of Kimi Linear (width 2304), a two-matrix MLP each and random weights:
+
+| dtype | Chip | Plain MLX | `mx.compile` | Fused step | Fused step in `mx.compile` | Without the block body |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| fp32 | M5 Max | 3.17 | 2.95 | 2.78 | 2.71 | 2.55 |
+| bf16 | M5 Max | 2.39 | 2.08 | 1.93 | 1.92 | 1.77 |
+| fp32 | M1 Pro | 9.23 | 8.09 | 8.58 | 8.22 | 7.63 |
+| bf16 | M1 Pro | 6.33 | 5.52 | 5.59 | 5.17 | 4.69 |
+
+The projections take most of the token, so the whole loop gains 8 to 24% over plain MLX. `mx.compile` alone gets close to the fused step, and on M1 Pro it is slightly faster, except in bf16 when the fused step is compiled too.
+
 ## Gated DeltaNet: tensor-op path vs recompute kernels (MLX)
 
 16 value heads, K = V = 128.
