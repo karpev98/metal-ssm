@@ -76,26 +76,24 @@ def _jamba() -> Any:
     return transformers.JambaForCausalLM(cfg)
 
 
-def _mamba2() -> Any:
-    cfg = transformers.Mamba2Config(
-        vocab_size=512,
-        hidden_size=256,
-        num_hidden_layers=2,
-        num_heads=8,
-        head_dim=64,
-        state_size=64,
-        n_groups=1,
-        expand=2,
-        chunk_size=64,
-    )
-    return transformers.Mamba2ForCausalLM(cfg)
+def _mamba2(**overrides: Any) -> Any:
+    kwargs: dict[str, Any] = {
+        "vocab_size": 512,
+        "hidden_size": 256,
+        "num_hidden_layers": 2,
+        "num_heads": 8,
+        "head_dim": 64,
+        "state_size": 64,
+        "n_groups": 1,
+        "expand": 2,
+        "chunk_size": 64,
+    }
+    return transformers.Mamba2ForCausalLM(transformers.Mamba2Config(**{**kwargs, **overrides}))
 
 
-def _falcon_h1() -> Any:
-    cfg = transformers.FalconH1Config(
-        **_BASE, **_ATTN, **_SSM, num_hidden_layers=2, head_dim=64, mamba_d_ssm=512
-    )
-    return transformers.FalconH1ForCausalLM(cfg)
+def _falcon_h1(**overrides: Any) -> Any:
+    kwargs = {**_BASE, **_ATTN, **_SSM, "num_hidden_layers": 2, "head_dim": 64, "mamba_d_ssm": 512}
+    return transformers.FalconH1ForCausalLM(transformers.FalconH1Config(**{**kwargs, **overrides}))
 
 
 def _bamba() -> Any:
@@ -105,25 +103,25 @@ def _bamba() -> Any:
     return transformers.BambaForCausalLM(cfg)
 
 
-def _zamba2() -> Any:
-    cfg = transformers.Zamba2Config(
-        vocab_size=512,
-        hidden_size=256,
-        intermediate_size=512,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        mamba_d_state=64,
-        mamba_headdim=64,
-        n_mamba_heads=8,
-        mamba_ngroups=1,
-        chunk_size=64,
-        mamba_expand=2,
-        layers_block_type=["mamba", "hybrid"],
-        hybrid_layer_ids=[1],
-        use_mem_rope=False,
-    )
-    return transformers.Zamba2ForCausalLM(cfg)
+def _zamba2(**overrides: Any) -> Any:
+    kwargs: dict[str, Any] = {
+        "vocab_size": 512,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "mamba_d_state": 64,
+        "mamba_headdim": 64,
+        "n_mamba_heads": 8,
+        "mamba_ngroups": 1,
+        "chunk_size": 64,
+        "mamba_expand": 2,
+        "layers_block_type": ["mamba", "hybrid"],
+        "hybrid_layer_ids": [1],
+        "use_mem_rope": False,
+    }
+    return transformers.Zamba2ForCausalLM(transformers.Zamba2Config(**{**kwargs, **overrides}))
 
 
 def _granite_hybrid() -> Any:
@@ -178,7 +176,8 @@ def _xlstm(chunk_size: int = 256) -> Any:
 # RWKV-4 decodes through the same op (one token), so its decode step has no "step" pass.
 _RWKV4_OPS: tuple[set[str], set[str]] = ({"rwkv4"}, set())
 _MAMBA1_OPS = ({"causal_conv1d", "selective_scan"}, {"causal_conv1d_update", "selective_scan"})
-_MAMBA2_OPS = ({"causal_conv1d", "mamba2_ssd"}, {"causal_conv1d_update", "mamba2_step"})
+# Mamba-2 models decode one token on the fused block step.
+_MAMBA2_OPS = ({"causal_conv1d", "mamba2_ssd"}, {"mamba2_block_step"})
 _DELTANET_OPS = (
     {"causal_conv1d", "gated_deltanet"},
     {"causal_conv1d_update", "gated_deltanet_step"},
@@ -209,7 +208,7 @@ def _restore_patches() -> Iterator[None]:
 def _ops(decode: bool) -> set[str]:
     counts: collections.Counter[str] = collections.Counter()
     for key, n in metal_ssm.get_dispatch_telemetry().items():
-        if (key[1] == "step") == decode:
+        if (key[1] in ("step", "block_step")) == decode:
             counts[key[0]] += n
     return set(counts)
 
@@ -249,6 +248,150 @@ def test_patched_inference_matches_and_uses_metal(name: str) -> None:
     for got, want in zip(got_gen.logits, ref_gen.logits, strict=True):
         assert _rel(got, want) < 1e-4
     assert torch.equal(got_gen.sequences, ref_gen.sequences)
+
+
+_MIXERS = (
+    "Mamba2Mixer",
+    "FalconH1Mixer",
+    "BambaMixer",
+    "Zamba2MambaMixer",
+    "GraniteMoeHybridMambaLayer",
+)
+_MAMBA2_SEPARATE = {"causal_conv1d_update", "mamba2_step"}
+# name -> (builder, config overrides, fused op, the separate decode ops it replaces)
+_FUSED_DECODE: dict[str, tuple[Callable[..., Any], dict[str, Any], str, set[str]]] = {
+    "mamba2": (_mamba2, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
+    "mamba2_groups": (_mamba2, {"n_groups": 2}, "mamba2_block_step", _MAMBA2_SEPARATE),
+    # Falcon-H1 has no RMSNorm in the mixer by default; its norm is per group and may
+    # come before or after the gate.
+    "falcon_h1": (_falcon_h1, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
+    "falcon_h1_norm": (
+        _falcon_h1,
+        {"mamba_rms_norm": True, "mamba_n_groups": 2},
+        "mamba2_block_step",
+        _MAMBA2_SEPARATE,
+    ),
+    "falcon_h1_gate_first": (
+        _falcon_h1,
+        {"mamba_rms_norm": True, "mamba_norm_before_gate": False},
+        "mamba2_block_step",
+        _MAMBA2_SEPARATE,
+    ),
+    "bamba": (_bamba, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
+    "zamba2": (_zamba2, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
+    "zamba2_groups": (_zamba2, {"mamba_ngroups": 2}, "mamba2_block_step", _MAMBA2_SEPARATE),
+    "granitemoehybrid": (_granite_hybrid, {}, "mamba2_block_step", _MAMBA2_SEPARATE),
+}
+# Largest difference of a mixer output from the separate kernels, relative to its largest
+# entry: accumulation order in fp32, one rounding per fused stage in the half dtypes.
+_FUSED_DECODE_TOL = {"float32": 1e-5, "bfloat16": 5e-2, "float16": 1e-2}
+
+
+def _forced_decode(model: Any, ids: Any, mask: Any, forced: Any) -> list[Any]:
+    """Outputs of every SSM mixer call while ``model`` decodes the ``forced`` tokens.
+
+    Greedy decoding of a random-weight model flips tokens on rounding differences, so the
+    tokens are fixed: every path sees the same inputs.
+    """
+    import torch
+
+    class _Force(transformers.LogitsProcessor):
+        def __init__(self) -> None:
+            self.step = 0
+
+        def __call__(self, input_ids: Any, scores: Any) -> Any:
+            out = torch.full_like(scores, float("-inf"))
+            out.scatter_(1, forced[self.step][:, None], 0.0)
+            self.step += 1
+            return out
+
+    outs: list[Any] = []
+    hooks = [
+        m.register_forward_hook(lambda _m, _inp, out: outs.append(out.detach().float()))
+        for m in model.modules()
+        if type(m).__name__ in _MIXERS
+    ]
+    try:
+        seq = model.generate(
+            ids,
+            attention_mask=mask,
+            max_new_tokens=len(forced),
+            do_sample=False,
+            pad_token_id=0,
+            logits_processor=transformers.LogitsProcessorList([_Force()]),
+        )
+    finally:
+        for hook in hooks:
+            hook.remove()
+    assert torch.equal(seq[:, ids.shape[1] :], forced.T)
+    return outs
+
+
+@pytest.mark.parametrize("dtype", list(_FUSED_DECODE_TOL))
+@pytest.mark.parametrize("name", list(_FUSED_DECODE))
+def test_cached_decode_runs_on_fused_block_step(name: str, dtype: str) -> None:
+    """One-token cached calls take the fused block step and match the separate kernels,
+    on a left-padded batch."""
+    import torch
+
+    build, overrides, fused_op, separate_ops = _FUSED_DECODE[name]
+    torch.manual_seed(0)
+    model = build(**overrides).to("mps").to(getattr(torch, dtype)).eval()
+    ids = torch.randint(1, 512, (2, 48), device="mps")
+    mask = torch.ones_like(ids)
+    mask[0, :9] = 0
+    forced = torch.randint(1, 512, (5, 2), device="mps")
+
+    def decode_ops() -> dict[str, set[str]]:
+        seen: dict[str, set[str]] = {}
+        for key in metal_ssm.get_dispatch_telemetry():
+            if key[1] in ("step", "block_step"):
+                seen.setdefault(key[0], set()).add(key[5])
+        return seen
+
+    with torch.no_grad(), metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+        with override_config(disabled_ops=(fused_op,)):
+            metal_ssm.reset_dispatch_telemetry()
+            want = _forced_decode(model, ids, mask, forced)
+            assert set(decode_ops()) == separate_ops
+        metal_ssm.reset_dispatch_telemetry()
+        got = _forced_decode(model, ids, mask, forced)
+        assert decode_ops() == {fused_op: {"metal"}}
+
+    assert len(got) == len(want) >= len(forced)
+    worst = 0.0
+    for g, w in zip(got, want, strict=True):
+        assert g.shape == w.shape
+        assert bool(torch.isfinite(g).all())
+        worst = max(worst, float((g - w).abs().max() / w.abs().max()))
+    assert worst <= _FUSED_DECODE_TOL[dtype], worst
+
+
+def test_cached_decode_needing_gradients_keeps_separate_kernels() -> None:
+    """The fused step has no backward: a cached call that needs gradients keeps the model's
+    own branch, and gives the same output."""
+    import torch
+
+    torch.manual_seed(0)
+    model = _mamba2().to("mps").eval()
+    ids = torch.randint(0, 512, (2, 32), device="mps")
+    tok = torch.randint(0, 512, (2, 1), device="mps")
+    pos = torch.tensor([32], device="mps")
+
+    def step(grad: bool) -> tuple[Any, set[str]]:
+        with torch.no_grad():
+            cache = model(ids, use_cache=True).cache_params
+        metal_ssm.reset_dispatch_telemetry()
+        with torch.set_grad_enabled(grad):
+            logits = model(tok, cache_params=cache, cache_position=pos, use_cache=True).logits
+        return logits.detach(), _ops(decode=True)
+
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+        fused, fused_ops = step(grad=False)
+        separate, separate_ops = step(grad=True)
+    assert fused_ops == {"mamba2_block_step"}
+    assert separate_ops == _MAMBA2_SEPARATE
+    assert _rel(fused, separate) < 1e-5
 
 
 @pytest.mark.parametrize("name", list(_MODELS))

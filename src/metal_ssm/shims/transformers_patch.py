@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import importlib
 import importlib.util
@@ -14,6 +15,7 @@ import warnings
 import weakref
 from typing import Any, Self
 
+from metal_ssm.config import get_config, is_op_disabled
 from metal_ssm.shims import causal_conv1d as shim_conv1d
 from metal_ssm.shims import fla as shim_fla
 from metal_ssm.shims import mamba_ssm as shim_mamba
@@ -791,12 +793,201 @@ def _accepted_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in kwargs.items() if k in params}
 
 
-def _make_mamba_mixer_mps_forward(orig_forward: Any) -> Any:
+# -- Fused single-token decode -----------------------------------------------------------
+#
+# A cached one-token call runs everything between the input and output projections of the
+# block in ``ops.mamba2_block_step`` instead of the separate conv-update, state-update and
+# norm calls.  The helpers below return
+# ``_NOT_FUSED`` whenever the call is not exactly the model's own single-token branch (or
+# the fused op cannot take it), and the caller then runs that branch unchanged.
+
+_NOT_FUSED = object()
+
+
+@dataclasses.dataclass(frozen=True)
+class _Mamba2DecodeSpec:
+    """When a Mamba-2 mixer class takes its cached single-token branch, and what precedes it."""
+
+    needs_previous_state: bool = True  # ``cache_params.has_previous_state``
+    needs_cache_position: bool = True  # ``cache_position[0] > 0``
+    masks_input: bool = True  # ``apply_mask_to_padding_states`` before ``in_proj``
+    scaled_projection: bool = False  # Falcon-H1 ``ssm_in_multiplier`` / ``mup_vector``
+
+
+_MAMBA2_DECODE_SPECS: dict[str, _Mamba2DecodeSpec] = {
+    "Mamba2Mixer": _Mamba2DecodeSpec(needs_previous_state=False),
+    "FalconH1Mixer": _Mamba2DecodeSpec(scaled_projection=True),
+    "BambaMixer": _Mamba2DecodeSpec(),
+    "GraniteMoeHybridMambaLayer": _Mamba2DecodeSpec(),
+    "Zamba2MambaMixer": _Mamba2DecodeSpec(needs_cache_position=False, masks_input=False),
+}
+
+
+def _needs_grad(module: Any, hidden_states: Any) -> bool:
+    torch = sys.modules["torch"]
+    if not torch.is_grad_enabled():
+        return False
+    return bool(hidden_states.requires_grad) or any(p.requires_grad for p in module.parameters())
+
+
+# ``cache_position[0] > 0`` waits for the GPU, and every layer of the model asks it about the
+# same tensor: (weak reference, tensor version, answer) of the last one read.
+_POSITION_MEMO: list[tuple[Any, int, bool] | None] = [None]
+
+
+def _past_first_position(cache_position: Any) -> bool:
+    memo = _POSITION_MEMO[0]
+    version = int(cache_position._version)
+    if memo is not None and memo[0]() is cache_position and memo[1] == version:
+        return memo[2]
+    answer = bool(cache_position[0] > 0)
+    _POSITION_MEMO[0] = (weakref.ref(cache_position), version, answer)
+    return answer
+
+
+def _commit_conv_state(conv_state: Any, next_window: Any, hist_len: int) -> None:
+    """Write the fused step's ``KW - 1`` window back into a cache state of any length."""
+    state_len = int(conv_state.shape[2])
+    if state_len == hist_len:
+        conv_state.copy_(next_window)
+    else:
+        torch = sys.modules["torch"]
+        kept = conv_state[:, :, 1 : state_len - hist_len + 1]
+        conv_state.copy_(torch.cat([kept, next_window], dim=2))
+
+
+def _mamba2_fused_decode(
+    self: Any,
+    spec: _Mamba2DecodeSpec,
+    mod: types.ModuleType,
+    hidden_states: Any,
+    cache_params: Any,
+    cache_position: Any,
+    attention_mask: Any,
+) -> Any:
+    """The cached one-token branch of a Mamba-2 mixer on ``ops.mamba2_block_step``."""
+    if cache_params is None or hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
+        return _NOT_FUSED
+    if spec.needs_previous_state and not getattr(cache_params, "has_previous_state", False):
+        return _NOT_FUSED
+    if spec.needs_cache_position and cache_position is None:
+        return _NOT_FUSED
+    cfg = get_config()
+    if cfg.disabled_ops and is_op_disabled("mamba2_block_step", cfg):
+        return _NOT_FUSED
+
+    ops = importlib.import_module("metal_ssm.ops")
+    conv_state = cache_params.conv_states[self.layer_idx]
+    ssm_state = cache_params.ssm_states[self.layer_idx]
+    weight = self.conv1d.weight  # (conv_dim, 1, KW)
+    io_dt = hidden_states.dtype
+    batch = int(hidden_states.shape[0])
+    hist_len = int(weight.shape[-1]) - 1
+    d_inner = int(self.intermediate_size)
+    norm = getattr(self, "norm", None) if getattr(self, "mamba_rms_norm", True) else None
+    if (
+        ssm_state.ndim != 4
+        or conv_state.ndim != 3
+        or conv_state.shape[0] != batch
+        or ssm_state.shape[0] != batch
+        or not 1 <= hist_len <= 3
+        or conv_state.shape[2] < hist_len
+        or conv_state.dtype != io_dt
+        or ssm_state.dtype != io_dt
+        or weight.dtype != io_dt
+        or self.activation not in ("silu", "swish")
+        or self.in_proj.out_features != d_inner + int(self.conv_dim) + int(self.num_heads)
+        or ssm_state.shape[3] > ops._BLOCK_STEP_MAX_D_STATE
+        or batch * d_inner * int(ssm_state.shape[3]) >= ops._BLOCK_STEP_MAX_STATE_ELEMS
+        or (norm is not None and tuple(norm.weight.shape) != (d_inner,))
+        or _needs_grad(self, hidden_states)
+    ):
+        return _NOT_FUSED
+    if spec.needs_cache_position and not _past_first_position(cache_position):
+        return _NOT_FUSED
+
+    if spec.masks_input:
+        hidden_states = mod.apply_mask_to_padding_states(hidden_states, attention_mask)
+        if hidden_states.shape[1] != 1:
+            return _NOT_FUSED
+    if spec.scaled_projection:
+        hidden_states = hidden_states * self.ssm_in_multiplier
+    zxbcdt = self.in_proj(hidden_states)
+    if spec.scaled_projection:
+        zxbcdt = zxbcdt * self.mup_vector
+    zxbcdt = zxbcdt.squeeze(1)
+    if zxbcdt.dtype != io_dt:  # autocast
+        return _NOT_FUSED
+
+    if norm is None:
+        norm_kwargs: dict[str, Any] = {"rmsnorm": False}
+    else:
+        group_size = getattr(norm, "group_size", None)
+        if group_size is None and getattr(norm, "n_groups", 1) != 1:
+            group_size = d_inner // int(norm.n_groups)
+        norm_kwargs = {
+            "norm_weight": norm.weight,
+            "norm_eps": float(norm.variance_epsilon),
+            "norm_group_size": group_size,
+            "norm_before_gate": bool(getattr(norm, "norm_before_gate", False)),
+        }
+    window = conv_state
+    if conv_state.shape[2] != hist_len:
+        window = conv_state[:, :, -hist_len:].contiguous()
+    torch = sys.modules["torch"]
+    y, next_window, next_ssm = ops.mamba2_block_step(
+        zxbcdt,
+        window,
+        ssm_state,
+        weight.squeeze(1),
+        self.conv1d.bias,
+        -torch.exp(self.A_log.float()),
+        self.D,
+        dt_bias=self.dt_bias,
+        dt_softplus=True,
+        conv_activation=self.activation,
+        **norm_kwargs,
+    )
+    # The model's kernels update both cache states in place.
+    _commit_conv_state(conv_state, next_window, hist_len)
+    ssm_state.copy_(next_ssm)
+    return self.out_proj(y)[:, None]
+
+
+def _forward_arg(names: tuple[str, ...], name: str, args: tuple[Any, ...], kwargs: Any) -> Any:
+    if name in kwargs:
+        return kwargs[name]
+    try:
+        idx = names.index(name)
+    except ValueError:
+        return None
+    return args[idx] if idx < len(args) else None
+
+
+def _make_mamba_mixer_mps_forward(
+    orig_forward: Any,
+    spec: _Mamba2DecodeSpec | None = None,
+    mod: types.ModuleType | None = None,
+) -> Any:
+    names = tuple(inspect.signature(orig_forward).parameters)[1:]
+
     @functools.wraps(orig_forward)
     def _wrapped_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
         hidden_states = _extract_hidden_states(args, kwargs)
         fast = getattr(self, "cuda_kernels_forward", None)
         if _is_mps_tensor(hidden_states) and fast is not None:
+            if spec is not None and mod is not None:
+                out = _mamba2_fused_decode(
+                    self,
+                    spec,
+                    mod,
+                    hidden_states,
+                    _forward_arg(names, "cache_params", args, kwargs),
+                    _forward_arg(names, "cache_position", args, kwargs),
+                    _forward_arg(names, "attention_mask", args, kwargs),
+                )
+                if out is not _NOT_FUSED:
+                    return out
             return fast(*args, **_accepted_kwargs(fast, kwargs))
         return orig_forward(self, *args, **kwargs)
 
@@ -994,7 +1185,9 @@ class TransformersPatchContext:
                 if cls_name == "Qwen3NextGatedDeltaNet":
                     mixer_cls.forward = _make_deltanet_mps_forward(orig_fwd)
                 else:
-                    mixer_cls.forward = _make_mamba_mixer_mps_forward(orig_fwd)
+                    mixer_cls.forward = _make_mamba_mixer_mps_forward(
+                        orig_fwd, _MAMBA2_DECODE_SPECS.get(cls_name), mod
+                    )
 
         for mod_path, fn_name, make in _TARGET_MODULE_FUNCTIONS:
             try:
@@ -1099,6 +1292,12 @@ def patch_hf_models() -> TransformersPatchContext:
     product unless ``fp32_matmul_precision="high"``, which runs large fp32 layers on a
     TF32 tensor-op kernel on M5 -- see there.  That includes the projections and MLPs of
     the attention layers of hybrid models; the attention product itself stays on PyTorch.
+
+    A cached one-token call of the Mamba-2 models (Mamba-2, Falcon-H1, Bamba, Zamba2, Granite
+    4.0 hybrid) runs on the fused ``ops.mamba2_block_step`` when no gradient is needed;
+    disabling that op (``disabled_ops``) keeps the separate conv-update, state-update and
+    norm kernels.
+
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
     classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
     since that model binds its kernels when the layer is constructed.  Falcon-Mamba training
