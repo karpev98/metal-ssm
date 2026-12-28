@@ -1,10 +1,11 @@
-"""Hugging Face Mamba-2 / Qwen3-Next cached decode: separate kernels vs the fused block step.
+"""Hugging Face Mamba-2 / Nemotron-H / Qwen3-Next cached decode: separate kernels vs the fused block step.
 
 Builds a randomly initialized ``transformers`` model on ``mps``, patches it with
 ``metal_ssm.patch_hf_models()`` and lets ``generate`` decode fixed tokens (batch 1, one
 synchronization per token) after a short prefill.  Every state-space layer then runs its
 one-token step as the separate conv-update, state-update and norm calls (the block step
 disabled) or as one ``mamba2_block_step`` / ``gated_deltanet_block_step`` (the default).
+The unpatched model is timed on the same tokens.  Nemotron-H needs ``transformers`` 5.
 
 The time per token is what ``generate`` takes between two tokens: embedding, the layers'
 projections and MLPs, the LM head and the generation loop are included in both figures.
@@ -14,7 +15,7 @@ The Qwen3-Next model has dense MLPs by default.  ``--experts N`` gives it the sp
 mixture-of-experts MLPs of the released checkpoints (two of ``N`` experts per token).  The
 model's own routing synchronizes with the GPU for every expert; the patch reads the chosen
 experts once per MoE layer, and a third row then times the fused step with the model's
-routing.  A rounding difference that changes the chosen expert changes the logits.
+routing (``transformers`` 4 only: 5 runs the experts on a grouped matmul).  A rounding difference that changes the chosen expert changes the logits.
 
 Examples::
 
@@ -26,6 +27,7 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import statistics
 import time
 import warnings
@@ -39,7 +41,12 @@ from metal_ssm.config import override_config
 from metal_ssm.shims import transformers_patch
 
 _DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
-_FUSED_OP = {"mamba2": "mamba2_block_step", "qwen3_next": "gated_deltanet_block_step"}
+_FUSED_OP = {
+    "mamba2": "mamba2_block_step",
+    "nemotron_h": "mamba2_block_step",
+    "qwen3_next": "gated_deltanet_block_step",
+}
+_V5 = int(transformers.__version__.split(".")[0]) >= 5
 
 
 def _build(arch: str, d_model: int, layers: int, vocab: int, experts: int = 0) -> Any:
@@ -55,6 +62,24 @@ def _build(arch: str, d_model: int, layers: int, vocab: int, experts: int = 0) -
             n_groups=1,
         )
         return transformers.Mamba2ForCausalLM(cfg)
+    if arch == "nemotron_h":
+        # Every fourth layer is full attention.
+        cfg = transformers.NemotronHConfig(
+            vocab_size=vocab,
+            hidden_size=d_model,
+            intermediate_size=2 * d_model,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=d_model // 8,
+            layer_types=["attention" if i % 4 == 3 else "mamba" for i in range(layers)],
+            ssm_state_size=128,
+            mamba_num_heads=2 * d_model // 64,
+            mamba_head_dim=64,
+            mamba_n_groups=1,
+            mamba_d_conv=4,
+            mamba_expand=2,
+        )
+        return transformers.NemotronHForCausalLM(cfg)
     # Qwen3-Next proportions: key width d_model, value width 2 * d_model, heads of 128, and
     # every fourth layer full attention (its cache needs at least one).
     cfg = transformers.Qwen3NextConfig(
@@ -155,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         ("separate", (_FUSED_OP[args.arch],), False),
         ("fused", (), False),
     ]
-    if args.arch == "qwen3_next" and args.experts:
+    if args.arch == "qwen3_next" and args.experts and not _V5:
         forms.append(("fused, model routing", (), True))
 
     mlp = f", {args.experts} experts" if args.arch == "qwen3_next" and args.experts else ""
@@ -166,14 +191,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     best: dict[str, tuple[float, float]] = {}
     last: dict[str, torch.Tensor] = {}
-    with metal_ssm.patch_hf_models():
-        for _ in range(args.reps):
-            for name, disabled, model_routing in forms:
+    forms.insert(0, ("unpatched", (), False))
+    for _ in range(args.reps):
+        for name, disabled, model_routing in forms:
+            patch = contextlib.nullcontext if name == "unpatched" else metal_ssm.patch_hf_models
+            with patch():
                 times, logits = _decode(model, prompt, forced, args.warmup, disabled, model_routing)
-                lo, med = min(times) * 1e6, statistics.median(times) * 1e6
-                prev = best.get(name, (lo, med))
-                best[name] = (min(lo, prev[0]), min(med, prev[1]))
-                last[name] = logits
+            lo, med = min(times) * 1e6, statistics.median(times) * 1e6
+            prev = best.get(name, (lo, med))
+            best[name] = (min(lo, prev[0]), min(med, prev[1]))
+            last[name] = logits
     for name, _disabled, _model_routing in forms:
         print(f"  {name:21s} min {best[name][0]:7.0f}  median {best[name][1]:7.0f}")
     sep, fused = best["separate"], best["fused"]

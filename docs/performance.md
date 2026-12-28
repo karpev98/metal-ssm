@@ -101,6 +101,19 @@ On the same input tokens the fp32 logits of the two forms agree to 5e-7. In bf16
 
 About half of the Mamba-2 gain is not the kernel: the model reads `cache_position[0] > 0` in every layer, which waits for the GPU each time, and the fused path reads it once per token (on M1 Pro fp32 the fused path is 1.15 times faster with the read in every layer and 1.4 times with one read). Qwen3-Next gains less because its projections, MLPs and LM head take most of the token. With the sparse mixture-of-experts MLPs of the released Qwen3-Next checkpoints (8 experts, 2 per token) the bf16 rows become 4.45 / 4.17 ms on M5 Max and 10.67 / 10.10 ms on M1 Pro. The model's own routing synchronizes with the GPU for every expert and then takes more than the layers (6.79 and 15.85 ms with the fused step); the patch reads the chosen experts once per MoE layer and gives the same logits bit for bit, 1.6 times faster. On the same tokens the fp32 logits of the two forms agree to 1e-6; in bf16 they differ by 2 to 3% of the largest logit, and the layer outputs of both are equally far from an fp32 run. Reproduce with `benchmarks/bench_hf_decode.py` (`--arch mamba2` or `--arch qwen3_next`, `--experts 8`).
 
+The figures above are for `transformers` 4.57. Version 5 no longer reads the cache position and runs the experts on a grouped matmul, so there the unpatched models are faster to begin with and the gain comes from the kernels alone. `transformers` 5.27.1, M5 Max, same setup, median ms per token:
+
+| Model, dtype | Unpatched | Separate kernels | Fused step | Fused vs unpatched |
+| :--- | ---: | ---: | ---: | ---: |
+| `Mamba2`, fp32 | 2.09 | 2.10 | 1.64 | 1.28× |
+| `Mamba2`, bf16 | 2.01 | 2.03 | 1.54 | 1.31× |
+| `NemotronH` (`d_model` 1024, 3 Mamba-2 layers and 1 attention layer), fp32 | 1.98 | 1.98 | 1.62 | 1.22× |
+| `NemotronH`, bf16 | 1.88 | 1.88 | 1.50 | 1.25× |
+| `Qwen3Next`, bf16 | 3.36 | 3.17 | 2.82 | 1.19× |
+| `Qwen3Next`, 8 experts, bf16 | 3.76 | 3.61 | 3.23 | 1.16× |
+
+Reproduce with `benchmarks/bench_hf_decode.py` (`--arch mamba2`, `--arch nemotron_h` or `--arch qwen3_next`).
+
 The gain is CPU-side dispatch overhead; the kernels themselves were already cheap. What remains is mostly the projections: the same loop with the block body removed takes 1.16 ms (M5 Max) and 3.56 ms (M1 Pro) for Gated DeltaNet in MLX fp32, and 0.44 and 1.02 ms for Mamba-2, so the Gated DeltaNet block has little left to fuse. Not measured on M2–M4. Reproduce with `benchmarks/bench_block_decode.py` (`--arch mamba2`, `--arch gated_deltanet` or `--arch rwkv7`).
 
 On PyTorch the separate decode ops (`causal_conv1d_update`, `mamba2_step`, `gated_deltanet_step`, `selective_scan_step`, single-token `rwkv7`, ...) reuse their kernel parameter buffers between calls: uploading a fresh one from the host costs about 0.2 ms per call on MPS, several times the kernel itself. With the buffers cached, the three-op PyTorch Mamba-2 rows above went from 4.83 / 4.76 / 14.65 ms to the figures shown on M1 Pro and from 2.16 / 2.16 / 6.40 ms on M5 Max, and a Mamba-1 block step (`d_model` 768, M1 Pro) from 0.85 to 0.38 ms per layer.
