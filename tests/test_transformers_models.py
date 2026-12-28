@@ -250,6 +250,9 @@ def test_patched_inference_matches_and_uses_metal(name: str) -> None:
 
 
 _MIXERS = (
+    "MambaMixer",
+    "FalconMambaMixer",
+    "JambaMambaMixer",
     "Mamba2Mixer",
     "FalconH1Mixer",
     "BambaMixer",
@@ -422,6 +425,49 @@ def test_patched_training_step_matches(name: str) -> None:
         if n in ref:
             assert p.grad is not None, n
             assert float((p.grad - ref[n]).abs().max()) <= 1e-4 * scale, n
+
+
+_AUTOCAST = [n for n in _MODELS if n not in ("rwkv", "xlstm")]
+
+
+@pytest.mark.parametrize("name", _AUTOCAST)
+def test_patched_under_autocast(name: str) -> None:
+    """Under ``torch.autocast`` the kernels get half activations with the fp32 weights and
+    cache states of the model: inference, cached decoding and a training step match the
+    unpatched model."""
+    import torch
+
+    build, (prefill_ops, _) = _MODELS[name]
+    torch.manual_seed(0)
+    model = build().to("mps").eval()
+    ids = torch.randint(0, 512, (2, 96), device="mps")
+    forced = torch.randint(1, 512, (3, 2), device="mps")
+
+    def run() -> tuple[Any, list[Any], dict[str, Any]]:
+        with torch.autocast("mps", dtype=torch.float16):
+            with torch.no_grad():
+                logits = model(ids).logits
+                decoded = _forced_decode(model, ids, torch.ones_like(ids), forced)
+            model.zero_grad()
+            model(ids, labels=ids).loss.backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        return logits, decoded, grads
+
+    ref, ref_decoded, ref_grads = run()
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+        metal_ssm.reset_dispatch_telemetry()
+        out, decoded, grads = run()
+        assert prefill_ops <= _ops(decode=False), metal_ssm.get_dispatch_telemetry()
+        assert _ops(decode=True), metal_ssm.get_dispatch_telemetry()
+
+    assert _rel(out, ref) < 5e-3
+    assert len(decoded) == len(ref_decoded) > 0
+    for got, want in zip(decoded, ref_decoded, strict=True):
+        assert _rel(got, want) < 1e-2
+    scale = max(float(g.abs().max()) for g in ref_grads.values())
+    assert set(grads) == set(ref_grads)
+    for n, g in grads.items():
+        assert float((g - ref_grads[n]).abs().max()) <= 1e-2 * scale, n
 
 
 @pytest.mark.parametrize("name", ["qwen3_next", "bamba"])

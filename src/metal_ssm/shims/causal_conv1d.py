@@ -6,6 +6,7 @@ import importlib
 from typing import Any, Literal
 
 from metal_ssm.exceptions import InvalidInputLayoutError, UnsupportedConfigurationError
+from metal_ssm.shims._dtypes import as_dtype_of
 
 __all__ = [
     "causal_conv1d_fn",
@@ -48,6 +49,7 @@ def causal_conv1d_fn(
 
     act = _normalize_activation(activation)
     need_final = bool(return_final_states or final_states_out is not None)
+    weight, bias, initial_states = as_dtype_of(x, weight, bias, initial_states)
 
     # Zero-copy channel-first (B, D, L) -> sequence-first (B, L, D) view via stride metadata
     is_mlx = type(x).__module__.startswith("mlx")
@@ -129,6 +131,7 @@ def causal_conv1d_update(
 
     idx_long = conv_state_indices.long() if conv_state_indices is not None else None
     working_full = conv_state.index_select(0, idx_long) if idx_long is not None else conv_state
+    weight, bias, working_full = as_dtype_of(x, weight, bias, working_full)
 
     # Extract ordered (B, D, K - 1) rolling window when circular cache_seqlens is used
     if cache_seqlens is not None and hist_len > 0:

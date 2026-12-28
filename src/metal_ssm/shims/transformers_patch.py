@@ -1397,6 +1397,9 @@ def patch_hf_models() -> TransformersPatchContext:
     ``ops.gated_deltanet_block_step`` when no gradient is needed; disabling that op
     (``disabled_ops``) keeps the separate conv-update, state-update and norm kernels.
 
+    Under ``torch.autocast`` the kernels take the dtype of the activations: parameters and
+    cache states are cast to it.
+
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
     classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
     since that model binds its kernels when the layer is constructed.  Falcon-Mamba training

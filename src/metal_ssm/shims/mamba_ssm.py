@@ -9,6 +9,7 @@ import sys
 from typing import Any, Literal
 
 from metal_ssm.exceptions import InvalidInputLayoutError, UnsupportedConfigurationError
+from metal_ssm.shims._dtypes import as_dtype_of
 
 __all__ = [
     "RMSNormGated",
@@ -51,6 +52,7 @@ def mamba_chunk_scan_combined(
     """Drop-in replacement for ``mamba_ssm.ops.triton.ssd_combined.mamba_chunk_scan_combined``."""
     ops = importlib.import_module("metal_ssm.ops")
     need_final = bool(return_final_states or return_varlen_states)
+    dt, B, C, z, initial_states = as_dtype_of(x, dt, B, C, z, initial_states)
     res = ops.mamba2_ssd(
         x,
         dt,
@@ -233,6 +235,7 @@ def selective_state_update(
 
     idx_long = state_batch_indices.long() if state_batch_indices is not None else None
     active_state = state.index_select(0, idx_long) if idx_long is not None else state
+    dt_2d, B_3d, C_3d, z, active_state = as_dtype_of(x, dt_2d, B_3d, C_3d, z, active_state)
 
     out, next_state = ops.mamba2_step(
         x,

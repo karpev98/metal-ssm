@@ -6,6 +6,8 @@ import importlib
 import warnings
 from typing import Any
 
+from metal_ssm.shims._dtypes import as_dtype_of
+
 __all__ = [
     "chunk_gated_delta_rule",
     "chunk_rwkv6",
@@ -58,6 +60,7 @@ def chunk_gated_delta_rule(
         g = _transpose_3d_head_first(g)
         beta = _transpose_3d_head_first(beta)
 
+    k, v, g, beta, initial_state = as_dtype_of(q, k, v, g, beta, initial_state)
     res = ops.gated_deltanet(
         q,
         k,
@@ -128,6 +131,9 @@ def fused_recurrent_gated_delta_rule(
         v_step = v[:, 0]
         g_step = g[:, 0]
         beta_step = beta[:, 0]
+        k_step, v_step, g_step, beta_step, initial_state = as_dtype_of(
+            q_step, k_step, v_step, g_step, beta_step, initial_state
+        )
         out_step, next_state = ops.gated_deltanet_step(
             q_step,
             k_step,
@@ -189,6 +195,7 @@ def _finish_head_first_recurrent(
     use_qk_l2norm_in_kernel: bool,
     cu_seqlens: Any,
 ) -> tuple[Any, Any]:
+    k, v, g, beta, initial_state = as_dtype_of(q, k, v, g, beta, initial_state)
     res = ops.gated_deltanet(
         q,
         k,
