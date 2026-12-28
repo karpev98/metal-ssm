@@ -9,6 +9,7 @@ from __future__ import annotations
 import collections
 from collections.abc import Callable, Iterator
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -425,6 +426,93 @@ def test_patched_training_step_matches(name: str) -> None:
         if n in ref:
             assert p.grad is not None, n
             assert float((p.grad - ref[n]).abs().max()) <= 1e-4 * scale, n
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float16"])
+def test_qwen3_next_moe_routing_reads_experts_once(dtype: str) -> None:
+    """Few token rows: the experts are routed from one read of the top-k indices, with
+    the model's exact result.  More rows keep the model's routing."""
+    import torch
+    from transformers.models.qwen3_next import modeling_qwen3_next
+
+    cfg = transformers.Qwen3NextConfig(
+        hidden_size=256,
+        num_experts=8,
+        num_experts_per_tok=3,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+    )
+    torch.manual_seed(0)
+    block = modeling_qwen3_next.Qwen3NextSparseMoeBlock(cfg).to("mps", getattr(torch, dtype))
+    block.eval()
+    one_hot = torch.nn.functional.one_hot  # only the model's routing builds an expert mask
+    for shape, routed_by_patch in (
+        ((1, 1), True),
+        ((3, 1), True),
+        ((2, 7), True),
+        ((2, 40), False),
+    ):
+        x = torch.randn(*shape, 256, device="mps", dtype=getattr(torch, dtype))
+        with torch.no_grad():
+            want, want_logits = block(x)
+            with (
+                metal_ssm.patch_hf_models(),
+                mock.patch.object(torch.nn.functional, "one_hot", wraps=one_hot) as spy,
+            ):
+                got, got_logits = block(x)
+        assert spy.called != routed_by_patch, shape
+        assert torch.equal(got, want), shape
+        assert torch.equal(got_logits, want_logits), shape
+
+    # A call that needs gradients keeps the model's routing.
+    x = torch.randn(1, 1, 256, device="mps", dtype=getattr(torch, dtype))
+    with (
+        metal_ssm.patch_hf_models(),
+        mock.patch.object(torch.nn.functional, "one_hot", wraps=one_hot) as spy,
+    ):
+        block(x)[0].sum().backward()
+    assert spy.called
+    assert block.gate.weight.grad is not None
+
+
+def test_granite_moe_skips_experts_without_rows() -> None:
+    """The patched Granite MoE runs a linear layer only for the experts that got rows."""
+    import torch
+    from transformers.models.granitemoehybrid import modeling_granitemoehybrid
+
+    cfg = transformers.GraniteMoeHybridConfig(
+        hidden_size=256, intermediate_size=64, num_local_experts=16, num_experts_per_tok=3
+    )
+    torch.manual_seed(0)
+    moe = modeling_granitemoehybrid.GraniteMoeHybridMoE(cfg).to("mps").eval()
+    for param in moe.parameters():  # the expert weights are allocated uninitialized
+        torch.nn.init.normal_(param, std=0.05)
+    linear = torch.nn.functional.linear
+    for shape in ((1, 1), (2, 1), (2, 9)):
+        x = torch.randn(*shape, 256, device="mps")
+        with torch.no_grad():
+            with mock.patch.object(torch.nn.functional, "linear", wraps=linear) as spy:
+                want, want_logits = moe(x)
+            assert spy.call_count == 1 + 2 * 16  # the router and two layers per expert
+            with (
+                metal_ssm.patch_hf_models(),
+                mock.patch.object(torch.nn.functional, "linear", wraps=linear) as spy,
+            ):
+                got, got_logits = moe(x)
+        hit = int(want_logits.topk(3, dim=1).indices.unique().numel())
+        assert spy.call_count == 1 + 2 * hit, shape
+        # Not bit for bit: ``index_add`` of several experts into one row is not
+        # deterministic on MPS, in the unpatched model either.
+        assert _rel(got, want) < 1e-6, shape
+        assert torch.equal(got_logits, want_logits), shape
+
+    x = torch.randn(2, 5, 256, device="mps", requires_grad=True)
+    moe(x)[0].sum().backward()
+    want_grad = x.grad.clone()
+    x.grad = None
+    with metal_ssm.patch_hf_models():
+        moe(x)[0].sum().backward()
+    assert _rel(x.grad, want_grad) < 1e-6
 
 
 _AUTOCAST = [n for n in _MODELS if n not in ("rwkv", "xlstm")]

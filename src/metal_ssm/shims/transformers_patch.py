@@ -651,10 +651,120 @@ def _make_mlstm_backend_forward(orig_forward: Any) -> Any:
     return _forward
 
 
-# Modules whose recurrence is a method of a backend class: (module, class name, wrapper).
+# -- Mixture-of-experts routing ----------------------------------------------------------
+#
+# The sparse MoE blocks of the hybrid models wait for the GPU while they route: Qwen3-Next
+# once to list the experts that were chosen and then twice for each of them (its index and
+# its tokens), which costs more than the layers when one token is decoded.
+
+# A call with more token rows keeps the model's own routing (the waits no longer matter).
+_MOE_ROUTING_MAX_ROWS = 64
+
+
+def _make_qwen3_next_moe_forward(orig_forward: Any) -> Any:
+    """``Qwen3NextSparseMoeBlock.forward`` that reads the chosen experts once.
+
+    The same experts see the same rows with the same weights as in the model; only the
+    bookkeeping (which rows go to which expert) is done on the CPU from one read of the
+    top-k indices.
+    """
+
+    @functools.wraps(orig_forward)
+    def _forward(self: Any, hidden_states: Any) -> Any:
+        if (
+            not _is_mps_tensor(hidden_states)
+            or hidden_states.ndim != 3
+            or hidden_states.shape[0] * hidden_states.shape[1] > _MOE_ROUTING_MAX_ROWS
+            or hidden_states.shape[0] * hidden_states.shape[1] == 0
+            or _needs_grad(self, hidden_states)
+        ):
+            return orig_forward(self, hidden_states)
+        torch = sys.modules["torch"]
+        batch_size, sequence_length, hidden_dim = hidden_states.shape
+        hidden_states = hidden_states.reshape(-1, hidden_dim)
+        router_logits = self.gate(hidden_states)
+        routing_weights = torch.softmax(router_logits, dim=1, dtype=torch.float)
+        routing_weights, selected_experts = torch.topk(routing_weights, self.top_k, dim=-1)
+        if self.norm_topk_prob:
+            routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
+        routing_weights = routing_weights.to(hidden_states.dtype)
+
+        hits: dict[int, list[tuple[int, int]]] = {}
+        for row, picks in enumerate(selected_experts.tolist()):
+            for slot, expert_idx in enumerate(picks):
+                hits.setdefault(expert_idx, []).append((row, slot))
+        final_hidden_states = torch.zeros_like(hidden_states)
+        for expert_idx in sorted(hits):  # the model's order
+            expert_layer = self.experts[expert_idx]
+            chosen = hits[expert_idx]
+            if len(chosen) == 1:
+                row, slot = chosen[0]
+                weight = routing_weights[row : row + 1, slot : slot + 1]
+                out = expert_layer(hidden_states[row : row + 1]) * weight
+                final_hidden_states[row : row + 1] += out.to(hidden_states.dtype)
+                continue
+            # Several rows go through the expert in one call, in the model's order.
+            chosen.sort(key=lambda hit: (hit[1], hit[0]))
+            rows = torch.tensor([row for row, _ in chosen], device=hidden_states.device)
+            slots = torch.tensor([slot for _, slot in chosen], device=hidden_states.device)
+            out = expert_layer(hidden_states[rows]) * routing_weights[rows, slots, None]
+            final_hidden_states.index_add_(0, rows, out.to(hidden_states.dtype))
+
+        shared_expert_output = self.shared_expert(hidden_states)
+        shared_expert_output = (
+            torch.sigmoid(self.shared_expert_gate(hidden_states)) * shared_expert_output
+        )
+        final_hidden_states = final_hidden_states + shared_expert_output
+        return final_hidden_states.reshape(batch_size, sequence_length, hidden_dim), router_logits
+
+    return _forward
+
+
+def _make_granite_parallel_experts_forward(orig_forward: Any) -> Any:
+    """``GraniteMoeHybridParallelExperts.forward`` that skips the experts without rows.
+
+    The model runs a linear layer for every expert, on an empty input for those that no
+    token chose; ``expert_size`` (already on the CPU) says which ones have rows.
+    """
+
+    @functools.wraps(orig_forward)
+    def _forward(self: Any, inputs: Any, expert_size: Any) -> Any:
+        if (
+            not _is_mps_tensor(inputs)
+            or not isinstance(expert_size, list)
+            or len(expert_size) != self.num_experts
+            or sum(expert_size) != inputs.shape[0]
+            or inputs.shape[0] == 0
+        ):
+            return orig_forward(self, inputs, expert_size)
+        torch = sys.modules["torch"]
+        linear = torch.nn.functional.linear
+        outputs = []
+        start = 0
+        for expert_idx, rows in enumerate(expert_size):
+            if rows:
+                outputs.append(linear(inputs[start : start + rows], self.weight[expert_idx]))
+                start += rows
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+
+    return _forward
+
+
+# Classes whose ``forward`` is replaced: (module, class name, wrapper).  The xLSTM backends
+# hold the mLSTM recurrence; the MoE classes only route.
 _TARGET_CLASS_FORWARDS: tuple[tuple[str, str, Any], ...] = (
     ("transformers.models.xlstm.modeling_xlstm", "xLSTMBackend", _make_mlstm_backend_forward),
     ("mlstm_kernels.torch.backend_module", "mLSTMBackend", _make_mlstm_backend_forward),
+    (
+        "transformers.models.qwen3_next.modeling_qwen3_next",
+        "Qwen3NextSparseMoeBlock",
+        _make_qwen3_next_moe_forward,
+    ),
+    (
+        "transformers.models.granitemoehybrid.modeling_granitemoehybrid",
+        "GraniteMoeHybridParallelExperts",
+        _make_granite_parallel_experts_forward,
+    ),
 )
 
 # Models whose ``nn.Linear`` layers are routed through ``metal_ssm.ops.linear``: the
@@ -1396,6 +1506,10 @@ def patch_hf_models() -> TransformersPatchContext:
     4.0 hybrid) and of Qwen3-Next runs on the fused ``ops.mamba2_block_step`` /
     ``ops.gated_deltanet_block_step`` when no gradient is needed; disabling that op
     (``disabled_ops``) keeps the separate conv-update, state-update and norm kernels.
+
+    The sparse mixture-of-experts MLP of Qwen3-Next reads the chosen experts once per call
+    (up to 64 token rows, no gradient needed) instead of waiting for the GPU for every
+    expert, with the same result bit for bit; the Granite one skips experts without rows.
 
     Under ``torch.autocast`` the kernels take the dtype of the activations: parameters and
     cache states are cast to it.

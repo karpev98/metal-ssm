@@ -11,9 +11,10 @@ projections and MLPs, the LM head and the generation loop are included in both f
 Both forms decode the same tokens, so their logits can be compared.
 
 The Qwen3-Next model has dense MLPs by default.  ``--experts N`` gives it the sparse
-mixture-of-experts MLPs of the released checkpoints (two of ``N`` experts per token): their
-routing synchronizes with the GPU for every expert and then takes most of the time per
-token, and a rounding difference that changes the chosen expert changes the logits.
+mixture-of-experts MLPs of the released checkpoints (two of ``N`` experts per token).  The
+model's own routing synchronizes with the GPU for every expert; the patch reads the chosen
+experts once per MoE layer, and a third row then times the fused step with the model's
+routing.  A rounding difference that changes the chosen expert changes the logits.
 
 Examples::
 
@@ -35,6 +36,7 @@ import transformers
 
 import metal_ssm
 from metal_ssm.config import override_config
+from metal_ssm.shims import transformers_patch
 
 _DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 _FUSED_OP = {"mamba2": "mamba2_block_step", "qwen3_next": "gated_deltanet_block_step"}
@@ -92,21 +94,34 @@ class _Clock(transformers.LogitsProcessor):
 
 
 def _decode(
-    model: Any, prompt: torch.Tensor, forced: torch.Tensor, warmup: int, disabled: tuple[str, ...]
+    model: Any,
+    prompt: torch.Tensor,
+    forced: torch.Tensor,
+    warmup: int,
+    disabled: tuple[str, ...],
+    model_routing: bool = False,
 ) -> tuple[list[float], torch.Tensor]:
     """Times per token (s) and the logits of every timed step."""
     clock = _Clock(forced)
-    with override_config(disabled_ops=disabled), torch.no_grad():
-        out = model.generate(
-            prompt,
-            attention_mask=torch.ones_like(prompt),
-            max_new_tokens=len(forced),
-            do_sample=False,
-            pad_token_id=0,
-            logits_processor=transformers.LogitsProcessorList([clock]),
-            return_dict_in_generate=True,
-            output_logits=True,
-        )
+    # The patch routes MoE calls of up to this many token rows itself; 0 leaves them all
+    # to the model.
+    max_rows = transformers_patch._MOE_ROUTING_MAX_ROWS
+    if model_routing:
+        transformers_patch._MOE_ROUTING_MAX_ROWS = 0
+    try:
+        with override_config(disabled_ops=disabled), torch.no_grad():
+            out = model.generate(
+                prompt,
+                attention_mask=torch.ones_like(prompt),
+                max_new_tokens=len(forced),
+                do_sample=False,
+                pad_token_id=0,
+                logits_processor=transformers.LogitsProcessorList([clock]),
+                return_dict_in_generate=True,
+                output_logits=True,
+            )
+    finally:
+        transformers_patch._MOE_ROUTING_MAX_ROWS = max_rows
     stamps = clock.stamps
     times = [b - a for a, b in zip(stamps[warmup:-1], stamps[warmup + 1 :], strict=True)]
     logits = torch.stack([step[0].float() for step in out.logits[warmup + 1 :]])
@@ -136,7 +151,12 @@ def main(argv: list[str] | None = None) -> int:
     model = model.to("mps", _DTYPES[args.dtype]).eval()
     prompt = torch.randint(1, args.vocab, (1, args.prompt), device="mps")
     forced = torch.randint(1, args.vocab, (args.warmup + args.tokens + 1,), device="mps")
-    forms = (("separate", (_FUSED_OP[args.arch],)), ("fused", ()))
+    forms: list[tuple[str, tuple[str, ...], bool]] = [
+        ("separate", (_FUSED_OP[args.arch],), False),
+        ("fused", (), False),
+    ]
+    if args.arch == "qwen3_next" and args.experts:
+        forms.append(("fused, model routing", (), True))
 
     mlp = f", {args.experts} experts" if args.arch == "qwen3_next" and args.experts else ""
     print(
@@ -148,16 +168,19 @@ def main(argv: list[str] | None = None) -> int:
     last: dict[str, torch.Tensor] = {}
     with metal_ssm.patch_hf_models():
         for _ in range(args.reps):
-            for name, disabled in forms:
-                times, logits = _decode(model, prompt, forced, args.warmup, disabled)
+            for name, disabled, model_routing in forms:
+                times, logits = _decode(model, prompt, forced, args.warmup, disabled, model_routing)
                 lo, med = min(times) * 1e6, statistics.median(times) * 1e6
                 prev = best.get(name, (lo, med))
                 best[name] = (min(lo, prev[0]), min(med, prev[1]))
                 last[name] = logits
-    for name, _disabled in forms:
-        print(f"  {name:9s} min {best[name][0]:7.0f}  median {best[name][1]:7.0f}")
+    for name, _disabled, _model_routing in forms:
+        print(f"  {name:21s} min {best[name][0]:7.0f}  median {best[name][1]:7.0f}")
     sep, fused = best["separate"], best["fused"]
-    print(f"  speedup   min {sep[0] / fused[0]:.2f}x  median {sep[1] / fused[1]:.2f}x")
+    print(f"  {'speedup':21s} min {sep[0] / fused[0]:.2f}x  median {sep[1] / fused[1]:.2f}x")
+    if "fused, model routing" in last:
+        same_bits = bool(torch.equal(last["fused, model routing"], last["fused"]))
+        print(f"  patched routing gives the model's logits bit for bit: {same_bits}")
     want, got = last["separate"], last["fused"]
     diff = float((got - want).abs().max() / want.abs().max())
     same = float((got.argmax(-1) == want.argmax(-1)).float().mean())

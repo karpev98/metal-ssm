@@ -16,6 +16,12 @@ The fused step is taken only when the call is the model's own single-token branc
 
 In fp32 the fused and separate paths agree to rounding (1e-6 on the logits). In bf16 and fp16 the fused kernel rounds once per stage where the separate kernels round every intermediate tensor, so layer outputs differ by a few percent of their largest entry in bf16, as far as either is from an fp32 run. On a model with sparse MoE MLPs (Qwen3-Next, Granite) such a difference can change the expert chosen for a token.
 
+## Mixture-of-experts routing
+
+The sparse MLPs of `Qwen3Next` and `GraniteMoeHybrid` wait for the GPU while they route. Qwen3-Next asks, for every expert of every MoE layer, which token rows chose it; with 8 experts that is 8 waits per layer for a token that uses 2 of them. For a call of up to 64 token rows that needs no gradient, the patch reads the chosen experts once per layer and runs only those, in the model's order, so the result is the model's bit for bit. Per token that is 1.6 times faster on a 4-layer bf16 model with 8 experts ([measurements](performance.md#block-decode-fused-steps)). Longer calls and calls that need gradients keep the model's routing.
+
+Granite sorts the rows by expert and reads the group sizes once per layer already; the patch only skips the experts that got no row, which the model runs on empty tensors (1 to 5% of a token with 32 experts). The one read per layer remains.
+
 ## Autocast
 
 The patched models run under `torch.autocast("mps", dtype=torch.float16)` or `torch.bfloat16`: prefill, `generate` and training steps. Autocast hands the kernels activations in the half dtype together with fp32 parameters and cache states; the kernel entry points of the patch cast those to the dtype of the activations, as the framework's own ops do under autocast. Logits and gradients stay within 1e-2 of the unpatched autocast run (fp16; bf16 is coarser). A cached token usually takes the separate kernels there, because the cache states are not in the dtype of the layer input. For decoding, a model converted to the half dtype (`model.to(torch.bfloat16)`) is the faster choice.
