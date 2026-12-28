@@ -31,6 +31,16 @@ h = h + out_proj(y)
 
 Chunked Gated DeltaNet over head-last inputs, with fp32 WY (Householder) triangular solves, optional in-kernel q/k L2 normalization, a recomputing backward and a single-step decode.
 
+`gated_deltanet_block_step` is the fused decode path for a whole Gated DeltaNet block (the Qwen3-Next layout): it takes the projections before the short convolution, `qkv` of shape `(B, 2 * H_k * K + H_v * V)` laid out `[q | k | v]`, together with the per-head decay input `a` and beta input `b` (both `(B, H_v)`), and does everything up to `o_proj`. One kernel runs the causal-conv update over `[q | k | v]`, the decay `A * softplus(a + dt_bias)` and `beta = sigmoid(b)`, the optional q/k L2 normalization and the delta-rule state update with its readout; the per-head RMSNorm and `SiLU(gate)` follow in the same call. It replaces `causal_conv1d_update` + `gated_deltanet_step` + `rmsnorm_gated` and the framework activations between them, keeps intermediate values in fp32, and returns new state tensors (inputs are not modified). Conv widths 2 to 4, `H_k` dividing `H_v`, norm weight of shape `(V,)` or `(H_v * V,)`, decode only (no gradients). Without `A`, `a` is taken as the log decay itself.
+
+```python
+out, conv_state, state = ops.gated_deltanet_block_step(
+    qkv, a, b, conv_state, state, conv_weight, conv_bias, gate,
+    A=A, dt_bias=dt_bias, norm_weight=norm_weight, norm_eps=1e-6,
+)
+h = h + o_proj(out)
+```
+
 ## `rwkv4`
 
 RWKV-4 WKV recurrence per channel, with `w = -exp(time_decay)` and `u = time_first`:

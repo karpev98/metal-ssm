@@ -10,6 +10,7 @@
 //     4) deltanet_decode_step       (L = 1 exact e^{g_t} state readout + update)
 //     5) deltanet_recompute_bwd     (<= 24 KB SRAM; reverse-chunk state-recompute bwd)
 //     6) deltanet_quant_decode_step (L = 1 group-64 uint4 GEMV + delta step)
+//     7) deltanet_block_decode_step (L = 1 conv update over [q | k | v] + delta step)
 //
 // Exact Gated DeltaNet equations:
 //   Single-step:
@@ -2196,6 +2197,179 @@ inline void deltanet_quant_decode_step_impl(
 }
 
 // -----------------------------------------------------------------------------
+// 7. Fused Block Decode Step (deltanet_block_decode_step_impl, L = 1)
+//    One dispatch for the kernel part of a Gated DeltaNet block decode step:
+//      causal-conv update over [q | k | v]  ->  decay / beta  ->  delta-rule state update
+//      ->  out = S_t^T * (scale * q).
+//    qkv:        (B, C)  laid out [q | k | v], C = 2 * H_k * K + H_v * V
+//    conv_state: (B, C, KW - 1)   conv_weight: (C, KW)   conv_bias: (C,)
+//    a_in, b_in: (B, H_v)  decay and beta inputs (see slots [8]..[11])
+//    state:      (B, H_v, K, V)
+//    -> out: (B, H_v * V), next_conv: (B, C, KW - 1), next_state: (B, H_v, K, V)
+//    Launch: threadgroup_size = (32, 8, 1), threadgroups = (ceil_div(HEAD_DIM, 8), H_v, batch)
+//    Row 0 of each threadgroup evaluates the convolved (and optionally L2-normalized) q / k of
+//    its key head plus the head's decay and beta once into threadgroup memory
+//    (2 * D_STATE + 2 floats); every thread then reads them from there.
+//    Parameter slots that differ from the table at the top of this file:
+//      [1]  = conv_width (2..4), [2] = has_conv_bias, [3] = conv_activation (1 = SiLU)
+//      [8]  = decay mode: 0 -> g = a_in, 1 -> g = A[h] * softplus(a_in + dt_bias[h])
+//      [9]  = has_dt_bias
+//      [10] = beta mode: 0 -> beta = b_in, 1 -> beta = sigmoid(b_in)
+//      [11] = beta_scale bits (multiplies beta)
+//    Offsets are 32-bit; the dispatchers route B * H_v * K * V >= 2^32 to the reference path.
+// -----------------------------------------------------------------------------
+
+template <
+    typename QkvPtr,
+    typename APtr,
+    typename BPtr,
+    typename CStPtr,
+    typename CWPtr,
+    typename CBPtr,
+    typename ALogPtr,
+    typename DtBiasPtr,
+    typename StPtr,
+    typename ParamsPtr>
+inline void deltanet_block_decode_step_impl(
+    QkvPtr qkv,
+    APtr a_in,
+    BPtr b_in,
+    CStPtr conv_state,
+    CWPtr conv_weight,
+    CBPtr conv_bias,
+    ALogPtr A,
+    DtBiasPtr dt_bias,
+    StPtr state_in,
+    ParamsPtr params,
+    device IOStorageT* out,
+    device IOStorageT* next_conv,
+    device IOStorageT* next_state,
+    uint3 tgid,
+    uint3 tid,
+    threadgroup float* s_qk)
+{
+    const uint batch = params[0];
+    const uint conv_width = metal::clamp(params[1], 1u, 4u);
+    const uint has_conv_bias = params[2];
+    const uint conv_act = params[3];
+    const uint num_v_heads = params[4];
+    const uint heads_per_group = metal::max(params[5], 1u);
+    const float scale = as_type<float>(params[6]);
+    const uint use_qk_l2norm = params[7];
+    const uint decay_mode = params[8];
+    const uint has_dt_bias = params[9];
+    const uint beta_sigmoid = params[10];
+    const float beta_scale = as_type<float>(params[11]);
+
+    const uint lane = tid.x;
+    const uint row = tid.y;
+    const uint p = tgid.x * 8u + row;
+    const uint h_v = tgid.y;
+    const uint b = tgid.z;
+    const bool live = (b < batch) && (h_v < num_v_heads);
+
+    const uint num_k_heads = num_v_heads / heads_per_group;
+    const uint h_k = h_v / heads_per_group;
+    const uint key_dim = num_k_heads * uint(D_STATE);
+    const uint conv_ch = 2u * key_dim + num_v_heads * uint(HEAD_DIM);
+    const uint state_len = conv_width - 1u;
+    const uint row_base = b * conv_ch;
+    const uint hv_idx = b * num_v_heads + h_v;
+
+    if (live && row == 0u) {
+        // One threadgroup per key head advances the conv state of the shared q / k channels.
+        const bool owner = (tgid.x == 0u) && (h_v == h_k * heads_per_group);
+        float q_sq = 0.0f;
+        float k_sq = 0.0f;
+        for (uint m = lane; m < uint(D_STATE); m += 32u) {
+            const uint q_ch = h_k * uint(D_STATE) + m;
+            const uint k_ch = key_dim + q_ch;
+            const float q_m = block_conv_step_tap(
+                conv_state, conv_weight, conv_bias, qkv, next_conv,
+                (row_base + q_ch) * state_len, q_ch * conv_width,
+                row_base + q_ch, q_ch, state_len, has_conv_bias, conv_act, owner);
+            const float k_m = block_conv_step_tap(
+                conv_state, conv_weight, conv_bias, qkv, next_conv,
+                (row_base + k_ch) * state_len, k_ch * conv_width,
+                row_base + k_ch, k_ch, state_len, has_conv_bias, conv_act, owner);
+            s_qk[m] = q_m;
+            s_qk[uint(D_STATE) + m] = k_m;
+            q_sq = fma(q_m, q_m, q_sq);
+            k_sq = fma(k_m, k_m, k_sq);
+        }
+        float q_sc = scale;
+        float k_sc = 1.0f;
+        if (use_qk_l2norm != 0u) {
+            q_sc *= metal::rsqrt(simd_sum(q_sq) + 1.0e-6f);
+            k_sc = metal::rsqrt(simd_sum(k_sq) + 1.0e-6f);
+        }
+        for (uint m = lane; m < uint(D_STATE); m += 32u) {
+            s_qk[m] *= q_sc;
+            s_qk[uint(D_STATE) + m] *= k_sc;
+        }
+        if (lane == 0u) {
+            // Decay and beta are per head: evaluate them once per threadgroup.
+            float g_h = io_to_float(a_in[hv_idx]);
+            if (decay_mode != 0u) {
+                const float raw = g_h + ((has_dt_bias != 0u) ? dt_bias[h_v] : 0.0f);
+                const float sp = (raw > 20.0f) ? raw : metal::log(1.0f + metal::exp(raw));
+                g_h = A[h_v] * sp;
+            }
+            float beta_h = io_to_float(b_in[hv_idx]);
+            if (beta_sigmoid != 0u) {
+                beta_h = sigmoid_f32(beta_h);
+            }
+            s_qk[2u * uint(D_STATE)] = safe_exp(g_h);
+            s_qk[2u * uint(D_STATE) + 1u] = beta_h * beta_scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!live || p >= uint(HEAD_DIM)) {
+        return;
+    }
+
+    const uint v_ch = 2u * key_dim + h_v * uint(HEAD_DIM) + p;
+    float v_p = 0.0f;
+    if (lane == 0u) {
+        v_p = block_conv_step_tap(
+            conv_state, conv_weight, conv_bias, qkv, next_conv,
+            (row_base + v_ch) * state_len, v_ch * conv_width,
+            row_base + v_ch, v_ch, state_len, has_conv_bias, conv_act, true);
+    }
+    v_p = simd_broadcast_first(v_p);
+
+    const float alpha = s_qk[2u * uint(D_STATE)];
+    const float beta_t = s_qk[2u * uint(D_STATE) + 1u];
+    const uint st_base = hv_idx * uint(D_STATE) * uint(HEAD_DIM) + p;
+
+    // Each lane keeps its rows of the decayed state column in registers between the
+    // prediction and the update, so the state is read once.
+    float s_dec[(D_STATE + 31) / 32];
+    float dot_sk_part = 0.0f;
+    uint j = 0u;
+    for (uint m = lane; m < uint(D_STATE); m += 32u, ++j) {
+        const float s_prev = alpha * io_to_float(state_in[st_base + m * uint(HEAD_DIM)]);
+        s_dec[j] = s_prev;
+        dot_sk_part = fma(s_prev, s_qk[uint(D_STATE) + m], dot_sk_part);
+    }
+    const float delta_p = beta_t * (v_p - simd_sum(dot_sk_part));
+
+    float out_part = 0.0f;
+    j = 0u;
+    for (uint m = lane; m < uint(D_STATE); m += 32u, ++j) {
+        const float s_new = fma(s_qk[uint(D_STATE) + m], delta_p, s_dec[j]);
+        next_state[st_base + m * uint(HEAD_DIM)] = float_to_io(s_new);
+        out_part = fma(s_new, s_qk[m], out_part);
+    }
+
+    const float out_p = simd_sum(out_part);
+    if (lane == 0u) {
+        out[hv_idx * uint(HEAD_DIM) + p] = float_to_io(out_p);
+    }
+}
+
+// -----------------------------------------------------------------------------
 // MLX Body Helper Macros (METAL_SSM_TORCH_KERNEL == 0)
 // -----------------------------------------------------------------------------
 
@@ -2273,6 +2447,15 @@ inline void deltanet_quant_decode_step_impl(
         MA_IO_CONST_PTR(g_in), MA_IO_CONST_PTR(beta_in), MA_IO_CONST_PTR(state_in), \
         MA_CONST_PTR(uint, params), MA_IO_PTR(out), MA_IO_PTR(next_state), \
         threadgroup_position_in_grid, thread_position_in_threadgroup)
+
+#define METAL_SSM_MLX_DELTANET_BLOCK_DECODE_STEP_CALL(qkv, a_in, b_in, conv_state, conv_weight, conv_bias, A, dt_bias, state_in, params, out, next_conv, next_state) \
+    threadgroup float _ma_s_blk_qk[2 * D_STATE + 2]; \
+    deltanet_block_decode_step_impl( \
+        MA_IO_CONST_PTR(qkv), MA_IO_CONST_PTR(a_in), MA_IO_CONST_PTR(b_in), \
+        MA_IO_CONST_PTR(conv_state), MA_IO_CONST_PTR(conv_weight), MA_IO_CONST_PTR(conv_bias), \
+        MA_CONST_PTR(float, A), MA_CONST_PTR(float, dt_bias), MA_IO_CONST_PTR(state_in), \
+        MA_CONST_PTR(uint, params), MA_IO_PTR(out), MA_IO_PTR(next_conv), MA_IO_PTR(next_state), \
+        threadgroup_position_in_grid, thread_position_in_threadgroup, _ma_s_blk_qk)
 
 // -----------------------------------------------------------------------------
 // PyTorch MPS Kernel Entry Wrappers (METAL_SSM_TORCH_KERNEL == 1)
@@ -2442,6 +2625,29 @@ kernel void deltanet_quant_decode_step(
     deltanet_quant_decode_step_impl(
         u_in, qweight, w_scales, w_zeros, q_in, k_in, g_in, beta_in, state_in,
         params, out, next_state, tgid, tid);
+}
+
+kernel void deltanet_block_decode_step(
+    const device IOStorageT* qkv [[buffer(0)]],
+    const device IOStorageT* a_in [[buffer(1)]],
+    const device IOStorageT* b_in [[buffer(2)]],
+    const device IOStorageT* conv_state [[buffer(3)]],
+    const device IOStorageT* conv_weight [[buffer(4)]],
+    const device IOStorageT* conv_bias [[buffer(5)]],
+    const device float* A [[buffer(6)]],
+    const device float* dt_bias [[buffer(7)]],
+    const device IOStorageT* state_in [[buffer(8)]],
+    const device uint* params [[buffer(9)]],
+    device IOStorageT* out [[buffer(10)]],
+    device IOStorageT* next_conv [[buffer(11)]],
+    device IOStorageT* next_state [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]])
+{
+    threadgroup float s_qk[2 * D_STATE + 2];
+    deltanet_block_decode_step_impl(
+        qkv, a_in, b_in, conv_state, conv_weight, conv_bias, A, dt_bias, state_in,
+        params, out, next_conv, next_state, tgid, tid, s_qk);
 }
 
 #endif  // METAL_SSM_TORCH_KERNEL

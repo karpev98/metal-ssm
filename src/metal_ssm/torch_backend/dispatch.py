@@ -4049,6 +4049,212 @@ def torch_gated_deltanet(
     return out
 
 
+def torch_gated_deltanet_block_step(
+    qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    conv_state: torch.Tensor,
+    state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: torch.Tensor | None = None,
+    gate: torch.Tensor | None = None,
+    *,
+    A: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    beta_sigmoid: bool = True,
+    beta_scale: float = 1.0,
+    conv_activation: str = "silu",
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    rmsnorm: bool = True,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-5,
+    cfg: RuntimeConfig | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch the fused Gated DeltaNet block decode step on MPS.
+
+    One kernel replaces the ``causal_conv1d_update`` over ``[q | k | v]``, the decay / beta
+    activations and ``gated_deltanet_step``; the per-head gated RMSNorm is a handful of
+    framework ops, because its reduction spans threadgroups.
+    """
+    for name, t in (
+        ("qkv", qkv),
+        ("a", a),
+        ("b", b),
+        ("conv_state", conv_state),
+        ("state", state),
+        ("conv_weight", conv_weight),
+        ("conv_bias", conv_bias),
+        ("gate", gate),
+        ("A", A),
+        ("dt_bias", dt_bias),
+        ("norm_weight", norm_weight),
+    ):
+        if t is not None and t.device.type != "mps":
+            _ensure_mps_tensor(t, name)
+
+    if cfg is None:
+        cfg = get_config()
+    orig_dtype = qkv.dtype
+    device = qkv.device
+    io_dtype = _torch_dtype_to_io_name(orig_dtype, "gated_deltanet_block_step")
+    requested_tier, effective_tier = resolve_tier("torch", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+
+    batch, h_v, k_dim, v_dim = (int(d) for d in state.shape)
+    val_dim = h_v * v_dim
+    conv_ch, conv_width = int(conv_weight.shape[0]), int(conv_weight.shape[1])
+    h_k = (conv_ch - val_dim) // (2 * k_dim)
+    eff_scale = (k_dim**-0.5) if scale is None else float(scale)
+
+    lib, cache_hit = _get_torch_shader(
+        "gated_deltanet",
+        "block_step",
+        "gated_deltanet.metal",
+        "deltanet_block_decode_step",
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+        head_dim=v_dim,
+        d_state=k_dim,
+    )
+    if cfg.profile_dispatch:
+        record_dispatch(
+            op_name="gated_deltanet_block_step",
+            pass_kind="block_step",
+            framework="torch",
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="metal",
+            cache_hit=cache_hit,
+        )
+
+    if batch == 0:
+        return (
+            torch.empty((0, val_dim), dtype=orig_dtype, device=device),
+            conv_state.clone(),
+            state.clone(),
+        )
+
+    params_key = (
+        "gdn",
+        device,
+        batch,
+        conv_width,
+        conv_bias is not None,
+        conv_activation != "none",
+        h_v,
+        h_k,
+        eff_scale,
+        use_qk_l2norm_in_kernel,
+        A is not None,
+        dt_bias is not None,
+        beta_sigmoid,
+        beta_scale,
+    )
+    params = _TORCH_BLOCK_STEP_PARAMS.get(params_key)
+    if params is None:
+        params = _make_params_tensor(
+            [
+                batch,
+                conv_width,
+                1 if conv_bias is not None else 0,
+                1 if conv_activation != "none" else 0,
+                h_v,
+                h_v // h_k,
+                _f32_to_u32_bits(eff_scale),
+                1 if use_qk_l2norm_in_kernel else 0,
+                1 if A is not None else 0,
+                1 if (A is not None and dt_bias is not None) else 0,
+                1 if beta_sigmoid else 0,
+                _f32_to_u32_bits(beta_scale),
+            ],
+            device=device,
+        )
+        if len(_TORCH_BLOCK_STEP_PARAMS) >= 64:
+            _TORCH_BLOCK_STEP_PARAMS.clear()
+        _TORCH_BLOCK_STEP_PARAMS[params_key] = params
+
+    f32 = torch.float32
+    with torch.no_grad():
+        qkv_k = _to_kernel_io(qkv, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        a_k = _to_kernel_io(a.to(orig_dtype), bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        b_k = _to_kernel_io(b.to(orig_dtype), bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        cs_k = _to_kernel_io(conv_state, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        cw_k = _to_kernel_io(conv_weight, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        cb_k = (
+            _to_kernel_io(conv_bias, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+            if conv_bias is not None
+            else _alloc_kernel_io(
+                (1,), orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16, device=device
+            )
+        )
+        st_k = _to_kernel_io(state, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+        A_f32 = (
+            A.to(f32).contiguous() if A is not None else torch.empty((1,), dtype=f32, device=device)
+        )
+        dtb_f32 = (
+            dt_bias.to(f32).contiguous()
+            if (A is not None and dt_bias is not None)
+            else torch.empty((1,), dtype=f32, device=device)
+        )
+
+        out_k = _alloc_kernel_io(
+            (batch, val_dim), orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16, device=device
+        )
+        conv_k = _alloc_kernel_io(
+            (batch, conv_ch, conv_width - 1),
+            orig_dtype=orig_dtype,
+            bitcast_bf16=bitcast_bf16,
+            device=device,
+        )
+        next_k = _alloc_kernel_io(
+            (batch, h_v, k_dim, v_dim),
+            orig_dtype=orig_dtype,
+            bitcast_bf16=bitcast_bf16,
+            device=device,
+        )
+
+        lib.deltanet_block_decode_step(
+            qkv_k,
+            a_k,
+            b_k,
+            cs_k,
+            cw_k,
+            cb_k,
+            A_f32,
+            dtb_f32,
+            st_k,
+            params,
+            out_k,
+            conv_k,
+            next_k,
+            threads=(_ceil_div(v_dim, 8) * 32, h_v * 8, batch),
+            group_size=(32, 8, 1),
+        )
+
+        out = _from_kernel_io(out_k, orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16)
+        next_conv = _from_kernel_io(conv_k, orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16)
+        next_state = _from_kernel_io(next_k, orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16)
+
+        if rmsnorm or gate is not None:
+            o_f32 = out.to(f32)
+            if rmsnorm:
+                u = o_f32.view(batch, h_v, v_dim)
+                u = u * torch.rsqrt(u.square().mean(dim=-1, keepdim=True) + norm_eps)
+                if norm_weight is not None and int(norm_weight.shape[0]) == v_dim:
+                    u = u * norm_weight.to(f32)
+                o_f32 = u.view(batch, val_dim)
+                if norm_weight is not None and int(norm_weight.shape[0]) != v_dim:
+                    o_f32 = o_f32 * norm_weight.to(f32)
+            if gate is not None:
+                o_f32 = o_f32 * torch.nn.functional.silu(gate.to(f32))
+            out = o_f32.to(orig_dtype)
+
+    if cfg.check_faults:
+        _check_torch_finite((out, next_state), "gated_deltanet_block_step")
+    return out, next_conv, next_state
+
+
 def torch_gated_deltanet_step(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -6748,6 +6954,7 @@ __all__ = [
     "torch_causal_conv1d",
     "torch_causal_conv1d_update",
     "torch_gated_deltanet",
+    "torch_gated_deltanet_block_step",
     "torch_gated_deltanet_quant_step",
     "torch_gated_deltanet_step",
     "torch_linear",

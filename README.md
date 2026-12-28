@@ -133,6 +133,7 @@ Per-family notes, the remote-code details and the checks on the xLSTM-7B, Granit
 | `mamba2_ssd`, `mamba2_step` | Mamba-2 SSD | yes | `mamba2_step` | yes |
 | `mamba2_block_step` | Mamba-2 block decode: conv update, SSD step, gate and RMSNorm in one call | — | yes | — |
 | `gated_deltanet`, `gated_deltanet_step` | Gated DeltaNet | yes | `gated_deltanet_step` | yes |
+| `gated_deltanet_block_step` | Gated DeltaNet block decode: conv update, decay and beta activations, delta-rule step, gate and per-head RMSNorm in one call | — | yes | — |
 | `rwkv4` | RWKV-4 WKV (`transformers` `Rwkv` state format) | yes | single-token calls | — |
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |
 | `selective_scan`, `selective_scan_step` | Mamba-1 selective scan (S6), `d_state <= 16` | yes | `selective_scan_step` | — |

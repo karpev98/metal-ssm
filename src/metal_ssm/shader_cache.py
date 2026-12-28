@@ -59,6 +59,7 @@ _DEFAULT_SHADER_FILES: dict[str, str] = {
     "gated_deltanet": "gated_deltanet.metal",
     "gated_deltanet_step": "gated_deltanet.metal",
     "gated_deltanet_quant_step": "gated_deltanet.metal",
+    "gated_deltanet_block_step": "gated_deltanet.metal",
     "varlen_tile_map": "varlen_tile_map.metal",
     "rwkv4": "rwkv4.metal",
     "rwkv7": "rwkv7.metal",
@@ -109,6 +110,10 @@ _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
     ("gated_deltanet_quant_step", "fwd"): "deltanet_quant_decode_step",
     ("gated_deltanet_quant_step", "step"): "deltanet_quant_decode_step",
     ("gated_deltanet_quant_step", "quant_step"): "deltanet_quant_decode_step",
+    ("gated_deltanet", "block_step"): "deltanet_block_decode_step",
+    ("gated_deltanet_block_step", "fwd"): "deltanet_block_decode_step",
+    ("gated_deltanet_block_step", "step"): "deltanet_block_decode_step",
+    ("gated_deltanet_block_step", "block_step"): "deltanet_block_decode_step",
     ("gated_deltanet", "bwd"): "deltanet_recompute_bwd",
     ("varlen_tile_map", "fwd"): "build_varlen_tile_map",
     ("rwkv4", "fwd"): "rwkv4_fwd",
@@ -451,7 +456,12 @@ def _warmup_mlx_single(
         except UnsupportedConfigurationError:
             pass
 
-    if op_filter in (None, "gated_deltanet", "gated_deltanet_step"):
+    if op_filter in (
+        None,
+        "gated_deltanet",
+        "gated_deltanet_step",
+        "gated_deltanet_block_step",
+    ):
         try:
             q_d = mx.zeros((1, 64, 1, d_state), dtype=mx_dtype)
             k_d = mx.zeros((1, 64, 1, d_state), dtype=mx_dtype)
@@ -476,6 +486,17 @@ def _warmup_mlx_single(
                 q_d[:, 0], k_d[:, 0], v_d[:, 0], g_d[:, 0], beta_d[:, 0], st_d
             )
             mx.eval(out_ds, next_ds)
+
+            qkv_ch = 2 * d_state + 2 * head_dim
+            blk_d = ops_mod.gated_deltanet_block_step(
+                mx.zeros((1, qkv_ch), dtype=mx_dtype),
+                g_d[:, 0],
+                beta_d[:, 0],
+                mx.zeros((1, qkv_ch, 3), dtype=mx_dtype),
+                st_d,
+                mx.zeros((qkv_ch, 4), dtype=mx_dtype),
+            )
+            mx.eval(blk_d)
         except UnsupportedConfigurationError:
             pass
 
@@ -575,7 +596,12 @@ def _warmup_torch_single(
         except UnsupportedConfigurationError:
             pass
 
-    if op_filter in (None, "gated_deltanet", "gated_deltanet_step"):
+    if op_filter in (
+        None,
+        "gated_deltanet",
+        "gated_deltanet_step",
+        "gated_deltanet_block_step",
+    ):
         try:
             for disable_fused in (False, True):
                 with override_config(disable_fused_tiles=disable_fused):
@@ -610,6 +636,15 @@ def _warmup_torch_single(
                     g_d[:, 0].detach(),
                     beta_d[:, 0].detach(),
                     st_d,
+                )
+                qkv_ch = 2 * d_state + 2 * head_dim
+                ops_mod.gated_deltanet_block_step(
+                    torch_mod.zeros((1, qkv_ch), dtype=t_dtype, device="mps"),
+                    g_d[:, 0].detach(),
+                    beta_d[:, 0].detach(),
+                    torch_mod.zeros((1, qkv_ch, 3), dtype=t_dtype, device="mps"),
+                    st_d,
+                    torch_mod.zeros((qkv_ch, 4), dtype=t_dtype, device="mps"),
                 )
         except UnsupportedConfigurationError:
             pass
@@ -728,6 +763,7 @@ def warmup(configs: Iterable[SpecializationKey] | None = None) -> int:
             "mamba2_block_step",
             "gated_deltanet",
             "gated_deltanet_step",
+            "gated_deltanet_block_step",
         ):
             with override_config(
                 disabled_ops=frozenset(),

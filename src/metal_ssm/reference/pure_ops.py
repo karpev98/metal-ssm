@@ -1971,6 +1971,123 @@ def ref_gated_deltanet_step(
     )
 
 
+def ref_gated_deltanet_block_step(
+    qkv: Any,
+    a: Any,
+    b: Any,
+    conv_state: Any,
+    state: Any,
+    conv_weight: Any,
+    conv_bias: Any | None = None,
+    gate: Any | None = None,
+    *,
+    A: Any | None = None,
+    dt_bias: Any | None = None,
+    beta_sigmoid: bool = True,
+    beta_scale: float = 1.0,
+    conv_activation: ActivationMode = "silu",
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    rmsnorm: bool = True,
+    norm_weight: Any | None = None,
+    norm_eps: float = 1e-5,
+) -> tuple[Any, Any, Any]:
+    """Reference Gated DeltaNet block decode step: conv update, delta rule and gated RMSNorm.
+
+    ``qkv`` is ``[q | k | v]`` of shape ``(B, 2 * H_k * K + H_v * V)`` before the short
+    convolution. Returns ``(out, next_conv_state, next_state)`` with ``out`` of shape
+    ``(B, H_v * V)``. Intermediates stay in fp32, as they do in the fused kernel.
+    """
+    fw = _detect_framework(qkv)
+    batch = int(qkv.shape[0])
+    h_v, k_dim, v_dim = (int(d) for d in state.shape[1:])
+    val_dim = h_v * v_dim
+    key_dim = (int(qkv.shape[-1]) - val_dim) // 2
+    h_k = key_dim // k_dim
+
+    if fw == "torch":
+        import torch
+        import torch.nn.functional as F
+
+        def f32(t: Any) -> Any:
+            return t.to(torch.float32)
+
+        def cast(t: Any, like: Any) -> Any:
+            return t.to(like.dtype)
+
+        def silu(t: Any) -> Any:
+            return t * torch.sigmoid(t)
+
+        def sigmoid(t: Any) -> Any:
+            return torch.sigmoid(t)
+
+        def softplus(t: Any) -> Any:
+            return F.softplus(t)
+
+    else:
+        import mlx.core as mx
+
+        def f32(t: Any) -> Any:
+            return t.astype(mx.float32)
+
+        def cast(t: Any, like: Any) -> Any:
+            return t.astype(like.dtype)
+
+        def silu(t: Any) -> Any:
+            return _mlx_silu(t)
+
+        def sigmoid(t: Any) -> Any:
+            return mx.sigmoid(t)
+
+        def softplus(t: Any) -> Any:
+            return mx.logaddexp(t, mx.zeros_like(t))
+
+    # State bits roll forward in the I/O dtype; the convolved values stay in fp32.
+    _, next_conv = ref_causal_conv1d_update(
+        qkv, conv_state, conv_weight, conv_bias, activation=conv_activation
+    )
+    qkv_c, _ = ref_causal_conv1d_update(
+        f32(qkv),
+        f32(conv_state),
+        f32(conv_weight),
+        f32(conv_bias) if conv_bias is not None else None,
+        activation=conv_activation,
+    )
+    g = f32(a)
+    if A is not None:
+        raw = g + f32(dt_bias) if dt_bias is not None else g
+        g = f32(A) * softplus(raw)
+    beta = f32(b)
+    if beta_sigmoid:
+        beta = sigmoid(beta)
+    beta = beta * beta_scale
+
+    out, next_state = ref_gated_deltanet_step(
+        qkv_c[:, :key_dim].reshape(batch, h_k, k_dim),
+        qkv_c[:, key_dim : 2 * key_dim].reshape(batch, h_k, k_dim),
+        qkv_c[:, 2 * key_dim :].reshape(batch, h_v, v_dim),
+        g,
+        beta,
+        f32(state),
+        scale=scale,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+    out = out.reshape(batch, val_dim)
+    gate_f32 = f32(gate) if gate is not None else None
+    if rmsnorm:
+        w = None
+        if norm_weight is not None:
+            w = f32(norm_weight)
+            if int(w.shape[0]) == v_dim and h_v > 1:
+                w = w.repeat(h_v) if fw == "torch" else mx.tile(w, h_v)
+        out = ref_rmsnorm_gated(
+            out, gate_f32, w, eps=norm_eps, group_size=v_dim, norm_before_gate=True
+        )
+    elif gate_f32 is not None:
+        out = out * silu(gate_f32)
+    return cast(out, qkv), next_conv, cast(next_state, state)
+
+
 def ref_gated_deltanet(
     q: Any,
     k: Any,
@@ -2424,6 +2541,7 @@ __all__ = [
     "ref_causal_conv1d",
     "ref_causal_conv1d_update",
     "ref_gated_deltanet",
+    "ref_gated_deltanet_block_step",
     "ref_gated_deltanet_quant_step",
     "ref_gated_deltanet_step",
     "ref_mamba2_block_step",

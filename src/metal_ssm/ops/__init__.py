@@ -17,6 +17,7 @@ from metal_ssm.reference.pure_ops import (
     ref_causal_conv1d,
     ref_causal_conv1d_update,
     ref_gated_deltanet,
+    ref_gated_deltanet_block_step,
     ref_gated_deltanet_quant_step,
     ref_gated_deltanet_step,
     ref_mamba2_block_step,
@@ -2087,6 +2088,200 @@ def mamba2_quant_step(
     return out_t, next_t
 
 
+def gated_deltanet_block_step(
+    qkv: Any,
+    a: Any,
+    b: Any,
+    conv_state: Any,
+    state: Any,
+    conv_weight: Any,
+    conv_bias: Any | None = None,
+    gate: Any | None = None,
+    *,
+    A: Any | None = None,
+    dt_bias: Any | None = None,
+    beta_sigmoid: bool = True,
+    beta_scale: float = 1.0,
+    conv_activation: ActivationMode = "silu",
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    rmsnorm: bool = True,
+    norm_weight: Any | None = None,
+    norm_eps: float = 1e-5,
+) -> tuple[Any, Any, Any]:
+    """Fused ``L = 1`` Gated DeltaNet block decode step.
+
+    Everything between the input projections and ``o_proj`` of a Gated DeltaNet block for one
+    token behind one call: a single kernel does the causal-conv update over ``[q | k | v]``,
+    the decay and beta activations, the optional q / k L2 normalization and the delta-rule
+    state update with its readout; the per-head gated RMSNorm follows.
+
+    Args:
+        qkv: ``(B, 2 * H_k * K + H_v * V)`` projections before the short convolution, laid
+            out ``[q | k | v]``.
+        a: ``(B, H_v)`` decay input. With ``A`` (``(H_v,)``, usually ``-exp(A_log)``) the log
+            decay is ``A * softplus(a + dt_bias)``; without it ``a`` is the log decay itself.
+        b: ``(B, H_v)`` beta input: ``beta = beta_scale * sigmoid(b)``, or
+            ``beta_scale * b`` with ``beta_sigmoid=False``.
+        conv_state: ``(B, 2 * H_k * K + H_v * V, KW - 1)`` rolling conv window, ``KW`` in 2..4.
+        state: ``(B, H_v, K, V)``.
+        conv_weight: ``(2 * H_k * K + H_v * V, KW)``; conv_bias: same channels or ``None``.
+        gate: ``(B, H_v * V)`` or ``None``; the output is multiplied by ``SiLU(gate)``.
+        rmsnorm: normalize every head's ``V`` outputs before the gate; ``norm_weight`` is
+            ``(V,)`` (shared by all heads) or ``(H_v * V,)``.
+
+    Returns:
+        ``(out, next_conv_state, next_state)`` with ``out`` of shape ``(B, H_v * V)``.
+
+    Decode only: no gradients flow through this op.
+    """
+    op = "gated_deltanet_block_step"
+    fw = _detect_framework(qkv, name="qkv")
+    io_dt = qkv.dtype
+
+    if state is None or len(state.shape) != 4:
+        raise _block_step_layout_error("state", state, "(B, H_v, K, V)", op)
+    batch, h_v, k_dim, v_dim = state.shape
+    if conv_weight is None or len(conv_weight.shape) != 2:
+        raise _block_step_layout_error("conv_weight", conv_weight, "(C, KW)", op)
+    conv_ch, conv_width = conv_weight.shape
+    val_dim = h_v * v_dim
+    qk_width = conv_ch - val_dim
+    if conv_width < 2 or conv_width > 4:
+        raise UnsupportedConfigurationError(
+            f"{op} supports conv_width in 2..4, got {conv_width}.",
+            op=op,
+            framework=fw,
+            reason="unsupported_conv_width",
+        )
+    if k_dim < 1 or v_dim < 1 or qk_width < 2 * k_dim or qk_width % (2 * k_dim) != 0:
+        raise _block_step_layout_error(
+            "conv_weight", conv_weight, f"(2 * H_k * {k_dim} + {val_dim}, KW)", op
+        )
+    h_k = qk_width // (2 * k_dim)
+    if h_v % h_k != 0:
+        raise _block_step_layout_error(
+            "conv_weight",
+            conv_weight,
+            f"(2 * H_k * {k_dim} + {val_dim}, KW) with {h_v} % H_k == 0",
+            op,
+        )
+    if tuple(qkv.shape) != (batch, conv_ch):
+        raise _block_step_layout_error("qkv", qkv, f"({batch}, {conv_ch})", op)
+    if conv_state is None or tuple(conv_state.shape) != (batch, conv_ch, conv_width - 1):
+        raise _block_step_layout_error(
+            "conv_state", conv_state, f"({batch}, {conv_ch}, {conv_width - 1})", op
+        )
+    if a is None or tuple(a.shape) != (batch, h_v):
+        raise _block_step_layout_error("a", a, f"({batch}, {h_v})", op)
+    if b is None or tuple(b.shape) != (batch, h_v):
+        raise _block_step_layout_error("b", b, f"({batch}, {h_v})", op)
+    if conv_bias is not None and tuple(conv_bias.shape) != (conv_ch,):
+        raise _block_step_layout_error("conv_bias", conv_bias, f"({conv_ch},)", op)
+    if gate is not None and tuple(gate.shape) != (batch, val_dim):
+        raise _block_step_layout_error("gate", gate, f"({batch}, {val_dim})", op)
+    if A is not None and tuple(A.shape) != (h_v,):
+        raise _block_step_layout_error("A", A, f"({h_v},)", op)
+    if dt_bias is not None:
+        if A is None:
+            raise InvalidInputLayoutError(f"{op}: dt_bias requires A.", name="dt_bias")
+        if tuple(dt_bias.shape) != (h_v,):
+            raise _block_step_layout_error("dt_bias", dt_bias, f"({h_v},)", op)
+    if norm_weight is not None and tuple(norm_weight.shape) not in ((v_dim,), (val_dim,)):
+        raise _block_step_layout_error(
+            "norm_weight", norm_weight, f"({v_dim},) or ({val_dim},)", op
+        )
+    if conv_activation not in ("none", "silu", "swish"):
+        raise UnsupportedConfigurationError(
+            f"Unsupported activation {conv_activation!r} for {op}.",
+            op=op,
+            framework=fw,
+            reason="invalid_activation",
+        )
+
+    # Dtype equality also rejects tensors from the other framework. The slow validator runs
+    # only to produce the error.
+    if (
+        conv_state.dtype != io_dt
+        or state.dtype != io_dt
+        or conv_weight.dtype != io_dt
+        or (conv_bias is not None and conv_bias.dtype != io_dt)
+        or (gate is not None and gate.dtype != io_dt)
+    ):
+        for name, t in (
+            ("conv_state", conv_state),
+            ("state", state),
+            ("conv_weight", conv_weight),
+            ("conv_bias", conv_bias),
+            ("gate", gate),
+        ):
+            if t is not None:
+                _validate_io_tensor(t, name=name, framework=fw, op_name=op, expected_dtype=io_dt)
+    for name, t in (
+        ("a", a),
+        ("b", b),
+        ("A", A),
+        ("dt_bias", dt_bias),
+        ("norm_weight", norm_weight),
+    ):
+        if t is not None and t.dtype != io_dt:
+            _validate_io_tensor(
+                t,
+                name=name,
+                framework=fw,
+                op_name=op,
+                expected_dtype=io_dt,
+                allow_fp32_param=True,
+            )
+
+    cfg = get_config()
+    kwargs: dict[str, Any] = {
+        "A": A,
+        "dt_bias": dt_bias,
+        "beta_sigmoid": beta_sigmoid,
+        "beta_scale": beta_scale,
+        "conv_activation": conv_activation,
+        "scale": scale,
+        "use_qk_l2norm_in_kernel": use_qk_l2norm_in_kernel,
+        "rmsnorm": rmsnorm,
+        "norm_weight": norm_weight,
+        "norm_eps": norm_eps,
+    }
+    if (
+        k_dim > _BLOCK_STEP_MAX_D_STATE
+        or batch * val_dim * k_dim >= _BLOCK_STEP_MAX_STATE_ELEMS
+        or (cfg.disabled_ops and is_op_disabled(op, cfg))
+    ):
+        _validate_io_tensor(qkv, name="qkv", framework=fw, op_name=op)
+        requested_tier, effective_tier = resolve_tier(fw, cfg)
+        record_dispatch(
+            op_name=op,
+            pass_kind="block_step",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_gated_deltanet_block_step(
+            qkv, a, b, conv_state, state, conv_weight, conv_bias, gate, **kwargs
+        )
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name=op)
+        return res
+
+    key = f"gdn_{fw}"
+    backend = _block_step_backends.get(key)
+    if backend is None:
+        mod = importlib.import_module(f"metal_ssm.{fw}_backend")
+        backend = getattr(mod, f"{fw}_gated_deltanet_block_step")
+        _block_step_backends[key] = backend
+    out, next_conv, next_state = backend(
+        qkv, a, b, conv_state, state, conv_weight, conv_bias, gate, cfg=cfg, **kwargs
+    )
+    return out, next_conv, next_state
+
+
 def gated_deltanet_quant_step(
     u_in: Any,
     qweight: Any,
@@ -3260,6 +3455,7 @@ __all__ = [
     "causal_conv1d",
     "causal_conv1d_update",
     "gated_deltanet",
+    "gated_deltanet_block_step",
     "gated_deltanet_quant_step",
     "gated_deltanet_step",
     "linear",

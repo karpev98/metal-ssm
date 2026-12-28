@@ -497,6 +497,7 @@ def _ssm_and_deltanet_permutations() -> list[tuple[SpecializationKey, str, str, 
                             ("fwd", "deltanet_inter_chunk_fwd", FUSED_SHADER_LIMIT_BYTES),
                             ("step", "deltanet_decode_step", FUSED_SHADER_LIMIT_BYTES),
                             ("quant_step", "deltanet_quant_decode_step", FUSED_SHADER_LIMIT_BYTES),
+                            ("block_step", "deltanet_block_decode_step", FUSED_SHADER_LIMIT_BYTES),
                             ("bwd", "deltanet_recompute_bwd", HARD_THREADGROUP_LIMIT_BYTES),
                         ):
                             key = SpecializationKey(
