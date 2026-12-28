@@ -90,6 +90,17 @@ The RWKV-7 block gains the most because its separate form is single-token `rwkv7
 
 On the same input tokens the fp32 logits of the two forms agree to 5e-7. In bf16 they differ by about 1% of the largest logit, because the fused kernel computes the activations and the GroupNorm in fp32 and the separate ops round each intermediate result to bf16. Reproduce with `benchmarks/bench_rwkv7_decode.py`.
 
+`patch_hf_models()` runs the cached one-token call of the Mamba-2 family and of Qwen3-Next on the fused steps. `generate` on random-weight `transformers` models (batch 1, 4 layers, vocabulary of 32768; embedding, projections, MLPs, LM head and the generation loop included), median ms per token with the block step disabled / enabled:
+
+| Model, dtype | M5 Max | M1 Pro |
+| :--- | ---: | ---: |
+| `Mamba2` (`d_model` 1024, `d_state` 128), fp32 | 2.67 / 1.91 (1.4×) | 6.06 / 4.38 (1.4×) |
+| `Mamba2`, bf16 | 2.53 / 1.75 (1.4×) | 5.53 / 3.90 (1.4×) |
+| `Qwen3Next` (`d_model` 2048, 3 Gated DeltaNet layers and 1 attention layer, dense MLPs), fp32 | 4.44 / 4.12 (1.08×) | 11.66 / 11.19 (1.04×) |
+| `Qwen3Next`, bf16 | 3.66 / 3.34 (1.10×) | 8.73 / 8.16 (1.07×) |
+
+About half of the Mamba-2 gain is not the kernel: the model reads `cache_position[0] > 0` in every layer, which waits for the GPU each time, and the fused path reads it once per token (on M1 Pro fp32 the fused path is 1.15 times faster with the read in every layer and 1.4 times with one read). Qwen3-Next gains less because its projections, MLPs and LM head take most of the token. With the sparse mixture-of-experts MLPs of the released Qwen3-Next checkpoints the expert routing, which synchronizes with the GPU for every expert, takes more than the layers: with 8 experts (2 per token) the bf16 rows become 7.12 / 6.82 ms on M5 Max and 15.80 / 14.92 ms on M1 Pro. On the same tokens the fp32 logits of the two forms agree to 1e-6; in bf16 they differ by 2 to 3% of the largest logit, and the layer outputs of both are equally far from an fp32 run. Reproduce with `benchmarks/bench_hf_decode.py` (`--arch mamba2` or `--arch qwen3_next`, `--experts 8`).
+
 The gain is CPU-side dispatch overhead; the kernels themselves were already cheap. What remains is mostly the projections: the same loop with the block body removed takes 1.16 ms (M5 Max) and 3.56 ms (M1 Pro) for Gated DeltaNet in MLX fp32, and 0.44 and 1.02 ms for Mamba-2, so the Gated DeltaNet block has little left to fuse. Not measured on M2–M4. Reproduce with `benchmarks/bench_block_decode.py` (`--arch mamba2`, `--arch gated_deltanet` or `--arch rwkv7`).
 
 On PyTorch the separate decode ops (`causal_conv1d_update`, `mamba2_step`, `gated_deltanet_step`, `selective_scan_step`, single-token `rwkv7`, ...) reuse their kernel parameter buffers between calls: uploading a fresh one from the host costs about 0.2 ms per call on MPS, several times the kernel itself. With the buffers cached, the three-op PyTorch Mamba-2 rows above went from 4.83 / 4.76 / 14.65 ms to the figures shown on M1 Pro and from 2.16 / 2.16 / 6.40 ms on M5 Max, and a Mamba-1 block step (`d_model` 768, M1 Pro) from 0.85 to 0.38 ms per layer.
