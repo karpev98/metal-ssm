@@ -308,8 +308,8 @@ def test_xlstm_default_chunk_size() -> None:
     assert _rel(out, ref) < 1e-4
 
 
-@pytest.mark.skipif(not hasattr(transformers, "xLSTMConfig"), reason="transformers without xLSTM")
-def test_xlstm_dense_layers(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("name", list(_MODELS))
+def test_dense_layers(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The model's ``nn.Linear`` layers run through ``ops.linear`` while patched: the same
     numbers by default, the tensor-op kernel with ``fp32_matmul_precision="high"`` on M5."""
     import pickle
@@ -325,8 +325,10 @@ def test_xlstm_dense_layers(monkeypatch: pytest.MonkeyPatch) -> None:
     def paths() -> set[str]:
         return {k[5] for k in metal_ssm.get_dispatch_telemetry() if k[0] == "linear"}
 
+    build, _ = _MODELS[name]
     torch.manual_seed(0)
-    model = _xlstm().to("mps").eval()
+    model = build().to("mps").eval()
+    assert linears(model)
     ids = torch.randint(0, 512, (2, 96), device="mps")
     with torch.no_grad():
         ref = model(ids).logits
@@ -339,7 +341,7 @@ def test_xlstm_dense_layers(monkeypatch: pytest.MonkeyPatch) -> None:
                 linears(model)[0].weight.shape
             )
 
-            # every layer of this small model is below the kernel's size threshold
+            # every layer of these small models is below the kernel's size threshold
             monkeypatch.setattr(dispatch, "_LINEAR_TC_MIN_WORK", 0)
             with override_config(fp32_matmul_precision="high"):
                 metal_ssm.reset_dispatch_telemetry()
@@ -347,7 +349,7 @@ def test_xlstm_dense_layers(monkeypatch: pytest.MonkeyPatch) -> None:
                 on_tensor_ops = "tensor_ops" in paths()
                 # a decode step has too few rows for the kernel
                 metal_ssm.reset_dispatch_telemetry()
-                model(ids[:, :1])
+                model(ids[:1, :1])
                 assert paths() <= {"framework"}
             with override_config(fp32_matmul_precision="high", force_tier="TIER_M1"):
                 metal_ssm.reset_dispatch_telemetry()
@@ -363,9 +365,15 @@ def test_xlstm_dense_layers(monkeypatch: pytest.MonkeyPatch) -> None:
         _, tier = dispatch.resolve_tier("torch", metal_ssm.get_config())
         expect_tc = tier in dispatch._TORCH_LINEAR_TC_TIERS and dispatch._linear_tc_verify()
     assert on_tensor_ops == expect_tc
-    assert _rel(fast, ref) < (2e-2 if expect_tc else 1e-4)
     if expect_tc:
+        # TF32 layers.  With random weights a mixture-of-experts model (Qwen3-Next) sends a
+        # few tokens to another expert, so only the typical position is bounded there.
+        per_position = (fast - ref).abs().amax(-1) / ref.abs().max()
+        assert float(per_position.median()) < 1e-2
+        assert name == "qwen3_next" or float(per_position.max()) < 2e-2
         assert float((fast.argmax(-1) == ref.argmax(-1)).float().mean()) > 0.95
+    else:
+        assert _rel(fast, ref) < 1e-4
 
     # training through the adopted layers: gradients as without the patch
     model.train()

@@ -655,12 +655,35 @@ _TARGET_CLASS_FORWARDS: tuple[tuple[str, str, Any], ...] = (
     ("mlstm_kernels.torch.backend_module", "mLSTMBackend", _make_mlstm_backend_forward),
 )
 
-# Models whose ``nn.Linear`` layers are routed through ``metal_ssm.ops.linear``:
-# (module, classes whose ``forward`` adopts the layers of the instance it runs on).
+# Models whose ``nn.Linear`` layers are routed through ``metal_ssm.ops.linear``: the
+# ``forward`` of a model class adopts the layers of the instance it runs on.  In the
+# ``transformers`` modules these are the ``PreTrainedModel`` classes the module defines
+# (base model, causal LM, classifiers); other packages name their classes.
+_LINEAR_OWNER_MODULES: tuple[str, ...] = (
+    *(mod_path for mod_path, _ in _TARGET_MODEL_MODULES),
+    "transformers.models.rwkv.modeling_rwkv",
+    "transformers.models.xlstm.modeling_xlstm",
+)
 _TARGET_LINEAR_OWNERS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("transformers.models.xlstm.modeling_xlstm", ("xLSTMModel", "xLSTMForCausalLM")),
     ("xlstm.xlstm_large.model", ("xLSTMLarge",)),
 )
+
+
+def _linear_owner_classes(mod: types.ModuleType) -> list[type[Any]]:
+    """``PreTrainedModel`` classes defined in ``mod`` that have their own ``forward``."""
+    try:
+        base = importlib.import_module("transformers").PreTrainedModel
+    except (ImportError, AttributeError):
+        return []
+    return [
+        cls
+        for cls in vars(mod).values()
+        if isinstance(cls, type)
+        and cls.__module__ == mod.__name__
+        and issubclass(cls, base)
+        and "forward" in vars(cls)
+    ]
+
 
 # Inputs with fewer rows (a decode step) go straight to ``F.linear``.
 _METAL_LINEAR_MIN_ROWS = 16
@@ -994,6 +1017,12 @@ class TransformersPatchContext:
             self._saved_class_forwards.append((backend_cls, orig_fwd))
             backend_cls.forward = make(orig_fwd)
 
+        owners: list[type[Any]] = []
+        for mod_path in _LINEAR_OWNER_MODULES:
+            try:
+                owners.extend(_linear_owner_classes(importlib.import_module(mod_path)))
+            except ImportError:
+                continue
         for mod_path, cls_names in _TARGET_LINEAR_OWNERS:
             try:
                 mod = importlib.import_module(mod_path)
@@ -1001,11 +1030,12 @@ class TransformersPatchContext:
                 continue
             for cls_name in cls_names:
                 owner_cls = getattr(mod, cls_name, None)
-                if owner_cls is None or not hasattr(owner_cls, "forward"):
-                    continue
-                orig_fwd = owner_cls.forward
-                self._saved_class_forwards.append((owner_cls, orig_fwd))
-                owner_cls.forward = _make_linear_owner_forward(orig_fwd, self)
+                if owner_cls is not None and hasattr(owner_cls, "forward"):
+                    owners.append(owner_cls)
+        for owner_cls in owners:
+            orig_fwd = owner_cls.forward
+            self._saved_class_forwards.append((owner_cls, orig_fwd))
+            owner_cls.forward = _make_linear_owner_forward(orig_fwd, self)
 
         self._active = True
         self._hook_remote_code()
@@ -1062,9 +1092,13 @@ def patch_hf_models() -> TransformersPatchContext:
     Covers RWKV-4, the Hub RWKV-5 (Eagle and World) / RWKV-6 remote-code models (``trust_remote_code``,
     whether loaded before or while the patch is active), the ``fla-hub`` RWKV-7 models
     (their ``fla.models.rwkv7`` import resolves to ``metal_ssm.models.rwkv7``), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid, Qwen3-Next and
-    xLSTM (the mLSTM backend of ``transformers`` and of the ``xlstm`` package; the models'
-    ``nn.Linear`` layers also go through ``metal_ssm.ops.linear``, which is PyTorch's own
-    product unless ``fp32_matmul_precision="high"`` -- see there).
+    xLSTM (the mLSTM backend of ``transformers`` and of the ``xlstm`` package).
+
+    The ``nn.Linear`` layers of the ``transformers`` models above (not the Hub remote-code
+    RWKV-5 / RWKV-6 / RWKV-7 ones) also go through ``metal_ssm.ops.linear``: PyTorch's own
+    product unless ``fp32_matmul_precision="high"``, which runs large fp32 layers on a
+    TF32 tensor-op kernel on M5 -- see there.  That includes the projections and MLPs of
+    the attention layers of hybrid models; the attention product itself stays on PyTorch.
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
     classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
     since that model binds its kernels when the layer is constructed.  Falcon-Mamba training
