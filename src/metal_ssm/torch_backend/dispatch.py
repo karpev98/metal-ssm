@@ -17,6 +17,7 @@ try:
 except ImportError as exc:
     raise ImportError("Install PyTorch support via `pip install metal-ssm[torch]`") from exc
 
+from metal_ssm import _mamba2_bwd as mamba2_bwd
 from metal_ssm import _rwkv7_tc as rwkv7_tc
 from metal_ssm.config import get_config, should_use_fused_tiles
 from metal_ssm.device import ensure_framework_probed, resolve_tier
@@ -2359,6 +2360,10 @@ def _mamba2_ssd_autograd_bwd_impl(
     state_batch = (
         int(initial_state.shape[0]) if initial_state is not None else int(ctx.num_state_seqs)
     )
+    # Short batches: split each group's heads over more threadgroups (params[18]).
+    bwd_heads_per_tg, bwd_tg_per_group = mamba2_bwd.heads_per_threadgroup(
+        num_chunks, ngroups, batch, heads_per_group
+    )
     params = _make_params_tensor(
         [
             batch,
@@ -2379,6 +2384,7 @@ def _mamba2_ssd_autograd_bwd_impl(
             seed_u32,
             state_batch,
             1 if ctx.per_batch_state else 0,
+            bwd_heads_per_tg,
         ],
         device=device,
     )
@@ -2478,7 +2484,7 @@ def _mamba2_ssd_autograd_bwd_impl(
             dD_f32,
             dz_k,
             ddtb_f32,
-            threads=(num_chunks * 128, ngroups, batch),
+            threads=(num_chunks * 128, ngroups * bwd_tg_per_group, batch),
             group_size=(128, 1, 1),
         )
 

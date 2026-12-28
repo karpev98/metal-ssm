@@ -12,6 +12,7 @@ try:
 except ImportError as exc:
     raise ImportError("Install MLX support via `pip install metal-ssm[mlx]`") from exc
 
+from metal_ssm import _mamba2_bwd as mamba2_bwd
 from metal_ssm import _rwkv7_tc as rwkv7_tc
 from metal_ssm._mlx_precision import mlx_matmul as _mlx_matmul
 from metal_ssm._mlx_precision import use_exact_fp32_matmul as _use_exact_fp32_matmul
@@ -3197,6 +3198,10 @@ def mlx_mamba2_ssd(
         seq_k = seq_id_arr if seq_id_arr is not None else mx.zeros((1,), dtype=mx.int32)
         bnd_k = bndry_arr if bndry_arr is not None else mx.zeros((1,), dtype=mx.uint8)
 
+        # Short batches: split each group's heads over more threadgroups (params[18]).
+        bwd_heads_per_tg, bwd_tg_per_group = mamba2_bwd.heads_per_threadgroup(
+            num_chunks, ngroups, batch, heads_per_group
+        )
         params = mx.array(
             [
                 batch,
@@ -3217,6 +3222,7 @@ def mlx_mamba2_ssd(
                 seed_u32,
                 state_batch,
                 1 if per_batch_state else 0,
+                bwd_heads_per_tg,
             ],
             dtype=mx.uint32,
         )
@@ -3410,7 +3416,7 @@ def mlx_mamba2_ssd(
             cache_hit=cache_hit,
         )
 
-        grid = (num_chunks * 128, ngroups, batch)
+        grid = (num_chunks * 128, ngroups * bwd_tg_per_group, batch)
         dD_shape = (nheads,) if d_mode == 1 else ((nheads, head_dim) if d_mode == 2 else (1,))
         dz_shape = (batch, t_pad, nheads, head_dim) if has_z else (1,)
         ddtb_shape = (nheads,) if has_dt_bias else (1,)

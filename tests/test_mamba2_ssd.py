@@ -840,6 +840,151 @@ class TestMamba2SSDBackwardParity:
             assert rel < tol, f"varlen chunk path {name} [{dtype_name}, {lens}]: rel {rel:.2e}"
 
 
+# (seq_len, batch, nheads, ngroups, head_dim, d_state, d_mode, use_z, dt_limit); the grids
+# are for the default MIN_THREADGROUPS = 64.
+_BWD_GRID_CASES = [
+    # One partial chunk; 5 heads per group, one threadgroup per head.
+    (37, 1, 10, 2, 64, 64, 1, True, (0.0, math.inf)),
+    # Partial tail chunk; 36 threadgroups unsplit -> uneven split (3 + 2 heads).
+    (513, 2, 10, 2, 64, 64, 1, True, (0.0, math.inf)),
+    # ngroups = 1, per-channel D, dt clamped on both sides.
+    (200, 1, 6, 1, 64, 128, 2, False, (0.14, 0.3)),
+    # One head per group: nothing to split, only the tail chunk changes path.
+    (130, 3, 4, 4, 128, 64, 0, True, (0.0, math.inf)),
+]
+
+
+class TestMamba2SSDBackwardGrid:
+    """Head splitting and the partial tail chunk of ``mamba2_recompute_bwd``.
+
+    The loss also reads the final state: only its gradient reaches the padding of the
+    tail chunk (the co-state after the last token is zero otherwise).
+    """
+
+    def test_heads_per_threadgroup_policy(self) -> None:
+        from metal_ssm import _mamba2_bwd as mb
+
+        assert mb.heads_per_threadgroup(mb.MIN_THREADGROUPS, 1, 1, 32) == (0, 1)
+        assert mb.heads_per_threadgroup(1, 8, 1, 1) == (0, 1)
+        assert mb.heads_per_threadgroup(1, 1, 1, 32) == (1, 32)
+        assert mb.heads_per_threadgroup(9, 2, 2, 5) == (3, 2)
+        for base in range(1, 2 * mb.MIN_THREADGROUPS, 7):
+            for hpg in (1, 2, 5, 24, 32, 80):
+                per_tg, tgs = mb.heads_per_threadgroup(base, 1, 1, hpg)
+                if per_tg == 0:
+                    assert tgs == 1 and (hpg == 1 or base >= mb.MIN_THREADGROUPS)
+                    continue
+                # Every head is covered exactly once, by a non-empty threadgroup.
+                assert tgs > 1 and (tgs - 1) * per_tg < hpg <= tgs * per_tg
+
+    @staticmethod
+    def _case_data(case: tuple[object, ...]) -> dict[str, np.ndarray]:
+        seq_len, batch, nheads, ngroups, head_dim, d_state, d_mode, _use_z, _dt_limit = case
+        rng = np.random.default_rng(2900 + int(seq_len))  # type: ignore[call-overload]
+        data = _sample_mamba2_inputs_np(
+            rng,
+            batch=batch,  # type: ignore[arg-type]
+            seq_len=seq_len,  # type: ignore[arg-type]
+            nheads=nheads,  # type: ignore[arg-type]
+            ngroups=ngroups,  # type: ignore[arg-type]
+            head_dim=head_dim,  # type: ignore[arg-type]
+            d_state=d_state,  # type: ignore[arg-type]
+        )
+        if d_mode == 2:
+            data["D"] = (rng.standard_normal((nheads, head_dim)) * 0.2).astype(np.float32)
+        data["dout"] = (rng.standard_normal(data["x"].shape) * 0.05).astype(np.float32)
+        data["dfin"] = (rng.standard_normal(data["h0"].shape) * 0.05).astype(np.float32)
+        return data
+
+    @pytest.mark.requires_mlx
+    @pytest.mark.parametrize("case", _BWD_GRID_CASES, ids=lambda c: f"L{c[0]}_H{c[2]}_G{c[3]}")
+    @pytest.mark.parametrize("min_tgs", [0, None, 10**9], ids=["unsplit", "default", "split"])
+    def test_mlx_split_heads_and_tail_chunk_match_reference(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        case: tuple[object, ...],
+        min_tgs: int | None,
+        hardware_tier_override: str,
+    ) -> None:
+        import mlx.core as mx
+
+        from metal_ssm import _mamba2_bwd as mb
+        from metal_ssm.mlx_backend import dispatch as mlx_dispatch
+
+        # Always the recompute kernel (M5 would take the tensor-op backward).
+        monkeypatch.setattr(mlx_dispatch, "_MLX_MAMBA2_TC_BWD_TIERS", frozenset())
+        if min_tgs is not None:
+            monkeypatch.setattr(mb, "MIN_THREADGROUPS", min_tgs)
+        seq_len, _batch, nheads, ngroups, _p, _n, d_mode, use_z, dt_limit = case
+        data = self._case_data(case)
+        keys = ["x", "dt", "A", "B", "C", "dt_bias", "h0"]
+        keys += ["D"] if d_mode else []
+        keys += ["z"] if use_z else []
+        args = tuple(mx.array(data[k]) for k in keys)
+        dout, dfin = mx.array(data["dout"]), mx.array(data["dfin"])
+
+        def make_loss(fn: object) -> object:
+            def loss(*a: mx.array) -> mx.array:
+                kw = dict(zip(keys, a, strict=True))
+                y, fin = fn(  # type: ignore[operator]
+                    kw["x"], kw["dt"], kw["A"], kw["B"], kw["C"],
+                    D=kw.get("D"), z=kw.get("z"), dt_bias=kw["dt_bias"],
+                    dt_softplus=True, dt_limit=dt_limit,
+                    initial_state=kw["h0"], return_final_state=True,
+                )  # fmt: skip
+                return mx.sum(y.astype(mx.float32) * dout) + mx.sum(fin * dfin)
+
+            return loss
+
+        argnums = tuple(range(len(keys)))
+        g_kern = mx.grad(make_loss(metal_ssm.ops.mamba2_ssd), argnums=argnums)(*args)  # type: ignore[arg-type]
+        g_ref = mx.grad(make_loss(ref_mamba2_ssd), argnums=argnums)(*args)  # type: ignore[arg-type]
+        mx.eval(*g_kern, *g_ref)
+        tag = f"mlx_ssd_bwd_grid[L={seq_len},H={nheads},G={ngroups},{hardware_tier_override}]"
+        for key, gk, gr in zip(keys, g_kern, g_ref, strict=True):
+            _assert_ssd_parity(_mx_np(gk), _mx_np(gr), dtype_name="fp32", label=f"{tag}_d{key}")
+
+    @pytest.mark.requires_torch_mps
+    @pytest.mark.parametrize("case", _BWD_GRID_CASES, ids=lambda c: f"L{c[0]}_H{c[2]}_G{c[3]}")
+    @pytest.mark.parametrize("min_tgs", [0, None, 10**9], ids=["unsplit", "default", "split"])
+    def test_torch_split_heads_and_tail_chunk_match_reference(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        case: tuple[object, ...],
+        min_tgs: int | None,
+        hardware_tier_override: str,
+    ) -> None:
+        import torch
+
+        from metal_ssm import _mamba2_bwd as mb
+
+        if min_tgs is not None:
+            monkeypatch.setattr(mb, "MIN_THREADGROUPS", min_tgs)
+        seq_len, _batch, nheads, ngroups, _p, _n, d_mode, use_z, dt_limit = case
+        data = self._case_data(case)
+        keys = ["x", "dt", "A", "B", "C", "dt_bias", "h0"]
+        keys += ["D"] if d_mode else []
+        keys += ["z"] if use_z else []
+        dout = torch.tensor(data["dout"], device="mps")
+        dfin = torch.tensor(data["dfin"], device="mps")
+
+        def grads(fn: object) -> list[np.ndarray]:
+            kw = {k: torch.tensor(data[k], device="mps", requires_grad=True) for k in keys}
+            y, fin = fn(  # type: ignore[operator]
+                kw["x"], kw["dt"], kw["A"], kw["B"], kw["C"],
+                D=kw.get("D"), z=kw.get("z"), dt_bias=kw["dt_bias"],
+                dt_softplus=True, dt_limit=dt_limit,
+                initial_state=kw["h0"], return_final_state=True,
+            )  # fmt: skip
+            ((y.float() * dout).sum() + (fin.float() * dfin).sum()).backward()
+            return [_torch_np(kw[k].grad) for k in keys]
+
+        g_kern, g_ref = grads(metal_ssm.ops.mamba2_ssd), grads(ref_mamba2_ssd)
+        tag = f"torch_ssd_bwd_grid[L={seq_len},H={nheads},G={ngroups},{hardware_tier_override}]"
+        for key, gk, gr in zip(keys, g_kern, g_ref, strict=True):
+            _assert_ssd_parity(gk, gr, dtype_name="fp32", label=f"{tag}_d{key}")
+
+
 class TestMamba2SSDReferenceFallbackAndValidation:
     @pytest.mark.requires_torch_mps
     def test_torch_disabled_ops_pure_reference_and_validation(self) -> None:

@@ -14,7 +14,7 @@
 //     4) mamba2_recompute_bwd         (<= 24 KB SRAM; reverse-chunk state-recompute bwd)
 //     5) mamba2_quant_decode_step     (L = 1 group-64 quantized projection + step)
 //
-// Parameter buffer `params` (16 uint32s):
+// Parameter buffer `params` (uint32s; [16..18] are read by the backward kernels only):
 //   [0]  = batch              (B)
 //   [1]  = seq_len            (unpadded L / total_tokens)
 //   [2]  = t_pad              (num_chunks * 64; 1 for decode)
@@ -31,6 +31,10 @@
 //   [13] = return_final_state (0 or 1)
 //   [14] = anchor_every       (e.g. 8 for STATE_QUANT_ID == 1)
 //   [15] = seed               (Philox stochastic rounding seed; or quant_in_dim in quant_decode)
+//   [16] = state_batch        (rows of init / final state)
+//   [17] = per_batch_state    (0 or 1)
+//   [18] = heads_per_tg       (mamba2_recompute_bwd: heads of a group walked by one
+//                              threadgroup; 0 = the whole group)
 // =============================================================================
 
 #if B_OUT > 32
@@ -1741,10 +1745,26 @@ inline void mamba2_bwd_dh_scan_impl(
 #endif
 }
 
+// dB / dC accumulation: plain add for the sole owner of (b, c, g), atomic when the
+// heads of the group are split over several threadgroups.
+inline void _mamba2_bc_add(device float* addr, float val, bool shared) {
+    if (shared) {
+        atomic_add_device_f32(addr, val);
+    } else {
+        *addr += val;
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 4B. Chunk-Parallel State-Recomputing Backward (mamba2_recompute_bwd_impl)
-//     1 threadgroup per (chunk c, p_tile, h, b) with tgid.x = c so concurrent
-//     GPU cores operate on disjoint token chunks with zero atomic contention.
+//     Grid (num_chunks, ngroups * tg_per_group, batch) threadgroups: tgid.x = c, and
+//     tgid.y = g * tg_per_group + s, where threadgroup s of group g walks heads
+//     [s * heads_per_tg, (s + 1) * heads_per_tg) of the group one after another.
+//     With heads_per_tg = heads_per_group (params[18] == 0) one threadgroup owns
+//     (b, c, g) and adds dB / dC without atomics; a long batch already fills the GPU
+//     that way.  A short batch has few chunks, so the dispatcher splits the heads
+//     over more threadgroups instead of leaving the GPU idle; dB / dC of a group are
+//     then shared between its threadgroups and added atomically.
 //     Static SRAM: 16 KB sub-checkpoints + 4 KB reduction + 128 B = 20.1 KB.
 // -----------------------------------------------------------------------------
 
@@ -1823,8 +1843,14 @@ inline void mamba2_recompute_bwd_impl(
     const uint num_ptiles =
         (uint(HEAD_DIM) + uint(MAMBA2_BWD_PTILE) - 1u) / uint(MAMBA2_BWD_PTILE);
     const uint ngroups = nheads / heads_per_group;
+    const uint heads_per_tg =
+        (params[18] == 0u) ? heads_per_group : metal::min(params[18], heads_per_group);
+    const uint tg_per_group = (heads_per_group + heads_per_tg - 1u) / heads_per_tg;
+    const bool shared_bc = (tg_per_group > 1u);
     const uint c = tgid.x;
-    const uint g = tgid.y;
+    const uint g = tgid.y / tg_per_group;
+    const uint h_sub0 = (tgid.y % tg_per_group) * heads_per_tg;
+    const uint h_sub1 = metal::min(h_sub0 + heads_per_tg, heads_per_group);
     const uint b = tgid.z;
     const uint linear_tid = tid.x;
     const uint tg_threads = uint(MAMBA2_BWD_THREADS);
@@ -1851,7 +1877,14 @@ inline void mamba2_recompute_bwd_impl(
 #endif
 
     const uint t_chunk = c * 64u;
+#if HAS_VARLEN
     const bool fast_chunk = (!is_bndry) && ((t_chunk + 64u) <= seq_len);
+#else
+    // Dense batches: the partial tail chunk takes the matrix path too.  Its padding
+    // tokens are identity steps (dt = 0, as in the forward) with zero-padded dout, so
+    // they add nothing to the real tokens' gradients; Step E skips them.
+    const bool fast_chunk = true;
+#endif
 
     if (fast_chunk) {
         threadgroup float* s_mat64 = &s_work[0];
@@ -1864,7 +1897,7 @@ inline void mamba2_recompute_bwd_impl(
         threadgroup float* s_ddt = &s_vec_p[192];
         const uint sg_r0 = simd_id * 16u;
 
-        for (uint h_sub = 0u; h_sub < heads_per_group; ++h_sub) {
+        for (uint h_sub = h_sub0; h_sub < h_sub1; ++h_sub) {
             const uint h = g * heads_per_group + h_sub;
             if (h >= nheads) {
                 break;
@@ -1877,9 +1910,11 @@ inline void mamba2_recompute_bwd_impl(
                 const uint t = t_chunk + linear_tid;
                 float raw_tmp = 0.0f;
                 float sp_tmp = 0.0f;
-                s_dt[linear_tid] = _mamba2_eval_dt(
-                    io_to_float(dt_in[(ulong(b) * ulong(t_pad) + ulong(t)) * ulong(nheads) + ulong(h)]),
-                    dt_bias_h, has_dt_bias, dt_softplus, dt_min, dt_max, raw_tmp, sp_tmp);
+                s_dt[linear_tid] = (t < seq_len)
+                    ? _mamba2_eval_dt(
+                          io_to_float(dt_in[(ulong(b) * ulong(t_pad) + ulong(t)) * ulong(nheads) + ulong(h)]),
+                          dt_bias_h, has_dt_bias, dt_softplus, dt_min, dt_max, raw_tmp, sp_tmp)
+                    : 0.0f;
                 s_dgamma[linear_tid] = 0.0f;
                 s_ddt[linear_tid] = 0.0f;
             }
@@ -2398,7 +2433,7 @@ inline void mamba2_recompute_bwd_impl(
                             (((ulong(b) * ulong(t_pad) + ulong(t_chunk + i)) * ulong(ngroups) + ulong(g))
                              * ulong(D_STATE)) + ulong(n);
                         const float dc_v = s_tileB[idx];
-                        dC_f32[bc_off] += dc_v;
+                        _mamba2_bc_add(&dC_f32[bc_off], dc_v, shared_bc);
                         s_tileB[idx] = dc_v * io_to_float(C_mat[bc_off]);
                     } else {
                         s_tileB[idx] = 0.0f;
@@ -2530,7 +2565,7 @@ inline void mamba2_recompute_bwd_impl(
                             (((ulong(b) * ulong(t_pad) + ulong(t_chunk + j)) * ulong(ngroups) + ulong(g))
                              * ulong(D_STATE)) + ulong(n);
                         const float db_v = s_tileB[idx];
-                        dB_f32[bc_off] += db_v;
+                        _mamba2_bc_add(&dB_f32[bc_off], db_v, shared_bc);
                         s_tileB[idx] = db_v * io_to_float(B_mat[bc_off]);
                     } else {
                         s_tileB[idx] = 0.0f;
@@ -2566,6 +2601,9 @@ inline void mamba2_recompute_bwd_impl(
                     const uint i = uint(i_s);
                     const uint t = t_chunk + i;
                     run_dgamma += s_dgamma[i];
+                    if (t >= seq_len) {
+                        continue;  // padding: no dt gradient
+                    }
                     const float ddt_val = s_ddt[i] + A_h * run_dgamma;
                     dA_h += s_dt[i] * run_dgamma;
 
@@ -2598,7 +2636,7 @@ inline void mamba2_recompute_bwd_impl(
     const uint state_elems = uint(MAMBA2_BWD_PTILE) * uint(D_STATE);
     constexpr uint K_PER_LANE = (uint(D_STATE) + 31u) / 32u;
 
-    for (uint h_sub = 0u; h_sub < heads_per_group; ++h_sub) {
+    for (uint h_sub = h_sub0; h_sub < h_sub1; ++h_sub) {
         const uint h = g * heads_per_group + h_sub;
         if (h >= nheads) {
             break;
@@ -3008,21 +3046,21 @@ inline void mamba2_recompute_bwd_impl(
 #endif
                         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                        // Exclusive owner of (b, c, g): plain non-atomic L1 cache accumulation!
+                        // Sole owner of (b, c, g) unless the group's heads are split (shared_bc).
                         for (uint idx = linear_tid; idx < 2u * uint(D_STATE); idx += tg_threads) {
                             if (idx < uint(D_STATE)) {
                                 float dc_sum = 0.0f;
                                 for (uint r_lp = 0u; r_lp < uint(MAMBA2_BWD_PTILE); ++r_lp) {
                                     dc_sum += s_red[r_lp * uint(D_STATE) + idx];
                                 }
-                                dC_f32[bc_off + ulong(idx)] += dc_sum;
+                                _mamba2_bc_add(&dC_f32[bc_off + ulong(idx)], dc_sum, shared_bc);
                             } else {
                                 const uint n = idx - uint(D_STATE);
                                 float db_sum = 0.0f;
                                 for (uint r_lp = 0u; r_lp < uint(MAMBA2_BWD_PTILE); ++r_lp) {
                                     db_sum += s_red[(uint(MAMBA2_BWD_PTILE) + r_lp) * uint(D_STATE) + n];
                                 }
-                                dB_f32[bc_off + ulong(n)] += db_sum;
+                                _mamba2_bc_add(&dB_f32[bc_off + ulong(n)], db_sum, shared_bc);
                             }
                         }
 
