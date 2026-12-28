@@ -19,6 +19,7 @@ from metal_ssm.config import get_config, is_op_disabled
 from metal_ssm.shims import causal_conv1d as shim_conv1d
 from metal_ssm.shims import fla as shim_fla
 from metal_ssm.shims import mamba_ssm as shim_mamba
+from metal_ssm.shims._dtypes import as_dtype_of
 
 __all__ = [
     "TransformersPatchContext",
@@ -284,6 +285,12 @@ _V5_MODEL_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("transformers.models.qwen4_exp.modeling_qwen4_exp", ("Qwen4ExpTextGatedDeltaNet",)),
     ("transformers.models.lara_mini.modeling_lara_mini", ("LaraMiniGatedDeltaNet",)),
     ("transformers.models.olmo_hybrid.modeling_olmo_hybrid", ("OlmoHybridGatedDeltaNet",)),
+    ("transformers.models.kimi_linear.modeling_kimi_linear", ("KimiLinearDeltaAttention",)),
+    ("transformers.models.glm5_next.modeling_glm5_next", ("Glm5NextTextLinearAttention",)),
+    (
+        "transformers.models.bailing_hybrid.modeling_bailing_hybrid",
+        ("BailingHybridDeltaAttention",),
+    ),
 )
 
 # ``transformers`` 5 gives every model module its own kernel functions under fixed names,
@@ -300,6 +307,7 @@ _V5_KERNELS: dict[str, Any] = {
     "mamba2_split_conv1d_scan_combined": shim_mamba.mamba_split_conv1d_scan_combined,
     "torch_chunk_gated_delta_rule": shim_fla.chunk_gated_delta_rule,
     "torch_recurrent_gated_delta_rule": shim_fla.fused_recurrent_gated_delta_rule,
+    "chunk_kimi_delta_attention": shim_fla.chunk_kimi_delta_attention,
 }
 
 # Arguments that keep the module's own function, with the value that does not.  (Its choice
@@ -1439,6 +1447,115 @@ def _deltanet_fused_decode(
     return self.out_proj(out[:, None])
 
 
+def _low_rank_projections(self: Any, hidden_states: Any) -> tuple[Any, Any]:
+    """The decay and output gate inputs of Kimi Linear and GLM-5-Next."""
+    forget = self.forget_gate
+    return (
+        forget.f_b_proj(forget.f_a_proj(hidden_states)),
+        self.g_b_proj(self.g_a_proj(hidden_states)),
+    )
+
+
+def _full_rank_projections(self: Any, hidden_states: Any) -> tuple[Any, Any]:
+    """The decay and output gate inputs of Bailing Hybrid."""
+    return self.forget_gate.f_proj(hidden_states), self.g_proj(hidden_states)
+
+
+# Kimi Delta Attention layers: the projections of their gates, and the lower bound of their
+# log decay (None for the unbounded softplus form).
+_KIMI_DELTA_DECODE_SPECS: dict[str, tuple[Any, Any]] = {
+    "KimiLinearDeltaAttention": (_low_rank_projections, lambda gate: None),
+    "Glm5NextTextLinearAttention": (
+        _low_rank_projections,
+        lambda gate: gate.safe_gate_lower_bound,
+    ),
+    "BailingHybridDeltaAttention": (
+        _full_rank_projections,
+        lambda gate: gate.lower_bound if gate.safe_gate else None,
+    ),
+}
+
+
+def _kimi_delta_fused_decode(
+    self: Any,
+    spec: tuple[Any, Any],
+    mod: types.ModuleType,
+    hidden_states: Any,
+    cache: Any,
+    cache_position: Any,
+    attention_mask: Any,
+    v5: bool = True,
+) -> Any:
+    """The cached one-token branch of a Kimi Delta Attention layer on the fused block step."""
+    del cache_position, v5  # only ``transformers`` 5 has these models
+    if hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
+        return _NOT_FUSED
+    cfg = get_config()
+    if cfg.disabled_ops and is_op_disabled("kimi_delta_attention_block_step", cfg):
+        return _NOT_FUSED
+    torch = sys.modules["torch"]
+    # The models cache the recurrent state in fp32, and so does the block step.
+    states = _v5_decode_states(cache, self.layer_idx, torch.float32)
+    if states is None:
+        return _NOT_FUSED
+    conv_state, state = states
+    ops = importlib.import_module("metal_ssm.ops")
+    io_dt = hidden_states.dtype
+    batch, dim = int(hidden_states.shape[0]), int(self.head_dim)
+    weight, bias = self.conv1d.weight, self.conv1d.bias  # (conv_dim, 1, KW)
+    hist_len = int(weight.shape[-1]) - 1
+    norm, forget = self.o_norm, self.forget_gate
+    if (
+        tuple(state.shape) != (batch, int(self.num_heads), dim, dim)
+        or conv_state.ndim != 3
+        or conv_state.shape[0] != batch
+        or not 1 <= hist_len <= 3
+        or conv_state.shape[2] < hist_len
+        or conv_state.dtype != io_dt
+        or self.activation not in ("silu", "swish")
+        or norm.activation != "sigmoid"
+        or dim > ops._BLOCK_STEP_MAX_D_STATE
+        or state.numel() >= ops._BLOCK_STEP_MAX_STATE_ELEMS
+        or _needs_grad(self, hidden_states)
+    ):
+        return _NOT_FUSED
+
+    hidden_states = mod.apply_mask_to_padding_states(hidden_states, attention_mask)
+    if hidden_states.shape[1] != 1:
+        return _NOT_FUSED
+    x = hidden_states[:, 0]
+    qkv = torch.cat([self.q_proj(x), self.k_proj(x), self.v_proj(x)], dim=-1)
+    if qkv.dtype != io_dt:  # autocast
+        return _NOT_FUSED
+    gates, lower_bound = spec
+    decay_in, gate = gates(self, x)
+    window = conv_state
+    if conv_state.shape[2] != hist_len:
+        window = conv_state[:, :, -hist_len:].contiguous()
+    # Two of the models keep the convolution weight in fp32.
+    weight, bias = as_dtype_of(qkv, weight.squeeze(1), bias)
+    out, next_window, next_state = ops.kimi_delta_attention_block_step(
+        qkv,
+        decay_in,
+        self.b_proj(x),
+        window,
+        state,
+        weight,
+        bias,
+        gate,
+        decay_rate=torch.exp(forget.A_log.float()).reshape(-1),
+        dt_bias=forget.dt_bias,
+        decay_lower_bound=lower_bound(forget),
+        conv_activation=self.activation,
+        norm_weight=norm.weight,
+        norm_eps=float(norm.variance_epsilon),
+    )
+    _commit_conv_state(conv_state, next_window, hist_len)
+    cache.increase_count(self.layer_idx, 0)
+    cache.update_recurrent_state(next_state, self.layer_idx)
+    return self.o_proj(out[:, None])
+
+
 def _make_deltanet_mps_forward(orig_forward: Any, mod: types.ModuleType | None = None) -> Any:
     names = tuple(inspect.signature(orig_forward).parameters)[1:]
 
@@ -1503,6 +1620,13 @@ def _v5_decode_function(cls_name: str) -> Any:
     projections = _DELTANET_DECODE_PROJECTIONS.get(cls_name)
     if projections is not None:
         return functools.partial(_deltanet_fused_decode, projections=projections)
+    kda_spec = _KIMI_DELTA_DECODE_SPECS.get(cls_name)
+    if kda_spec is not None:
+
+        def _kda_decode(self: Any, *args: Any, **kwargs: Any) -> Any:
+            return _kimi_delta_fused_decode(self, kda_spec, *args, **kwargs)
+
+        return _kda_decode
     spec = _MAMBA2_DECODE_SPECS.get(cls_name)
     if spec is None:
         return None
@@ -1817,7 +1941,8 @@ def patch_hf_models() -> TransformersPatchContext:
     whether loaded before or while the patch is active), the ``fla-hub`` RWKV-7 models
     (their ``fla.models.rwkv7`` import resolves to ``metal_ssm.models.rwkv7``), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid, Qwen3-Next and
     xLSTM (the mLSTM backend of ``transformers`` and of the ``xlstm`` package).  With
-    ``transformers`` 5 also Zamba, Qwen3.5, Qwen4, Lara Mini and OLMo Hybrid.
+    ``transformers`` 5 also Zamba, Qwen3.5, Qwen4, Lara Mini, OLMo Hybrid, Kimi Linear,
+    GLM-5-Next and Bailing Hybrid.
 
     The ``nn.Linear`` layers of the ``transformers`` models above (not the Hub remote-code
     RWKV-5 / RWKV-6 / RWKV-7 ones) also go through ``metal_ssm.ops.linear``: PyTorch's own
@@ -1829,8 +1954,10 @@ def patch_hf_models() -> TransformersPatchContext:
     other kernel and cache interfaces: they stay on PyTorch, with a warning.
 
     A cached one-token call of the Mamba-2 models (Mamba-2, Falcon-H1, Bamba, Zamba2, Granite
-    4.0 hybrid, Nemotron-H), Qwen3-Next, Qwen3.5, Qwen4 and Lara Mini runs on the fused ``ops.mamba2_block_step`` /
-    ``ops.gated_deltanet_block_step`` when no gradient is needed; disabling that op
+    4.0 hybrid, Nemotron-H), Qwen3-Next, Qwen3.5, Qwen4, Lara Mini and the
+    Kimi Delta Attention models (Kimi Linear, GLM-5-Next, Bailing Hybrid) runs on the fused
+    ``ops.mamba2_block_step`` / ``ops.gated_deltanet_block_step`` /
+    ``ops.kimi_delta_attention_block_step`` when no gradient is needed; disabling that op
     (``disabled_ops``) keeps the separate conv-update, state-update and norm kernels.  A
     cached one-token call of Mamba and Falcon-Mamba runs the model's branch with the cache
     position read once per token instead of twice per layer (``transformers`` 4 only; 5 does

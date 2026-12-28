@@ -14,7 +14,7 @@ Prefill, cached decoding and training (backward) all go through the kernels. The
 
 - The models no longer read the cache position, so a cached token has no GPU wait left for the patch to remove there.
 - The sparse MoE MLPs run on PyTorch's grouped matmul and keep the model's own code (see [below](#mixture-of-experts-routing)).
-- `NemotronH`, `Qwen3_5`, `Qwen3_5Moe`, `Qwen4`, `Qwen4Moe`, `Qwen4Exp`, `LaraMini` and `OlmoHybrid` are part of the library and are patched, and so is `Zamba` (on version 4 it stays on PyTorch).
+- `NemotronH`, `Qwen3_5`, `Qwen3_5Moe`, `Qwen4`, `Qwen4Moe`, `Qwen4Exp`, `LaraMini`, `OlmoHybrid`, `KimiLinear`, `Glm5Next` and `BailingHybrid` are part of the library and are patched, and so is `Zamba` (on version 4 it stays on PyTorch).
 - A cache that records past states (`cache.activate_past_recording()`, for `crop`) takes the separate kernels, not the fused step.
 
 ## Cached decoding
@@ -22,6 +22,8 @@ Prefill, cached decoding and training (backward) all go through the kernels. The
 A cached one-token call (each step of `generate` after the prefill) of `Mamba2`, `FalconH1`, `Bamba`, `Zamba2`, `GraniteMoeHybrid`, `NemotronH`, `Qwen3Next`, `Qwen3_5`, `Qwen4` (both with their MoE forms) and `LaraMini` runs everything between the layer's input and output projections in one fused call, [`ops.mamba2_block_step`](operators.md#mamba2_ssd--mamba2_step) or [`ops.gated_deltanet_block_step`](operators.md#gated_deltanet--gated_deltanet_step), instead of the conv update, the state update and the gated RMSNorm one after the other. The cache is updated the way the model does it (conv and SSM states in place, the Qwen3-Next recurrent state replaced), so a cache can move between patched and unpatched calls. Per token this is 1.4 times faster for `Mamba2` and 4 to 10% for `Qwen3Next` ([measurements](performance.md#block-decode-fused-steps)).
 
 The fused step is taken only when the call is the model's own single-token branch: one token, a cache with a previous state, the cache position past 0 where the model checks it, cache states in the model's dtype, conv width 2 to 4, SiLU activation and no gradient needed. Every other call (prefill, several tokens at once, a call that needs gradients) runs as before on the separate kernels, as does every call with `disabled_ops=("mamba2_block_step",)` or `("gated_deltanet_block_step",)`. The models of `transformers` 4 read `cache_position[0] > 0` in every layer, which waits for the GPU; the fused path reads it once per token. Every class of the Mamba-2 family builds its input projection without extra MLP slots, so the check on its width never rejects a model.
+
+`KimiLinear`, `Glm5Next` and `BailingHybrid` decode a token on [`ops.kimi_delta_attention_block_step`](operators.md#kimi_delta_attention--kimi_delta_attention_block_step), under the same conditions, except that the recurrent state stays in fp32 as these models cache it. A one-token call that cannot take it runs the conv kernel and the model's own recurrence.
 
 `OlmoHybrid` keeps the separate kernels: it doubles beta after the sigmoid, which the patch does not route to the fused step. So does a `Qwen4` model whose output gate is a sigmoid (`output_gate_type="sigmoid"`).
 

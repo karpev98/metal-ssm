@@ -39,6 +39,27 @@ In a whole model (`Qwen3Next`, `d_model` 2048, 3 Gated DeltaNet layers and 1 att
 
 `transformers` 5 has a triangular solve of its own, so its prefill is about as fast unpatched; the gain there is in training.
 
+## Kimi Delta Attention on PyTorch
+
+`ops.kimi_delta_attention` against the PyTorch code `transformers` 5.27.1 runs for Kimi Linear. 32 heads, K = V = 128, bf16, batch 1, in-kernel q/k normalization; unpatched / ours. "Held" is the memory kept between forward and backward.
+
+| Tokens | M5 Max, forward | M5 Max, fwd + bwd | M1 Pro, forward | M1 Pro, fwd + bwd | Held |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 5.5 / 2.1 ms | 17.8 / 1.7 ms | 23.5 / 3.0 ms | 66 / 6.2 ms | 0.23 / 0.02 GB |
+| 256 | 16.4 / 1.6 ms | 59 / 5.0 ms | 137 / 8.5 ms | 376 / 30 ms | 0.93 / 0.08 GB |
+| 2048 | 163 / 11.1 ms | 1087 / 39 ms | 1197 / 60 ms | out of memory (16 GB) / 184 ms | 7.43 / 0.67 GB |
+| 4096 | 348 / 23 ms | — | — / 122 ms | — | — |
+
+Whole models with random weights: 3 Kimi Delta Attention layers and 1 attention layer, dense MLPs, vocabulary of 32768, bf16, batch 1. `KimiLinear` has `d_model` 2304, `BailingHybrid` 2560 (both 32 heads of 128), `Glm5Next` 4096 (64 heads of 128). Unpatched / patched:
+
+| Model | Prefill 512, M5 Max | Prefill 2048, M5 Max | Training step 512, M5 Max | Prefill 512, M1 Pro | Prefill 2048, M1 Pro |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `KimiLinear` | 114 / 20 ms | 536 / 81 ms | 444 / 59 ms | 1014 / 195 ms | — / 801 ms |
+| `Glm5Next` | 257 / 58 ms | 1193 / 228 ms | — | 2360 / 643 ms | — / 2851 ms |
+| `BailingHybrid` | 112 / 22 ms | 544 / 89 ms | 444 / 65 ms | 997 / 236 ms | — / 993 ms |
+
+A dash is a case that was not run. The released checkpoints have mixture-of-experts MLPs, which take a larger share of the time and were not measured. For cached decoding see [the fused steps](#block-decode-fused-steps).
+
 ## Gated DeltaNet: tensor-op path vs recompute kernels (MLX)
 
 16 value heads, K = V = 128.
@@ -139,6 +160,14 @@ The figures above are for `transformers` 4.57. Version 5 no longer reads the cac
 | `Qwen3_5Moe`, 64 experts, bf16 | 3.83 | 3.63 | 3.26 | 1.17× |
 
 Reproduce with `benchmarks/bench_hf_decode.py` (`--arch mamba2`, `--arch nemotron_h` or `--arch qwen3_next`).
+
+The Kimi Delta Attention models of [the section above](#kimi-delta-attention-on-pytorch), bf16, median ms per token. "Conv kernel only" is the patch with `kimi_delta_attention_block_step` disabled, where the recurrence stays the model's own:
+
+| Model | M5 Max: unpatched | Conv kernel only | Fused step | M1 Pro: unpatched | Conv kernel only | Fused step |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `KimiLinear` | 3.63 | 3.84 | 3.09 (1.17×) | 12.10 | 12.55 | 10.26 (1.18×) |
+| `Glm5Next` | 10.57 | 10.77 | 9.93 (1.06×) | 34.02 | 34.60 | 31.39 (1.08×) |
+| `BailingHybrid` | 4.10 | 4.34 | 3.61 (1.14×) | 14.43 | 14.82 | 12.47 (1.16×) |
 
 The gain is CPU-side dispatch overhead; the kernels themselves were already cheap. What remains is mostly the projections: the same loop with the block body removed takes 1.16 ms (M5 Max) and 3.56 ms (M1 Pro) for Gated DeltaNet in MLX fp32, and 0.44 and 1.02 ms for Mamba-2, so the Gated DeltaNet block has little left to fuse. Not measured on M2–M4. Reproduce with `benchmarks/bench_block_decode.py` (`--arch mamba2`, `--arch gated_deltanet` or `--arch rwkv7`).
 
