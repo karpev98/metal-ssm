@@ -114,7 +114,12 @@ print(tokenizer.decode(out[0]))
 | `Zamba2` | Zamba2 | conv, SSD scan, fused decode step |
 | `GraniteMoeHybrid` | Granite 4.0 hybrid (H) | conv, SSD scan, fused decode step |
 | `NemotronH` | Nemotron-H (`transformers` 5) | conv, SSD scan, fused decode step |
+| `Zamba` | Zamba (`transformers` 5) | conv, selective scan, decode step |
 | `Qwen3Next` | Qwen3-Next | conv, Gated DeltaNet, fused decode step |
+| `Qwen3_5`, `Qwen3_5Moe` | Qwen3.5 (`transformers` 5) | conv, Gated DeltaNet, fused decode step |
+| `Qwen4`, `Qwen4Moe`, `Qwen4Exp` | Qwen4 (`transformers` 5) | conv, Gated DeltaNet, fused decode step |
+| `LaraMini` | Lara 4 Mini (`transformers` 5) | conv, Gated DeltaNet, fused decode step |
+| `OlmoHybrid` | OLMo Hybrid (`transformers` 5) | conv, Gated DeltaNet, decode step |
 | `xLSTM` | xLSTM-7B (`NX-AI/xLSTM-7b`) | mLSTM recurrence, decode step |
 
 - Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path on small random-weight configs (`transformers` 4.57, 5.26 and 5.27). `transformers` 4.48 to 4.57 and 5.26 or newer are supported; on 5.0 to 5.25 these models stay on PyTorch, with a warning. The Hub remote-code RWKV-5 and RWKV-6 models are not tested on `transformers` 5.

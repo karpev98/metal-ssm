@@ -274,6 +274,18 @@ _TARGET_MODEL_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("transformers.models.qwen3_next.modeling_qwen3_next", ("Qwen3NextGatedDeltaNet",)),
 )
 
+# Models patched only in the module layout of ``transformers`` 5 (Zamba is also in 4).
+_V5_MODEL_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("transformers.models.zamba.modeling_zamba", ("ZambaMambaMixer",)),
+    ("transformers.models.qwen3_5.modeling_qwen3_5", ("Qwen3_5GatedDeltaNet",)),
+    ("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe", ("Qwen3_5MoeGatedDeltaNet",)),
+    ("transformers.models.qwen4.modeling_qwen4", ("Qwen4TextGatedDeltaNet",)),
+    ("transformers.models.qwen4_moe.modeling_qwen4_moe", ("Qwen4MoeTextGatedDeltaNet",)),
+    ("transformers.models.qwen4_exp.modeling_qwen4_exp", ("Qwen4ExpTextGatedDeltaNet",)),
+    ("transformers.models.lara_mini.modeling_lara_mini", ("LaraMiniGatedDeltaNet",)),
+    ("transformers.models.olmo_hybrid.modeling_olmo_hybrid", ("OlmoHybridGatedDeltaNet",)),
+)
+
 # ``transformers`` 5 gives every model module its own kernel functions under fixed names,
 # with a PyTorch fallback behind each; the conv and scan helpers of the module look them up
 # when called.  name -> shim with the same calling convention.
@@ -844,7 +856,7 @@ _TARGET_CLASS_FORWARDS: tuple[tuple[str, str, Any], ...] = (
 # ``transformers`` modules these are the ``PreTrainedModel`` classes the module defines
 # (base model, causal LM, classifiers); other packages name their classes.
 _LINEAR_OWNER_MODULES: tuple[str, ...] = (
-    *(mod_path for mod_path, _ in _TARGET_MODEL_MODULES),
+    *(mod_path for mod_path, _ in (*_TARGET_MODEL_MODULES, *_V5_MODEL_MODULES)),
     "transformers.models.rwkv.modeling_rwkv",
     "transformers.models.xlstm.modeling_xlstm",
 )
@@ -1296,6 +1308,42 @@ def _make_mamba_mixer_mps_forward(
     return _wrapped_forward
 
 
+def _qwen3_next_projections(self: Any, hidden_states: Any) -> tuple[Any, ...]:
+    query, key, value, z, b, a = self.fix_query_key_value_ordering(
+        self.in_proj_qkvz(hidden_states), self.in_proj_ba(hidden_states)
+    )
+    batch = hidden_states.shape[0]
+    torch = sys.modules["torch"]
+    qkv = torch.cat([t.reshape(batch, -1) for t in (query, key, value)], dim=-1)
+    return qkv, z, b, a
+
+
+def _split_projections(self: Any, hidden_states: Any) -> tuple[Any, ...]:
+    """The inputs of Qwen3.5, whose four projections need no reordering."""
+    return (
+        self.in_proj_qkv(hidden_states),
+        self.in_proj_z(hidden_states),
+        self.in_proj_b(hidden_states),
+        self.in_proj_a(hidden_states),
+    )
+
+
+# Gated DeltaNet layers that take the fused block step: their input projections.  (OLMo
+# Hybrid scales beta by 2, which the block step does not do.)
+_DELTANET_DECODE_PROJECTIONS: dict[str, Any] = {
+    "Qwen3NextGatedDeltaNet": _qwen3_next_projections,
+    "Qwen3_5GatedDeltaNet": _split_projections,
+    "Qwen3_5MoeGatedDeltaNet": _split_projections,
+    "Qwen4TextGatedDeltaNet": _split_projections,
+    "Qwen4MoeTextGatedDeltaNet": _split_projections,
+    "Qwen4ExpTextGatedDeltaNet": _split_projections,
+    "LaraMiniGatedDeltaNet": _split_projections,
+}
+_DELTANET_DECODE_NORMS = frozenset(
+    name.replace("GatedDeltaNet", "RMSNormGated") for name in _DELTANET_DECODE_PROJECTIONS
+)
+
+
 def _deltanet_fused_decode(
     self: Any,
     mod: types.ModuleType,
@@ -1304,8 +1352,12 @@ def _deltanet_fused_decode(
     cache_position: Any,
     attention_mask: Any,
     v5: bool = False,
+    projections: Any = _qwen3_next_projections,
 ) -> Any:
-    """The cached one-token branch of ``Qwen3NextGatedDeltaNet`` on the fused block step."""
+    """The cached one-token branch of a Gated DeltaNet layer on the fused block step.
+
+    ``projections(self, hidden_states)`` gives the layer's qkv, z, b and a.
+    """
     if cache_params is None or hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
         return _NOT_FUSED
     if not v5 and (cache_position is None or not cache_params.has_previous_state):
@@ -1342,7 +1394,9 @@ def _deltanet_fused_decode(
         or state.dtype != io_dt
         or weight.dtype != io_dt
         or self.activation not in ("silu", "swish")
-        or type(norm).__name__ != "Qwen3NextRMSNormGated"
+        or type(norm).__name__ not in _DELTANET_DECODE_NORMS
+        # Qwen4 can gate its output with another activation.
+        or getattr(norm, "activation", "silu") not in ("silu", "swish")
         or k_dim > ops._BLOCK_STEP_MAX_D_STATE
         or batch * int(self.value_dim) * k_dim >= ops._BLOCK_STEP_MAX_STATE_ELEMS
         or _needs_grad(self, hidden_states)
@@ -1352,18 +1406,15 @@ def _deltanet_fused_decode(
     hidden_states = mod.apply_mask_to_padding_states(hidden_states, attention_mask)
     if hidden_states.shape[1] != 1:
         return _NOT_FUSED
-    query, key, value, z, b, a = self.fix_query_key_value_ordering(
-        self.in_proj_qkvz(hidden_states), self.in_proj_ba(hidden_states)
-    )
+    qkv, z, b, a = projections(self, hidden_states)
     torch = sys.modules["torch"]
-    qkv = torch.cat([t.reshape(batch, -1) for t in (query, key, value)], dim=-1)
     if qkv.dtype != io_dt:  # autocast
         return _NOT_FUSED
     window = conv_state
     if conv_state.shape[2] != hist_len:
         window = conv_state[:, :, -hist_len:].contiguous()
     out, next_window, next_state = ops.gated_deltanet_block_step(
-        qkv,
+        qkv.reshape(batch, -1),
         a.reshape(batch, -1),
         b.reshape(batch, -1),
         window,
@@ -1449,8 +1500,9 @@ def _make_v5_mixer_forward(orig_forward: Any, mod: types.ModuleType, decode: Any
 
 def _v5_decode_function(cls_name: str) -> Any:
     """The fused one-token step for a mixer class, or None if it has none."""
-    if cls_name == "Qwen3NextGatedDeltaNet":
-        return _deltanet_fused_decode
+    projections = _DELTANET_DECODE_PROJECTIONS.get(cls_name)
+    if projections is not None:
+        return functools.partial(_deltanet_fused_decode, projections=projections)
     spec = _MAMBA2_DECODE_SPECS.get(cls_name)
     if spec is None:
         return None
@@ -1620,7 +1672,7 @@ class TransformersPatchContext:
             "is_fast_path_available": True,
         }
 
-        for mod_path, mixer_names in _TARGET_MODEL_MODULES:
+        for mod_path, mixer_names in (*_TARGET_MODEL_MODULES, *_V5_MODEL_MODULES):
             try:
                 mod = _import_target(mod_path, unsupported)
             except ImportError:
@@ -1628,6 +1680,9 @@ class TransformersPatchContext:
 
             if _is_v5_module(mod):
                 self._patch_v5_module(mod, mixer_names)
+                continue
+
+            if (mod_path, mixer_names) in _V5_MODEL_MODULES:
                 continue
 
             # Bind every kernel name: without ``mamba_ssm`` some models never define them.
@@ -1761,7 +1816,8 @@ def patch_hf_models() -> TransformersPatchContext:
     Covers RWKV-4, the Hub RWKV-5 (Eagle and World) / RWKV-6 remote-code models (``trust_remote_code``,
     whether loaded before or while the patch is active), the ``fla-hub`` RWKV-7 models
     (their ``fla.models.rwkv7`` import resolves to ``metal_ssm.models.rwkv7``), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid, Qwen3-Next and
-    xLSTM (the mLSTM backend of ``transformers`` and of the ``xlstm`` package).
+    xLSTM (the mLSTM backend of ``transformers`` and of the ``xlstm`` package).  With
+    ``transformers`` 5 also Zamba, Qwen3.5, Qwen4, Lara Mini and OLMo Hybrid.
 
     The ``nn.Linear`` layers of the ``transformers`` models above (not the Hub remote-code
     RWKV-5 / RWKV-6 / RWKV-7 ones) also go through ``metal_ssm.ops.linear``: PyTorch's own
@@ -1773,7 +1829,7 @@ def patch_hf_models() -> TransformersPatchContext:
     other kernel and cache interfaces: they stay on PyTorch, with a warning.
 
     A cached one-token call of the Mamba-2 models (Mamba-2, Falcon-H1, Bamba, Zamba2, Granite
-    4.0 hybrid, Nemotron-H) and of Qwen3-Next runs on the fused ``ops.mamba2_block_step`` /
+    4.0 hybrid, Nemotron-H), Qwen3-Next, Qwen3.5, Qwen4 and Lara Mini runs on the fused ``ops.mamba2_block_step`` /
     ``ops.gated_deltanet_block_step`` when no gradient is needed; disabling that op
     (``disabled_ops``) keeps the separate conv-update, state-update and norm kernels.  A
     cached one-token call of Mamba and Falcon-Mamba runs the model's branch with the cache

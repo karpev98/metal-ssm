@@ -183,6 +183,64 @@ def _qwen3_next(**overrides: Any) -> Any:
     )
 
 
+_DELTANET: dict[str, Any] = {
+    **_BASE,
+    **_ATTN,
+    "num_hidden_layers": 2,
+    "head_dim": 64,
+    "linear_num_key_heads": 4,
+    "linear_num_value_heads": 4,
+    "linear_key_head_dim": 64,
+    "linear_value_head_dim": 64,
+    "layer_types": ["linear_attention", "full_attention"],
+}
+_MOE = {
+    "num_experts": 4,
+    "num_experts_per_tok": 2,
+    "moe_intermediate_size": 128,
+    "shared_expert_intermediate_size": 128,
+}
+_QWEN4 = {
+    "layer_types": ["linear_attention", "indexed_attention"],
+    "hc_count": 2,
+    "hc_lowrank": 16,
+    "indexer_n_heads": 2,
+    "indexer_kv_heads": 1,
+    "indexer_head_dim": 64,
+    "indexer_budget": 64,
+    "indexer_compress_ratio": 4,
+}
+
+
+def _v5_model(config: str, model: str, *parts: dict[str, Any]) -> Callable[..., Any]:
+    """Builder of a model that only ``transformers`` 5 has."""
+
+    def _build(**overrides: Any) -> Any:
+        kwargs = {k: v for part in (*parts, overrides) for k, v in part.items()}
+        cfg = getattr(transformers, config)(**kwargs)
+        return getattr(transformers, model)(cfg)
+
+    return _build
+
+
+_ZAMBA = {
+    **_BASE,
+    "num_hidden_layers": 3,  # the hybrid layers share a transformer, tied from the second on
+    "num_attention_heads": 4,
+    "num_key_value_heads": 4,
+    "n_mamba_heads": 2,
+    "layers_block_type": ["mamba", "hybrid", "hybrid"],
+}
+_V5_DELTANET = {
+    "qwen3_5": _v5_model("Qwen3_5TextConfig", "Qwen3_5ForCausalLM", _DELTANET),
+    "qwen3_5_moe": _v5_model("Qwen3_5MoeTextConfig", "Qwen3_5MoeForCausalLM", _DELTANET, _MOE),
+    "qwen4": _v5_model("Qwen4TextConfig", "Qwen4ForCausalLM", _DELTANET, _QWEN4),
+    "qwen4_moe": _v5_model("Qwen4MoeTextConfig", "Qwen4MoeForCausalLM", _DELTANET, _MOE, _QWEN4),
+    "qwen4_exp": _v5_model("Qwen4ExpTextConfig", "Qwen4ExpForCausalLM", _DELTANET, _MOE, _QWEN4),
+    "lara_mini": _v5_model("LaraMiniConfig", "LaraMiniForCausalLM", _DELTANET, _MOE),
+}
+
+
 def _xlstm(chunk_size: int = 256) -> Any:
     # chunk_size above the test lengths: the unpatched reference then runs the
     # token-by-token kernel (see test_xlstm_default_chunk_size).
@@ -219,6 +277,13 @@ _MODELS: dict[str, tuple[Callable[[], Any], tuple[set[str], set[str]]]] = {
 }
 if hasattr(transformers, "NemotronHConfig"):
     _MODELS["nemotron_h"] = (_nemotron_h, _MAMBA2_OPS)
+if _V5:
+    _MODELS.update((name, (build, _DELTANET_OPS)) for name, build in _V5_DELTANET.items())
+    _MODELS["olmo_hybrid"] = (
+        _v5_model("OlmoHybridConfig", "OlmoHybridForCausalLM", _DELTANET, {"pad_token_id": 0}),
+        ({"causal_conv1d", "gated_deltanet"}, {"causal_conv1d_update", "gated_deltanet_step"}),
+    )
+    _MODELS["zamba"] = (_v5_model("ZambaConfig", "ZambaForCausalLM", _ZAMBA), _MAMBA1_OPS)
 if hasattr(transformers, "xLSTMConfig"):
     _MODELS["xlstm"] = (_xlstm, ({"mlstm"}, {"mlstm"}))
 
@@ -300,6 +365,14 @@ _MIXERS = (
     "GraniteMoeHybridMambaLayer",
     "NemotronHMamba2Mixer",
     "Qwen3NextGatedDeltaNet",
+    "Qwen3_5GatedDeltaNet",
+    "Qwen3_5MoeGatedDeltaNet",
+    "Qwen4TextGatedDeltaNet",
+    "Qwen4MoeTextGatedDeltaNet",
+    "Qwen4ExpTextGatedDeltaNet",
+    "LaraMiniGatedDeltaNet",
+    "OlmoHybridGatedDeltaNet",
+    "ZambaMambaMixer",
 )
 _MAMBA2_SEPARATE = {"causal_conv1d_update", "mamba2_step"}
 _DELTANET_SEPARATE = {"causal_conv1d_update", "gated_deltanet_step"}
@@ -336,6 +409,17 @@ _FUSED_DECODE: dict[str, tuple[Callable[..., Any], dict[str, Any], str, set[str]
 }
 if hasattr(transformers, "NemotronHConfig"):
     _FUSED_DECODE["nemotron_h"] = (_nemotron_h, {}, "mamba2_block_step", _MAMBA2_SEPARATE)
+if _V5:
+    _FUSED_DECODE.update(
+        (name, (build, {}, "gated_deltanet_block_step", _DELTANET_SEPARATE))
+        for name, build in _V5_DELTANET.items()
+    )
+    _FUSED_DECODE["qwen3_5_value_heads"] = (
+        _V5_DELTANET["qwen3_5"],
+        {"linear_num_value_heads": 8},
+        "gated_deltanet_block_step",
+        _DELTANET_SEPARATE,
+    )
 # Largest difference of a mixer output from the separate kernels, relative to its largest
 # entry: accumulation order in fp32, one rounding per fused stage in the half dtypes.
 _FUSED_DECODE_TOL = {"float32": 1e-5, "bfloat16": 5e-2, "float16": 1e-2}
@@ -504,6 +588,29 @@ def test_v5_cache_filled_by_the_unpatched_model() -> None:
     assert ops == {"mamba2_block_step"}
     assert got_len == want_len == 33
     assert _rel(got, want) < 5e-2
+
+
+@_v5_only
+def test_qwen4_sigmoid_output_gate_keeps_separate_kernels() -> None:
+    """The fused step gates with SiLU only."""
+    import torch
+
+    torch.manual_seed(0)
+    model = _V5_DELTANET["qwen4"](output_gate_type="sigmoid").to("mps").eval()
+    ids = torch.randint(0, 512, (2, 33), device="mps")
+
+    def decode() -> Any:
+        with torch.no_grad():
+            cache = model(ids[:, :-1], use_cache=True).cache
+            metal_ssm.reset_dispatch_telemetry()
+            return model(ids[:, -1:], cache=cache, use_cache=True).logits
+
+    want = decode()
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
+        got = decode()
+        assert _ops(decode=True) >= _DELTANET_SEPARATE
+        assert "gated_deltanet_block_step" not in _ops(decode=True)
+    assert _rel(got, want) < 1e-4
 
 
 def test_older_v5_models_stay_on_pytorch(monkeypatch):
@@ -822,11 +929,14 @@ def test_dense_layers(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
         expect_tc = tier in dispatch._TORCH_LINEAR_TC_TIERS and dispatch._linear_tc_verify()
     assert on_tensor_ops == expect_tc
     if expect_tc:
-        # TF32 layers.  With random weights a mixture-of-experts model (Qwen3-Next) sends a
-        # few tokens to another expert, so only the typical position is bounded there.
+        # TF32 layers.  With random weights a mixture-of-experts model sends a few tokens to
+        # another expert, and the indexed attention of Qwen4 picks a few other ones, so only
+        # the typical position is bounded there.
         per_position = (fast - ref).abs().amax(-1) / ref.abs().max()
         assert float(per_position.median()) < 1e-2
-        assert name == "qwen3_next" or float(per_position.max()) < 2e-2
+        discrete = name in ("qwen3_next", "lara_mini") or name.startswith("qwen4")
+        discrete = discrete or name.endswith("_moe")
+        assert discrete or float(per_position.max()) < 2e-2
         assert float((fast.argmax(-1) == ref.argmax(-1)).float().mean()) > 0.95
     else:
         assert _rel(fast, ref) < 1e-4

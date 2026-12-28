@@ -133,6 +133,10 @@ The figures above are for `transformers` 4.57. Version 5 no longer reads the cac
 | `NemotronH`, bf16 | 1.88 | 1.88 | 1.50 | 1.25× |
 | `Qwen3Next`, bf16 | 3.36 | 3.17 | 2.82 | 1.19× |
 | `Qwen3Next`, 8 experts, bf16 | 3.76 | 3.61 | 3.23 | 1.16× |
+| `Qwen3_5` (`d_model` 2048, 4 layers), fp32 | 4.07 | 3.88 | 3.59 | 1.13× |
+| `Qwen3_5`, bf16 | 3.29 | 3.11 | 2.75 | 1.20× |
+| `Qwen3_5Moe`, 64 experts, fp32 | 4.45 | 4.29 | 3.95 | 1.13× |
+| `Qwen3_5Moe`, 64 experts, bf16 | 3.83 | 3.63 | 3.26 | 1.17× |
 
 Reproduce with `benchmarks/bench_hf_decode.py` (`--arch mamba2`, `--arch nemotron_h` or `--arch qwen3_next`).
 
