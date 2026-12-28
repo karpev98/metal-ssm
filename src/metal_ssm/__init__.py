@@ -58,6 +58,7 @@ __all__ = [
     "is_supported",
     "ops",
     "override_config",
+    "patch_hf_models",
     "patch_transformers",
     "record_dispatch",
     "reset_dispatch_telemetry",
@@ -65,6 +66,7 @@ __all__ = [
     "shims",
     "should_use_fused_tiles",
     "uninstall_import_shims",
+    "unpatch_hf_models",
     "unpatch_transformers",
     "warmup",
 ]
@@ -78,6 +80,8 @@ _LAZY_SUBMODULES: dict[str, str] = {
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "PrefixStateCache": ("metal_ssm.cache", "PrefixStateCache"),
     "HybridSSMStateCache": ("metal_ssm.cache", "HybridSSMStateCache"),
+    "patch_hf_models": ("metal_ssm.shims", "patch_hf_models"),
+    "unpatch_hf_models": ("metal_ssm.shims", "unpatch_hf_models"),
     "patch_transformers": ("metal_ssm.shims", "patch_transformers"),
     "unpatch_transformers": ("metal_ssm.shims", "unpatch_transformers"),
     "install_import_shims": ("metal_ssm.shims", "install_import_shims"),

@@ -5,6 +5,7 @@ import importlib.util
 import inspect
 import sys
 import types
+import warnings
 from pathlib import Path
 
 import pytest
@@ -24,9 +25,9 @@ from metal_ssm.shims import (
 )
 from metal_ssm.shims import (
     install_import_shims,
-    patch_transformers,
+    patch_hf_models,
     uninstall_import_shims,
-    unpatch_transformers,
+    unpatch_hf_models,
 )
 from metal_ssm.shims import (
     mamba_ssm as shim_mamba,
@@ -157,7 +158,26 @@ class TestShimSignaturesAndModuleInstallation:
         finally:
             uninstall_import_shims()
 
-    def test_patch_transformers_reversible_context_on_synthetic_module(self) -> None:
+    def test_old_patch_names_warn_and_still_work(self) -> None:
+        from metal_ssm.shims import transformers_patch
+
+        with pytest.warns(FutureWarning, match="patch_hf_models"):
+            ctx = metal_ssm.patch_transformers()
+        try:
+            assert isinstance(ctx, transformers_patch.TransformersPatchContext)
+            assert ctx in transformers_patch._ACTIVE_PATCHES
+            with pytest.warns(FutureWarning, match="unpatch_hf_models"):
+                metal_ssm.unpatch_transformers()
+            assert ctx not in transformers_patch._ACTIVE_PATCHES
+        finally:
+            unpatch_hf_models()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            with metal_ssm.patch_hf_models():
+                pass
+            metal_ssm.unpatch_hf_models()
+
+    def test_patch_hf_models_reversible_context_on_synthetic_module(self) -> None:
         mod_name = "transformers.models.mamba2.modeling_mamba2"
         had_transformers = "transformers" in sys.modules
         had_models = "transformers.models" in sys.modules
@@ -202,7 +222,7 @@ class TestShimSignaturesAndModuleInstallation:
             mixer = FakeMamba2Mixer()
             assert mixer.forward(FakeMPSTensor()) == "slow_fallback_path"
 
-            with patch_transformers() as ctx:
+            with patch_hf_models() as ctx:
                 assert ctx.active is True
                 assert fake_mod.__dict__["is_fast_path_available"] is True
                 assert fake_mod.__dict__["causal_conv1d_fn"] is shim_conv1d.causal_conv1d_fn
@@ -212,7 +232,7 @@ class TestShimSignaturesAndModuleInstallation:
             assert fake_mod.__dict__["is_fast_path_available"] is False
             assert mixer.forward(FakeMPSTensor()) == "slow_fallback_path"
         finally:
-            unpatch_transformers()
+            unpatch_hf_models()
             uninstall_import_shims()
             if orig_mod is not None:
                 sys.modules[mod_name] = orig_mod
@@ -346,7 +366,7 @@ class TestFunctionalShimsAndEndToEndTraining:
         inputs = torch.randn((2, 64, 128), device="mps", dtype=torch.bfloat16) * 0.3
         targets = torch.randn((2, 64, 128), device="mps", dtype=torch.bfloat16) * 0.3
 
-        with patch_transformers():
+        with patch_hf_models():
             losses: list[float] = []
             for _ in range(5):
                 opt.zero_grad()
@@ -436,7 +456,7 @@ class TestFunctionalShimsAndEndToEndTraining:
             n_groups=1,
             chunk_size=64,
         )
-        with patch_transformers():
+        with patch_hf_models():
             model = Mamba2Model(cfg).to(device="mps", dtype=torch.bfloat16)
             input_ids = torch.randint(0, 128, (1, 64), device="mps")
             out = model(input_ids=input_ids)
@@ -519,7 +539,7 @@ class TestFunctionalShimsAndEndToEndTraining:
         max_err = float(np.max(np.abs(np.array(logits_kern) - np.array(logits_ref))))
         assert max_err <= 1e-3, f"MLX checkpoint reload max_abs_err {max_err} > 1e-3"
 
-    def test_patch_transformers_qwen3_next_deltanet_synthetic_routing(self) -> None:
+    def test_patch_hf_models_qwen3_next_deltanet_synthetic_routing(self) -> None:
         mod_name = "transformers.models.qwen3_next.modeling_qwen3_next"
         had_tf = "transformers" in sys.modules
         had_models = "transformers.models" in sys.modules
@@ -564,7 +584,7 @@ class TestFunctionalShimsAndEndToEndTraining:
 
         try:
             layer = FakeQwen3NextGatedDeltaNet()
-            with patch_transformers():
+            with patch_hf_models():
                 # MPS tensor routes to shim_fla functions (including keyword hidden_states=...)
                 c_fn, r_fn = layer.forward(hidden_states=FakeMPS())
                 assert c_fn is shim_fla.chunk_gated_delta_rule
@@ -573,7 +593,7 @@ class TestFunctionalShimsAndEndToEndTraining:
                 c_cpu, r_cpu = layer.forward(FakeCPU())
                 assert c_cpu is None and r_cpu is None
         finally:
-            unpatch_transformers()
+            unpatch_hf_models()
             uninstall_import_shims()
             if orig_mod is not None:
                 sys.modules[mod_name] = orig_mod

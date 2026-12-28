@@ -1,4 +1,4 @@
-"""``patch_transformers()`` on real Hugging Face model classes (small random-weight configs).
+"""``patch_hf_models()`` on real Hugging Face model classes (small random-weight configs).
 
 Each test checks that the patched model runs on the Metal kernels (dispatch telemetry) and
 matches the unpatched PyTorch path, for prefill, cached decode and a training step.
@@ -14,7 +14,7 @@ import pytest
 
 import metal_ssm
 from metal_ssm.config import override_config
-from metal_ssm.shims import uninstall_import_shims, unpatch_transformers
+from metal_ssm.shims import uninstall_import_shims, unpatch_hf_models
 
 pytestmark = pytest.mark.requires_torch_mps
 
@@ -202,7 +202,7 @@ if hasattr(transformers, "xLSTMConfig"):
 @pytest.fixture(autouse=True)
 def _restore_patches() -> Iterator[None]:
     yield
-    unpatch_transformers()
+    unpatch_hf_models()
     uninstall_import_shims()
 
 
@@ -237,7 +237,7 @@ def test_patched_inference_matches_and_uses_metal(name: str) -> None:
     with torch.no_grad():
         ref = model(ids).logits
         ref_gen = model.generate(ids, **gen)
-        with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+        with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
             metal_ssm.reset_dispatch_telemetry()
             out = model(ids).logits
             assert prefill_ops <= _ops(decode=False), metal_ssm.get_dispatch_telemetry()
@@ -263,7 +263,7 @@ def test_patched_training_step_matches(name: str) -> None:
     model(ids, labels=ids).loss.backward()
     ref = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
     model.zero_grad()
-    with metal_ssm.patch_transformers():
+    with metal_ssm.patch_hf_models():
         model(ids, labels=ids).loss.backward()
 
     scale = max(float(g.abs().max()) for g in ref.values())
@@ -278,7 +278,7 @@ def test_model_built_while_patched(name: str) -> None:
     import torch
 
     build, (prefill_ops, _) = _MODELS[name]
-    with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
         torch.manual_seed(0)
         model = build().to("mps").eval()
         metal_ssm.reset_dispatch_telemetry()
@@ -301,7 +301,7 @@ def test_xlstm_default_chunk_size() -> None:
     ids = torch.randint(0, 512, (2, 200), device="mps")
     with torch.no_grad():
         ref = reference(ids).logits
-        with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+        with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
             metal_ssm.reset_dispatch_telemetry()
             out = model(ids).logits
             assert "mlstm" in _ops(decode=False)
@@ -330,7 +330,7 @@ def test_xlstm_dense_layers(monkeypatch: pytest.MonkeyPatch) -> None:
     ids = torch.randint(0, 512, (2, 96), device="mps")
     with torch.no_grad():
         ref = model(ids).logits
-        with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+        with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
             metal_ssm.reset_dispatch_telemetry()
             out = model(ids).logits
             assert paths() == {"framework"}
@@ -372,7 +372,7 @@ def test_xlstm_dense_layers(monkeypatch: pytest.MonkeyPatch) -> None:
     model(ids, labels=ids).loss.backward()
     want = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
     model.zero_grad()
-    with metal_ssm.patch_transformers(), override_config(fp32_matmul_precision="high"):
+    with metal_ssm.patch_hf_models(), override_config(fp32_matmul_precision="high"):
         model(ids, labels=ids).loss.backward()
     scale = max(float(g.abs().max()) for g in want.values())
     for n, p in model.named_parameters():
@@ -420,7 +420,7 @@ def test_remote_code_rwkv_models(name: str) -> None:
     if name == "rwkv6":  # RWKV-5's config uses this field for the head size
         small["num_attention_heads"] = 4
     ids = torch.randint(0, 512, (2, 80), device="mps")
-    with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
         cfg = transformers.AutoConfig.from_pretrained(path, trust_remote_code=True)
         cfg.update(small)
         torch.manual_seed(0)

@@ -1,7 +1,7 @@
 """Check the patched xLSTM-7B checkpoint against unpatched ``transformers`` on ``mps``.
 
 Loads ``NX-AI/xLSTM-7b`` (27.5 GB download, 6.87 B parameters) and compares the model
-under ``patch_transformers()`` with the unpatched one: logits of a short prompt, greedy
+under ``patch_hf_models()`` with the unpatched one: logits of a short prompt, greedy
 generation, a ~320-token prompt against a token-by-token reference through the cache,
 prefill speed, and the gradients of a training step.
 
@@ -175,7 +175,7 @@ def main() -> None:
     def patched() -> Any:
         stack = contextlib.ExitStack()
         stack.enter_context(metal_ssm.override_config(fp32_matmul_precision=args.matmul_precision))
-        stack.enter_context(metal_ssm.patch_transformers())
+        stack.enter_context(metal_ssm.patch_hf_models())
         return stack
 
     def profiled() -> Any:

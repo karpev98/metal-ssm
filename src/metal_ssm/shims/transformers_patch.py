@@ -10,6 +10,7 @@ import inspect
 import re
 import sys
 import types
+import warnings
 import weakref
 from typing import Any, Self
 
@@ -20,8 +21,10 @@ from metal_ssm.shims import mamba_ssm as shim_mamba
 __all__ = [
     "TransformersPatchContext",
     "install_import_shims",
+    "patch_hf_models",
     "patch_transformers",
     "uninstall_import_shims",
+    "unpatch_hf_models",
     "unpatch_transformers",
 ]
 
@@ -800,7 +803,7 @@ def _make_deltanet_mps_forward(orig_forward: Any) -> Any:
 
 
 class TransformersPatchContext:
-    """Reversible handle returned by ``patch_transformers()`` (usable globally or via ``with``)."""
+    """Reversible handle returned by ``patch_hf_models()`` (usable globally or via ``with``)."""
 
     def __init__(self) -> None:
         self._saved_module_attrs: list[tuple[types.ModuleType, str, Any]] = []
@@ -1049,9 +1052,12 @@ class TransformersPatchContext:
         self.unpatch()
 
 
-def patch_transformers() -> TransformersPatchContext:
-    """Patch HuggingFace ``transformers`` RWKV, Mamba, Qwen3-Next and xLSTM models to use the
-    Metal kernels on MPS.
+def patch_hf_models() -> TransformersPatchContext:
+    """Patch the RWKV, Mamba, Qwen3-Next and xLSTM models of the Hugging Face ``transformers``
+    library to use the Metal kernels on MPS.
+
+    Only the state-space and recurrent layers listed below are replaced: attention models
+    are untouched, and in hybrid models the attention layers stay on PyTorch.
 
     Covers RWKV-4, the Hub RWKV-5 (Eagle and World) / RWKV-6 remote-code models (``trust_remote_code``,
     whether loaded before or while the patch is active), the ``fla-hub`` RWKV-7 models
@@ -1068,7 +1074,29 @@ def patch_transformers() -> TransformersPatchContext:
     return TransformersPatchContext()
 
 
-def unpatch_transformers() -> None:
-    """Revert all active ``patch_transformers()`` hooks."""
+def unpatch_hf_models() -> None:
+    """Revert all active ``patch_hf_models()`` hooks."""
     for ctx in list(reversed(_ACTIVE_PATCHES)):
         ctx.unpatch()
+
+
+def _warn_renamed(old: str, new: str) -> None:
+    warnings.warn(
+        f"metal_ssm.{old}() has been renamed to metal_ssm.{new}() and will be removed in a "
+        f"future release; it patches the supported models of the Hugging Face transformers "
+        f"library, not transformer architectures in general.",
+        FutureWarning,
+        stacklevel=3,
+    )
+
+
+def patch_transformers() -> TransformersPatchContext:
+    """Deprecated name of :func:`patch_hf_models`; it will be removed in a future release."""
+    _warn_renamed("patch_transformers", "patch_hf_models")
+    return patch_hf_models()
+
+
+def unpatch_transformers() -> None:
+    """Deprecated name of :func:`unpatch_hf_models`; it will be removed in a future release."""
+    _warn_renamed("unpatch_transformers", "unpatch_hf_models")
+    unpatch_hf_models()

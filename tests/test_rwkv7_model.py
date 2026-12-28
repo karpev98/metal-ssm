@@ -17,7 +17,7 @@ import pytest
 
 import metal_ssm
 from metal_ssm.config import override_config
-from metal_ssm.shims import install_import_shims, uninstall_import_shims, unpatch_transformers
+from metal_ssm.shims import install_import_shims, uninstall_import_shims, unpatch_hf_models
 
 pytestmark = pytest.mark.requires_torch_mps
 
@@ -65,7 +65,7 @@ def _restore() -> Iterator[None]:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         yield
-    unpatch_transformers()
+    unpatch_hf_models()
     uninstall_import_shims()
 
 
@@ -369,8 +369,8 @@ def test_save_and_load_through_remote_code(tmp_path: Path) -> None:
     assert gen.shape == (2, 43)
 
 
-def test_patch_transformers_provides_fla_models() -> None:
-    with metal_ssm.patch_transformers():
+def test_patch_hf_models_provides_fla_models() -> None:
+    with metal_ssm.patch_hf_models():
         from fla.models.rwkv7 import RWKV7Config as ShimConfig
         from fla.models.rwkv7 import RWKV7ForCausalLM as ShimLM
 
@@ -393,7 +393,7 @@ def test_fla_hub_remote_code() -> None:
     assert Path(path, "modeling_rwkv7.py").read_text() == _FLA_HUB_MODELING
 
     ids = torch.randint(0, _VOCAB, (2, 70), device="mps")
-    with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+    with metal_ssm.patch_hf_models(), override_config(profile_dispatch=True):
         cfg = transformers.AutoConfig.from_pretrained(path, trust_remote_code=True)
         assert type(cfg) is RWKV7Config and cfg.head_dim == 64
         cfg.update({"num_hidden_layers": 2, "vocab_size": _VOCAB, "value_dim": [768, 768]})

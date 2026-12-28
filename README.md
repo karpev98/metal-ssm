@@ -76,7 +76,11 @@ mx.eval(y)
 
 ## Hugging Face models
 
-`patch_transformers()` routes the RWKV, Mamba, Mamba-2, Gated DeltaNet and xLSTM layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code:
+`patch_hf_models()` routes the RWKV, Mamba, Mamba-2, Gated DeltaNet and xLSTM layers of Hugging Face `transformers` models to the Metal kernels when the model runs on `mps`. You don't change any model code. Only the architectures in the table below are affected: attention models are left alone, and in hybrid models the attention layers stay on PyTorch.
+
+> `patch_hf_models()` and `unpatch_hf_models()` were called `patch_transformers()` and `unpatch_transformers()` up to version 0.1.3. The old names still work and emit a `FutureWarning`; they will be removed in a future release.
+
+Example:
 
 ```python
 import torch
@@ -88,7 +92,7 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to("mps")
 inputs = tokenizer("The capital of France is", return_tensors="pt").to("mps")
 
-with metal_ssm.patch_transformers():  # or call it once; unpatch_transformers() reverts it
+with metal_ssm.patch_hf_models():  # or call it once; unpatch_hf_models() reverts it
     out = model.generate(**inputs, max_new_tokens=32)
 print(tokenizer.decode(out[0]))
 ```
@@ -117,7 +121,7 @@ Prefill, cached decoding and training (backward) all go through the kernels. The
 The RWKV-5 and RWKV-6 checkpoints on the Hub ship their own modeling code (`trust_remote_code=True`). The patch hooks it whether the model was loaded before or while the patch is active. These files were written for `transformers` 4.34, and current versions refuse to load them: an import check for `bitsandbytes`, a `time_first` entry in `_keep_in_fp32_modules`, and no `generate`. `RWKV/rwkv-5-world-*` also requires the CUDA-only `flash-rwkv` package (checked through `pkg_resources`), and RWKV-6's `_init_weights` gives `time_decay` the wrong shape for models built with `from_config`. If you load the model *while* the patch is active, the patch fixes these for those classes until `unpatch()`:
 
 ```python
-with metal_ssm.patch_transformers():
+with metal_ssm.patch_hf_models():
     model = AutoModelForCausalLM.from_pretrained(
         "RWKV/v6-Finch-1B6-HF", trust_remote_code=True, dtype=torch.bfloat16
     ).to("mps")
@@ -126,10 +130,10 @@ with metal_ssm.patch_transformers():
 
 Their PyTorch fallback updates the recurrent state under `no_grad`, so training without the patch gives the decay parameters no gradient at all. With the patch, gradients flow through the full recurrence; the tests compare them with the fp32 reference ops. For `RWKV/rwkv-5-world-*`, the patch provides stand-in `flash_rwkv` and `pkg_resources` modules only while that file is imported, and removes them afterwards; the CUDA function they stand in for is replaced by the Metal kernel, so it is never called. The tests pin the reviewed revisions of `RWKV/v5-Eagle-7B-HF`, `RWKV/v6-Finch-1B6-HF` and `RWKV/rwkv-5-world-1b5`.
 
-The `fla-hub/rwkv7-*` checkpoints (RWKV-7 "Goose") have a `modeling_rwkv7.py` that only re-exports `fla.models.rwkv7`, and `fla` needs Triton. `metal_ssm.models.rwkv7` is a PyTorch port of that model with `fla`'s class names, config fields and parameter names, so the checkpoints load unchanged; `patch_transformers()` (or `install_import_shims()`) registers it as `fla.models.rwkv7` when `fla` isn't installed:
+The `fla-hub/rwkv7-*` checkpoints (RWKV-7 "Goose") have a `modeling_rwkv7.py` that only re-exports `fla.models.rwkv7`, and `fla` needs Triton. `metal_ssm.models.rwkv7` is a PyTorch port of that model with `fla`'s class names, config fields and parameter names, so the checkpoints load unchanged; `patch_hf_models()` (or `install_import_shims()`) registers it as `fla.models.rwkv7` when `fla` isn't installed:
 
 ```python
-with metal_ssm.patch_transformers():
+with metal_ssm.patch_hf_models():
     model = AutoModelForCausalLM.from_pretrained(
         "fla-hub/rwkv7-1.5B-world", trust_remote_code=True, dtype=torch.bfloat16
     ).to("mps")
