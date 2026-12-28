@@ -54,9 +54,9 @@ S_t = S' + beta_t k_t (v_t - S'^T k_t)^T,    out_t = S_t^T (scale * q_t)
 
 `q, k, g` have shape `(B, L, H, K)`, `v` `(B, L, H, V)`, `beta` `(B, L, H)` and the state `(B, H, K, V)`; `g` is the log decay, at most 0, and `scale` defaults to `K ** -0.5`. Everything runs in fp32 and the state stays fp32 whatever the inputs are.
 
-Each chunk of 64 tokens is one triangular solve, as for `gated_deltanet` on PyTorch. A decay per channel does not factor out of the key products of the solve, so one kernel computes them token by token and another their gradient; nothing of size 64 × 64 × `K` is formed. Packed sequences (`cu_seqlens`) are not supported. See the measurements for [PyTorch](performance.md#kimi-delta-attention-on-pytorch) and [MLX](performance.md#kimi-delta-attention-on-mlx).
+Without a gradient one kernel scans the sequence token by token. For the gradient, and for the long sequences with few or wide heads where it is faster, each chunk of 64 tokens is one triangular solve, as for `gated_deltanet` on PyTorch. A decay per channel does not factor out of the key products of the solve, so one kernel computes them token by token and another their gradient; nothing of size 64 × 64 × `K` is formed. Packed sequences (`cu_seqlens`) are not supported. See the measurements for [PyTorch](performance.md#kimi-delta-attention-on-pytorch) and [MLX](performance.md#kimi-delta-attention-on-mlx).
 
-On MLX the products of matrices follow `fp32_matmul_precision` like the other matmul paths: on M5 half inputs use TF32, which leaves the final state accurate to about 1e-3 instead of 1e-6. fp32 inputs keep full precision by default.
+On MLX the products of matrices in the chunks follow `fp32_matmul_precision` like the other matmul paths: on M5 half inputs use TF32, which leaves the final state accurate to about 1e-3 instead of 1e-6. fp32 inputs keep full precision by default.
 
 `kimi_delta_attention_block_step` decodes one token of a whole block, from the projections before the short convolution to `o_proj`. The decay input `f` `(B, H * K)` becomes `-decay_rate * softplus(f + dt_bias)`, or with `decay_lower_bound` `bound * sigmoid(decay_rate * (f + dt_bias))`, the form of GLM-5-Next. The output is RMS-normalized per head and multiplied by `sigmoid(gate)`. Conv widths 2 to 4, decode only (no gradients).
 

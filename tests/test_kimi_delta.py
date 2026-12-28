@@ -98,6 +98,80 @@ def test_op_matches_the_float64_recurrence(fw: str, decay: float, shape: tuple[i
     assert _rel(state, want_state) < 2e-5
 
 
+SCAN_CASES = [
+    # (batch, length, heads, K, V), scan on MLX, scan on PyTorch
+    ((1, 1, 2, 32, 32), True, True),
+    ((2, 64, 1, 256, 40), True, True),
+    ((1, 150, 4, 128, 128), True, True),
+    ((1, 150, 2, 32, 32), False, True),
+    ((1, 70, 1, 256, 256), False, False),
+    ((1, 20, 1, 260, 16), False, False),
+]
+
+
+@pytest.mark.parametrize("fw", FRAMEWORKS)
+@pytest.mark.parametrize("dtypes", [("fp32",) * 3, ("bf16",) * 3, ("fp16",) * 3, ("bf16", "fp32")])
+@pytest.mark.parametrize("case", SCAN_CASES)
+def test_the_token_scan_runs_where_it_is_faster(
+    fw: str, dtypes: tuple[str, ...], case: tuple[Any, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if fw == "torch":
+        import metal_ssm.torch_backend.kimi_delta as backend
+    else:
+        import metal_ssm.mlx_backend.kimi_delta as backend
+    shape, *expected = case
+    calls = []
+    scan = backend._token_scan
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "_token_scan", spy)
+    x = _inputs(*shape, 0.3)
+    # Two dtypes mean q and k in the first and v in the second.
+    q, k = _to(fw, x[0], dtypes[0]), _to(fw, x[1], dtypes[0])
+    v = _to(fw, x[2], dtypes[1])
+    want, want_state = _np_kda(_np(q), _np(k), _np(v), x[3], x[4], x[5])
+    out, state = ops.kimi_delta_attention(
+        q,
+        k,
+        v,
+        _to(fw, x[3]),
+        _to(fw, x[4]),
+        initial_state=_to(fw, x[5]),
+        use_qk_l2norm_in_kernel=True,
+        return_final_state=True,
+    )
+    assert out.dtype == v.dtype and state.dtype == _to(fw, x[5]).dtype
+    half = "fp32" not in dtypes
+    assert _rel(out, want) < (1e-2 if half else 2e-3 if "bf16" in dtypes else 2e-5)
+    assert _rel(state, want_state) < (2e-5 if dtypes[0] == "fp32" else 5e-3)
+    assert bool(calls) is expected[fw == "torch"]
+
+
+@pytest.mark.requires_torch_mps
+def test_torch_keeps_the_chunks_when_a_gradient_is_needed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    import metal_ssm.torch_backend.kimi_delta as backend
+
+    x = [_to("torch", t) for t in _inputs(1, 70, 4, 32, 32, 0.3)]
+    want = ops.kimi_delta_attention(*x[:5], initial_state=x[5])
+    monkeypatch.delattr(backend, "_token_scan")
+    for i in range(6):
+        x[i].requires_grad_()
+        got = ops.kimi_delta_attention(*x[:5], initial_state=x[5])
+        assert got.requires_grad
+        assert _rel(got, _np(want)) < 2e-5
+        x[i].requires_grad_(False)
+    monkeypatch.undo()
+    x[0].requires_grad_()
+    with torch.no_grad():
+        got = ops.kimi_delta_attention(*x[:5], initial_state=x[5])
+    assert not got.requires_grad and _rel(got, _np(want)) < 1e-6
+
+
 def _vjp(fw: str, x: list[np.ndarray], dy: np.ndarray, ds: np.ndarray) -> list[np.ndarray]:
     """Gradients of ``(out * dy).sum() + (state * ds).sum()`` for the arguments in ``x``."""
 

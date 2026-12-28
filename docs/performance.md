@@ -56,20 +56,22 @@ In a whole model (`Qwen3Next`, `d_model` 2048, 3 Gated DeltaNet layers and 1 att
 
 | Tokens | M5 Max, forward | M5 Max, fwd + bwd | M1 Pro, forward | M1 Pro, fwd + bwd | Held |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | 5.5 / 2.1 ms | 17.8 / 1.7 ms | 23.5 / 3.0 ms | 66 / 6.2 ms | 0.23 / 0.02 GB |
-| 256 | 16.4 / 1.6 ms | 59 / 5.0 ms | 137 / 8.5 ms | 376 / 30 ms | 0.93 / 0.08 GB |
-| 2048 | 163 / 11.1 ms | 1087 / 39 ms | 1197 / 60 ms | out of memory (16 GB) / 184 ms | 7.43 / 0.67 GB |
-| 4096 | 348 / 23 ms | — | — / 122 ms | — | — |
+| 16 | 5.5 / 0.3 ms | 17.8 / 1.7 ms | 23.5 / 0.4 ms | 66 / 6.2 ms | 0.23 / 0.02 GB |
+| 256 | 16.4 / 0.4 ms | 59 / 5.0 ms | 137 / 1.6 ms | 376 / 30 ms | 0.93 / 0.08 GB |
+| 2048 | 163 / 2.0 ms | 1087 / 39 ms | 1197 / 10.4 ms | out of memory (16 GB) / 184 ms | 7.43 / 0.67 GB |
+| 4096 | 348 / 3.7 ms | — | — / 21 ms | — | — |
+
+"Forward" is without a gradient (`torch.no_grad()`), where a kernel scans the tokens. The forward of a training step runs in chunks and takes 11 / 60 ms (M5 Max / M1 Pro) for 2048 tokens.
 
 Whole models with random weights: 3 Kimi Delta Attention layers and 1 attention layer, dense MLPs, vocabulary of 32768, bf16, batch 1. `KimiLinear` has `d_model` 2304, `BailingHybrid` 2560 (both 32 heads of 128), `Glm5Next` 4096 (64 heads of 128). Unpatched / patched:
 
 | Model | Prefill 512, M5 Max | Prefill 2048, M5 Max | Training step 512, M5 Max | Prefill 512, M1 Pro | Prefill 2048, M1 Pro |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `KimiLinear` | 114 / 20 ms | 536 / 81 ms | 444 / 59 ms | 1014 / 195 ms | — / 801 ms |
-| `Glm5Next` | 257 / 58 ms | 1193 / 228 ms | — | 2360 / 643 ms | — / 2851 ms |
-| `BailingHybrid` | 112 / 22 ms | 544 / 89 ms | 444 / 65 ms | 997 / 236 ms | — / 993 ms |
+| `KimiLinear` | 114 / 13 ms | 536 / 56 ms | 444 / 59 ms | 1014 / 161 ms | — / 658 ms |
+| `Glm5Next` | 257 / 47 ms | 1193 / 184 ms | — | 2360 / 593 ms | — / 2565 ms |
+| `BailingHybrid` | 112 / 15 ms | 544 / 64 ms | 444 / 65 ms | 997 / 214 ms | — / 849 ms |
 
-A dash is a case that was not run. The released checkpoints have mixture-of-experts MLPs, which take a larger share of the time and were not measured. For cached decoding see [the fused steps](#block-decode-fused-steps).
+A dash is a case that was not run. The released checkpoints have mixture-of-experts MLPs, which take a larger share of the time and were not measured in PyTorch. For cached decoding see [the fused steps](#block-decode-fused-steps).
 
 ## Kimi Delta Attention on MLX
 
@@ -77,13 +79,38 @@ A dash is a case that was not run. The released checkpoints have mixture-of-expe
 
 | Tokens | M5 Max, forward | M5 Max, fwd + bwd | M1 Pro, forward | M1 Pro, fwd + bwd | Peak |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | 1.0 / 1.4 ms | 2.6 / 2.9 ms | 3.3 / 2.9 ms | 10.7 / 5.0 ms | 0.23 / 0.06 GB |
-| 256 | 11.9 / 1.0 ms | 57 / 3.1 ms | 52 / 4.9 ms | 266 / 14.6 ms | 2.48 / 0.29 GB |
-| 2048 | — / 6.3 ms | — / 20 ms | — / 37 ms | — / 115 ms | — / 1.64 GB |
-| 8192 | — / 26 ms | — / 84 ms | — / 157 ms | — / 386 ms | — / 5.05 GB |
-| 32768 | — / 116 ms | — / 358 ms | — | — | — / 19.6 GB |
+| 16 | 1.0 / 0.3 ms | 2.6 / 2.9 ms | 3.3 / 0.4 ms | 9.5 / 4.3 ms | 0.25 / 0.07 GB |
+| 256 | 11.9 / 0.5 ms | 56 / 3.2 ms | 47 / 1.4 ms | 241 / 14.7 ms | 2.48 / 0.36 GB |
+| 2048 | — / 2.0 ms | — / 21 ms | — / 10.2 ms | — / 115 ms | — / 1.64 GB |
+| 8192 | — / 7.5 ms | — / 84 ms | — / 36 ms | — / 421 ms | — / 4.91 GB |
+| 32768 | — / 30 ms | — / 367 ms | — | — | — / 18.5 GB |
 
-A dash is a case that was not run. Sequences are padded to whole chunks of 64 tokens, so very short ones gain nothing on M5. fp32 inputs take 13.6 / 42 ms (forward / forward and backward) for 2048 tokens on M5 Max, where they need three TF32 products for each fp32 one, and the same time as bf16 on M1 Pro.
+A dash is a case that was not run. The gradient pads to whole chunks of 64 tokens, so very short sequences gain nothing in training on M5. fp32 inputs take 1.7 / 40 ms (forward / forward and backward) for 2048 tokens on M5 Max, where the gradient needs three TF32 products for each fp32 one, and about the time of bf16 on M1 Pro.
+
+The forward is a scan over the tokens in one kernel; the gradient runs the forward again in chunks. MLX does not tell an op whether a gradient will follow, so a training step pays for both: measured in alternation with a chunked forward, 5 to 7% on M5 Max from 256 tokens on, for a forward 2.5 to 3.7 times faster. Long sequences with few or wide heads (`B * H * K * V` below 65536, or `K` above 192) stay on the chunks in both directions, which are up to 4.7 times faster there on M5 Max.
+
+`mlx-lm` 0.32.2 has a forward kernel for this recurrence too. Against it, including the decay and beta activations, with 32 heads of 128 in bf16; `mlx-lm` / ours:
+
+| Tokens | M5 Max | M1 Pro |
+| ---: | ---: | ---: |
+| 1 | 0.23 / 0.27 ms | 0.30 / 0.37 ms |
+| 16 | 0.23 / 0.25 ms | 0.47 / 0.49 ms |
+| 256 | 0.47 / 0.50 ms | 2.3 / 1.6 ms |
+| 2048 | 3.0 / 2.3 ms | 40 / 11 ms |
+| 8192 | 13.3 / 8.9 ms | 241 / 44 ms |
+
+That kernel has no gradient. Training through its loop of MLX ops takes 54 / 3.4 ms on M5 Max and 214 / 17 ms on M1 Pro for forward and backward over 256 tokens.
+
+In the released Kimi Linear 48B checkpoint, quantized to 4 bits (`mlx-community/Kimi-Linear-48B-A3B-Instruct-4bit`), the recurrence is a small part of the time and the kernels make no difference to speed. M5 Max, `mlx-lm` 0.32.2 as is / with its Kimi Delta Attention layers on our ops, prefill in steps of 2048 tokens:
+
+| | `mlx-lm` | Our ops |
+| :--- | ---: | ---: |
+| Prefill 512 | 134 ms | 133 ms |
+| Prefill 2048 | 378 ms | 376 ms |
+| Prefill 8192 | 1654 ms | 1642 ms |
+| Prefill 16384 | 3778 ms | 3754 ms |
+| Decode after 512, per token | 6.50 ms | 6.60 ms |
+| Decode after 8192, per token | 6.79 ms | 6.95 ms |
 
 Decoding, ms per token, for 4 layers with the projections of Kimi Linear (width 2304), a two-matrix MLP each and random weights:
 

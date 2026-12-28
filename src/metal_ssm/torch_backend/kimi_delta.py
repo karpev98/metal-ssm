@@ -29,6 +29,7 @@ from metal_ssm.torch_backend.dispatch import (
 
 _SHADER = "kimi_delta.metal"
 _CHUNK = 64
+_SCAN_MAX_K = 256  # the scan kernel keeps K / 4 values of the state in every thread
 
 
 def _l2norm(x: torch.Tensor) -> torch.Tensor:
@@ -100,6 +101,81 @@ class _DecayedProducts(torch.autograd.Function):
         return grads
 
 
+def _scan_is_faster(batch: int, seq_len: int, heads: int, k_dim: int) -> bool:
+    """Whether the token scan beats the chunks, as measured on M1 Pro and M5 Max.
+
+    It does for all shapes but long sequences of a single wide head.
+    """
+    if k_dim > _SCAN_MAX_K:
+        return False
+    return seq_len <= _CHUNK or k_dim <= 192 or batch * heads > 1
+
+
+def _token_scan(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    *,
+    scale: float,
+    normalize: bool,
+    cfg: RuntimeConfig,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The recurrence token by token in one kernel, without a gradient."""
+    f32, device = torch.float32, q.device
+    batch, seq_len, heads, k_dim = (int(d) for d in q.shape)
+    v_dim = int(v.shape[3])
+    dtype = v.dtype if q.dtype == k.dtype == v.dtype else f32
+    io_dtype = _torch_dtype_to_io_name(dtype, "kimi_delta_attention")
+    requested_tier, tier = resolve_tier("torch", cfg)
+    bitcast = _needs_bf16_bitcast(io_dtype, tier)
+    lib, cache_hit = _get_torch_shader(
+        "kimi_delta_attention",
+        "scan_fwd",
+        _SHADER,
+        "kda_scan_fwd",
+        effective_tier=tier,
+        io_dtype=io_dtype,
+        head_dim=v_dim,
+        d_state=k_dim,
+    )
+    record_dispatch(
+        op_name="kimi_delta_attention",
+        pass_kind="fwd",
+        framework="torch",
+        requested_tier=requested_tier,
+        executed_tier=tier,
+        execution_path="metal",
+        cache_hit=cache_hit,
+    )
+
+    def io(t: torch.Tensor) -> torch.Tensor:
+        return _to_kernel_io(t.to(dtype), bitcast_bf16=bitcast, force_contiguous=True)
+
+    with torch.no_grad():
+        out = _alloc_kernel_io(v.shape, orig_dtype=dtype, bitcast_bf16=bitcast, device=device)
+        next_state = torch.empty_like(state, memory_format=torch.contiguous_format)
+        lib.kda_scan_fwd(
+            io(q),
+            io(k),
+            io(v),
+            g.to(f32).contiguous(),
+            beta.to(f32).contiguous(),
+            state.contiguous(),
+            _make_params_tensor(
+                [seq_len, heads, _f32_to_u32_bits(scale), int(normalize)], device=device
+            ),
+            out,
+            next_state,
+            threads=(_ceil_div(v_dim, 32) * 128, batch * heads),
+            group_size=(128, 1),
+        )
+        out = _from_kernel_io(out, orig_dtype=dtype, bitcast_bf16=bitcast)
+        return out.to(v.dtype), next_state
+
+
 def torch_kimi_delta_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -113,10 +189,10 @@ def torch_kimi_delta_attention(
     use_qk_l2norm_in_kernel: bool = False,
     cfg: RuntimeConfig | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Chunked Kimi Delta Attention in fp32.
+    """Kimi Delta Attention in fp32: a scan over the tokens, or chunks when a gradient is needed.
 
-    Each chunk of 64 tokens solves ``(I + L) W = [beta * v, beta * decayed k]`` with
-    ``L_ij = beta_i <k_i, k_j> decay_ij`` (``i > j``), for all chunks at once; only the state
+    In chunks, each chunk of 64 tokens solves ``(I + L) W = [beta * v, beta * decayed k]``
+    with ``L_ij = beta_i <k_i, k_j> decay_ij`` (``i > j``), for all chunks at once; only the state
     then goes from chunk to chunk.  A decay per channel does not factor out of the products
     ``L`` is made of, so a kernel computes them; the rest are framework ops.
     """
@@ -132,9 +208,20 @@ def torch_kimi_delta_attention(
         if initial_state is None
         else initial_state.to(f32)
     )
-    if batch == 0 or seq_len == 0:
+    if batch == 0 or seq_len == 0 or heads == 0:
         empty = torch.empty(v.shape, dtype=v.dtype, device=v.device)
         return (empty, state) if return_final_state else empty
+
+    factor = k_dim**-0.5 if scale is None else float(scale)
+    needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v, g, beta, state))
+    if not needs_grad and _scan_is_faster(batch, seq_len, heads, k_dim):
+        with torch.autograd.profiler.record_function("metal_ssm::kimi_delta_attention"):
+            out, state = _token_scan(
+                q, k, v, g, beta, state, scale=factor, normalize=use_qk_l2norm_in_kernel, cfg=cfg
+            )
+        if cfg.check_faults:
+            _check_torch_finite((out, state), "kimi_delta_attention")
+        return (out, state) if return_final_state else out
 
     requested_tier, effective_tier = resolve_tier("torch", cfg)
     _, cache_hit = _gram_shader("kda_gram_fwd", "fwd", k_dim, effective_tier)
@@ -159,7 +246,7 @@ def torch_kimi_delta_attention(
         qc, kc, vc = chunked(q), chunked(k), chunked(v)
         if use_qk_l2norm_in_kernel:
             qc, kc = _l2norm(qc), _l2norm(kc)
-        qc = qc * (k_dim**-0.5 if scale is None else float(scale))
+        qc = qc * factor
         gc, bc = chunked(g), chunked(beta.unsqueeze(-1))
 
         qk, kk = _DecayedProducts.apply(*(t.reshape(-1, _CHUNK, k_dim) for t in (qc, kc, gc)))

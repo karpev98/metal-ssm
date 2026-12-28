@@ -120,6 +120,7 @@ _DEFAULT_ENTRY_NAMES: dict[tuple[str, str], str] = {
     ("gated_deltanet", "bwd"): "deltanet_recompute_bwd",
     ("kimi_delta_attention", "fwd"): "kda_gram_fwd",
     ("kimi_delta_attention", "bwd"): "kda_gram_bwd",
+    ("kimi_delta_attention", "scan_fwd"): "kda_scan_fwd",
     ("kimi_delta_attention", "block_step"): "kda_block_decode_step",
     ("kimi_delta_attention_block_step", "block_step"): "kda_block_decode_step",
     ("varlen_tile_map", "fwd"): "build_varlen_tile_map",
@@ -697,6 +698,10 @@ def _warmup_torch_single(
                 _zeros(1, 64, 1, grad=True),
             )
             y_kda.sum().backward()
+            ops_mod.kimi_delta_attention(
+                *(_zeros(1, 64, 1, d) for d in (d_state, d_state, head_dim, d_state)),
+                _zeros(1, 64, 1),
+            )
             ch = 2 * d_state + head_dim
             ops_mod.kimi_delta_attention_block_step(
                 _zeros(1, ch),

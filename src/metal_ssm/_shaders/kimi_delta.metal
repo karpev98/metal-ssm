@@ -11,7 +11,8 @@
 //   2) kda_gram_bwd          their gradient
 //   3) kda_tri_inv           inverse of a unit lower triangle per chunk (MLX only: PyTorch has
 //                            a triangular solve on the GPU, MLX has it on the CPU)
-//   4) kda_block_decode_step L = 1 conv update over [q | k | v], decay, beta and delta step
+//   4) kda_scan_fwd          the recurrence itself, token by token; no gradient
+//   5) kda_block_decode_step L = 1 conv update over [q | k | v], decay, beta and delta step
 //
 // With G_i = g_0 + ... + g_i inside a chunk, the two products are, for i >= j,
 //   qk_ij = sum_m q_im k_jm exp(G_im - G_jm)
@@ -174,6 +175,131 @@ inline void kda_tri_inv_impl(
         }
         x[i] = acc;
         inv[base + i * KDA_CHUNK + j] = acc;
+    }
+}
+
+// The recurrence over whole sequences.  q, k: (B, L, H, K); v, out: (B, L, H, V), in the IO
+// dtype; g: (B, L, H, K), beta: (B, L, H), state: (B, H, K, V), fp32.
+// params: [0] L, [1] heads, [2] scale bits, [3] L2-normalize q and k
+// Launch: threadgroup_size = (128, 1, 1), threadgroups = (ceil_div(V, 32), B * H, 1).
+// Four lanes hold one of the V state columns in registers, a SIMD-group eight columns. For
+// every KDA_BLOCK tokens the threadgroup first evaluates q, k and the decays once into
+// threadgroup memory; read from the buffers by every column, they would dominate the time.
+#define KDA_BLOCK 8u
+#define KDA_SCAN_SG 4u
+#define KDA_K4 (4u * ((uint(D_STATE) + 15u) / 16u))  // float4 per token
+#define KDA_ROW4 (KDA_K4 / 4u)                       // float4 per lane
+
+inline float kda_sum4(float x)
+{
+    x += simd_shuffle_xor(x, 1);
+    return x + simd_shuffle_xor(x, 2);
+}
+
+template <
+    typename QPtr, typename KPtr, typename VPtr, typename GPtr, typename BPtr, typename StPtr,
+    typename ParamPtr>
+inline void kda_scan_fwd_impl(
+    QPtr q,
+    KPtr k,
+    VPtr v,
+    GPtr g,
+    BPtr beta,
+    StPtr state_in,
+    ParamPtr params,
+    device IOStorageT* out,
+    device float* next_state,
+    uint3 tgid,
+    uint tid,
+    threadgroup float4* s_tok)  // [q | k | decay]: 3 * KDA_BLOCK * KDA_K4
+{
+    threadgroup float4* s_q = s_tok;
+    threadgroup float4* s_k = s_tok + KDA_BLOCK * KDA_K4;
+    threadgroup float4* s_a = s_k + KDA_BLOCK * KDA_K4;
+
+    const uint seq_len = params[0];
+    const uint heads = params[1];
+    const float scale = as_type<float>(params[2]);
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+    const uint part = lane & 3u;
+    const uint p = (tgid.x * KDA_SCAN_SG + sg) * 8u + (lane >> 2u);
+    const bool live = p < uint(HEAD_DIM);
+    const uint h = tgid.y % heads;
+    const ulong seq_base = ulong(tgid.y / heads) * ulong(seq_len);
+    const ulong st_base = ulong(tgid.y) * ulong(uint(D_STATE) * uint(HEAD_DIM)) + ulong(p);
+
+    float4 s[KDA_ROW4];
+    for (uint i = 0u; i < KDA_ROW4; ++i) {
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint m = (part * KDA_ROW4 + i) * 4u + c;
+            s[i][c] =
+                (live && m < uint(D_STATE)) ? state_in[st_base + m * uint(HEAD_DIM)] : 0.0f;
+        }
+    }
+
+    for (uint t0 = 0u; t0 < seq_len; t0 += KDA_BLOCK) {
+        const uint n = metal::min(KDA_BLOCK, seq_len - t0);
+        for (uint t = sg; t < n; t += KDA_SCAN_SG) {
+            const ulong at = ((seq_base + t0 + t) * heads + h) * ulong(D_STATE);
+            float2 sq = 0.0f;
+            for (uint i = lane; i < KDA_K4; i += 32u) {
+                float4 q_i = 0.0f;
+                float4 k_i = 0.0f;
+                float4 g_i = 0.0f;
+                for (uint c = 0u; c < 4u; ++c) {
+                    const uint m = i * 4u + c;
+                    if (m < uint(D_STATE)) {
+                        q_i[c] = io_to_float(q[at + m]);
+                        k_i[c] = io_to_float(k[at + m]);
+                        g_i[c] = g[at + m];
+                    }
+                }
+                s_q[t * KDA_K4 + i] = q_i;
+                s_k[t * KDA_K4 + i] = k_i;
+                s_a[t * KDA_K4 + i] = metal::exp(g_i);
+                sq += float2(dot(q_i, q_i), dot(k_i, k_i));
+            }
+            float2 factor = float2(scale, 1.0f);
+            if (params[3] != 0u) {
+                factor *= metal::rsqrt(simd_sum(sq) + 1.0e-6f);
+            }
+            for (uint i = lane; i < KDA_K4; i += 32u) {
+                s_q[t * KDA_K4 + i] *= factor.x;
+                s_k[t * KDA_K4 + i] *= factor.y;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t = 0u; live && t < n; ++t) {
+            const uint at = t * KDA_K4 + part * KDA_ROW4;
+            float pred = 0.0f;
+            for (uint i = 0u; i < KDA_ROW4; ++i) {
+                s[i] *= s_a[at + i];
+                pred += dot(s[i], s_k[at + i]);
+            }
+            const ulong row = (seq_base + t0 + t) * heads + h;
+            const float delta =
+                beta[row] * (io_to_float(v[row * ulong(HEAD_DIM) + p]) - kda_sum4(pred));
+            float acc = 0.0f;
+            for (uint i = 0u; i < KDA_ROW4; ++i) {
+                s[i] += s_k[at + i] * delta;
+                acc += dot(s[i], s_q[at + i]);
+            }
+            acc = kda_sum4(acc);
+            if (part == 0u) {
+                out[row * ulong(HEAD_DIM) + p] = float_to_io(acc);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0u; live && i < KDA_ROW4; ++i) {
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint m = (part * KDA_ROW4 + i) * 4u + c;
+            if (m < uint(D_STATE)) {
+                next_state[st_base + m * uint(HEAD_DIM)] = s[i][c];
+            }
+        }
     }
 }
 
@@ -347,6 +473,24 @@ kernel void kda_gram_bwd(
 {
     threadgroup float2 x_tri[KDA_TRI];
     kda_gram_bwd_impl(q, k, g, x_qk, x_kk, dq, dk, dg, tgid, tid, x_tri);
+}
+
+kernel void kda_scan_fwd(
+    const device IOStorageT* q [[buffer(0)]],
+    const device IOStorageT* k [[buffer(1)]],
+    const device IOStorageT* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    const device uint* params [[buffer(6)]],
+    device IOStorageT* out [[buffer(7)]],
+    device float* next_state [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float4 s_tok[3 * KDA_BLOCK * KDA_K4];
+    kda_scan_fwd_impl(
+        q, k, v, g, beta, state_in, params, out, next_state, tgid, tid, s_tok);
 }
 
 kernel void kda_block_decode_step(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 
 import mlx.core as mx
@@ -23,6 +23,7 @@ from metal_ssm.shader_cache import IODtypeName, SpecializationKey, get_or_compil
 from metal_ssm.telemetry import record_dispatch
 
 _CHUNK = 64
+_SCAN_MAX_K = 256  # the scan kernel keeps K / 4 values of the state in every thread
 
 _GRAM_FWD_BODY = """
 kda_gram_fwd_impl(
@@ -40,6 +41,14 @@ _TRI_INV_BODY = """
 threadgroup float _ma_s_l[KDA_CHUNK * KDA_CHUNK];
 kda_tri_inv_impl(
     l, inv, threadgroup_position_in_grid.x, thread_position_in_threadgroup.x, _ma_s_l);
+"""
+
+_SCAN_BODY = """
+threadgroup float4 _ma_s_tok[3 * KDA_BLOCK * KDA_K4];
+kda_scan_fwd_impl(
+    MA_IO_CONST_PTR(q), MA_IO_CONST_PTR(k), MA_IO_CONST_PTR(v), g, beta, state_in, params,
+    MA_IO_PTR(out), next_state, threadgroup_position_in_grid,
+    thread_position_in_threadgroup.x, _ma_s_tok);
 """
 
 _BLOCK_STEP_BODY = """
@@ -69,6 +78,11 @@ _KERNELS: dict[str, tuple[list[str], list[str], str]] = {
     "kda_gram_fwd": (["q", "k", "g"], ["qk", "kk"], _GRAM_FWD_BODY),
     "kda_gram_bwd": (["q", "k", "g", "x_qk", "x_kk"], ["dq", "dk", "dg"], _GRAM_BWD_BODY),
     "kda_tri_inv": (["l"], ["inv"], _TRI_INV_BODY),
+    "kda_scan_fwd": (
+        ["q", "k", "v", "g", "beta", "state_in", "params"],
+        ["out", "next_state"],
+        _SCAN_BODY,
+    ),
     "kda_block_decode_step": (
         _BLOCK_STEP_INPUTS,
         ["out", "next_conv", "next_state"],
@@ -248,40 +262,17 @@ def _l2norm(x: Any) -> Any:
     return x * mx.rsqrt(mx.square(x).sum(axis=-1, keepdims=True) + 1e-6)
 
 
-def mlx_kimi_delta_attention(
-    q: Any,
-    k: Any,
-    v: Any,
-    g: Any,
-    beta: Any,
-    *,
-    scale: float | None = None,
-    initial_state: Any | None = None,
-    return_final_state: bool = False,
-    use_qk_l2norm_in_kernel: bool = False,
-    cfg: RuntimeConfig | None = None,
-) -> Any:
-    """Chunked Kimi Delta Attention; the MLX form of ``torch_kimi_delta_attention``.
+def _chunked_attention(
+    q: Any, k: Any, v: Any, g: Any, beta: Any, state: Any, *, scale: float, normalize: bool
+) -> tuple[Any, Any]:
+    """The differentiable path: one triangular solve per chunk of 64 tokens.
 
     Everything is fp32.  On M5 the matmuls run in TF32 for half inputs, and for fp32 ones
     unless ``fp32_matmul_precision`` is ``"highest"`` (the default).
     """
-    if cfg is None:
-        cfg = get_config()
     f32 = mx.float32
     batch, seq_len, heads, k_dim = q.shape
     v_dim = v.shape[3]
-    state = (
-        mx.zeros((batch, heads, k_dim, v_dim), dtype=f32)
-        if initial_state is None
-        else initial_state.astype(f32)
-    )
-    if batch == 0 or seq_len == 0 or heads == 0:
-        empty = mx.zeros(v.shape, dtype=v.dtype)
-        return (empty, state) if return_final_state else empty
-
-    _, cache_hit = _kernel("kda_gram_fwd", "fwd", k_dim, resolve_tier("mlx", cfg)[1])
-    _record("kimi_delta_attention", "fwd", cfg, cache_hit)
     exact = use_exact_fp32_matmul(v.dtype)
     matmul = partial(mlx_matmul, exact_fp32=exact)
     pad = -seq_len % _CHUNK
@@ -294,9 +285,9 @@ def mlx_kimi_delta_attention(
         return t.reshape(batch, -1, _CHUNK, heads, t.shape[3]).transpose(0, 3, 1, 2, 4)
 
     qc, kc, vc = chunked(q), chunked(k), chunked(v)
-    if use_qk_l2norm_in_kernel:
+    if normalize:
         qc, kc = _l2norm(qc), _l2norm(kc)
-    qc = qc * (k_dim**-0.5 if scale is None else float(scale))
+    qc = qc * scale
     gc, bc = chunked(g), chunked(mx.expand_dims(beta, -1))
 
     products: Any = _decayed_products
@@ -314,7 +305,114 @@ def mlx_kimi_delta_attention(
     out = out.transpose(0, 2, 3, 1, 4).reshape(batch, -1, heads, v_dim)
     if pad:
         out = out[:, :seq_len]
-    out = out.astype(v.dtype)
+    return out.astype(v.dtype), state
+
+
+def _scan_is_faster(batch: int, seq_len: int, heads: int, k_dim: int, v_dim: int) -> bool:
+    """Whether the token scan beats the chunks, as measured on M1 Pro and M5 Max.
+
+    The scan is sequential over the tokens: with few heads it leaves the GPU idle, and from
+    about 192 key channels on every token takes much longer.
+    """
+    if seq_len <= _CHUNK:
+        return k_dim <= _SCAN_MAX_K
+    return k_dim <= 192 and batch * heads * k_dim * v_dim >= 65536
+
+
+def _token_scan(
+    q: Any, k: Any, v: Any, g: Any, beta: Any, state: Any, *, scale: float, normalize: bool
+) -> tuple[Any, Any]:
+    """The recurrence token by token in one kernel, without a gradient."""
+    f32 = mx.float32
+    cfg = get_config()
+    tier = resolve_tier("mlx", cfg)[1]
+    batch, seq_len, heads, k_dim = q.shape
+    v_dim = v.shape[3]
+    dtype = v.dtype if q.dtype == k.dtype == v.dtype else f32
+    io_dtype = _mlx_dtype_to_io_name(dtype, "kimi_delta_attention")
+    bitcast = _needs_bf16_bitcast(io_dtype, tier)
+    kernel, cache_hit = _kernel(
+        "kda_scan_fwd", "scan_fwd", k_dim, tier, v_dim=v_dim, io_dtype=io_dtype
+    )
+    _record("kimi_delta_attention", "fwd", cfg, cache_hit)
+
+    def io(t: Any) -> Any:
+        return _to_kernel_io(t.astype(dtype), bitcast_bf16=bitcast, force_contiguous=bitcast)
+
+    params = mx.array([seq_len, heads, _f32_to_u32_bits(scale), int(normalize)], dtype=mx.uint32)
+    out, next_state = kernel(
+        inputs=[io(q), io(k), io(v), g.astype(f32), beta.astype(f32), state, params],
+        grid=(_ceil_div(v_dim, 32) * 128, batch * heads, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[v.shape, state.shape],
+        output_dtypes=[mx.uint16 if bitcast else dtype, f32],
+    )
+    if bitcast:
+        out = out.view(dtype)
+    return out.astype(v.dtype), next_state
+
+
+@lru_cache(maxsize=64)
+def _attention(scale: float, normalize: bool) -> Any:
+    """The token scan with the gradient of the chunked path.
+
+    The gradient evaluates the chunked forward again, so nothing but the inputs is held between
+    forward and backward.
+    """
+    chunked = partial(_chunked_attention, scale=scale, normalize=normalize)
+
+    @mx.custom_function
+    def attention(q: Any, k: Any, v: Any, g: Any, beta: Any, state: Any) -> tuple[Any, Any]:
+        return _token_scan(q, k, v, g, beta, state, scale=scale, normalize=normalize)
+
+    @attention.vjp
+    def attention_vjp(primals: Any, cotangents: Any, outputs: Any) -> tuple[Any, ...]:
+        # Without the dependency the two forwards run at once and slow each other down.
+        primals = mx.depends(list(primals), [*outputs, *cotangents])
+        return tuple(mx.vjp(chunked, primals, list(cotangents))[1])
+
+    return attention
+
+
+def mlx_kimi_delta_attention(
+    q: Any,
+    k: Any,
+    v: Any,
+    g: Any,
+    beta: Any,
+    *,
+    scale: float | None = None,
+    initial_state: Any | None = None,
+    return_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    cfg: RuntimeConfig | None = None,
+) -> Any:
+    """Kimi Delta Attention: a scan over the tokens or over chunks of 64, whichever is faster.
+
+    The gradient always goes through the chunks.
+    """
+    if cfg is None:
+        cfg = get_config()
+    f32 = mx.float32
+    batch, seq_len, heads, k_dim = q.shape
+    v_dim = v.shape[3]
+    state = (
+        mx.zeros((batch, heads, k_dim, v_dim), dtype=f32)
+        if initial_state is None
+        else initial_state.astype(f32)
+    )
+    if batch == 0 or seq_len == 0 or heads == 0:
+        empty = mx.zeros(v.shape, dtype=v.dtype)
+        return (empty, state) if return_final_state else empty
+
+    factor = k_dim**-0.5 if scale is None else float(scale)
+    args = (q, k, v, g, beta, state)
+    if _scan_is_faster(batch, seq_len, heads, k_dim, v_dim):
+        out, state = _attention(factor, use_qk_l2norm_in_kernel)(*args)
+    else:
+        _, cache_hit = _kernel("kda_gram_fwd", "fwd", k_dim, resolve_tier("mlx", cfg)[1])
+        _record("kimi_delta_attention", "fwd", cfg, cache_hit)
+        out, state = _chunked_attention(*args, scale=factor, normalize=use_qk_l2norm_in_kernel)
     if cfg.check_faults:
         _check_mlx_finite((out, state), "kimi_delta_attention")
     return (out, state) if return_final_state else out
