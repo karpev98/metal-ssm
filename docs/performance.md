@@ -17,6 +17,28 @@ Unless noted: Apple M5, bf16 inputs, one sequence, forward+backward timed as a t
 
 `gated_deltanet` uses in-kernel q/k L2 normalization; `mamba2_ssd` uses `ngroups = 1` and P = N. With packed batches (16 sequences in 32K tokens), forward+backward takes 102 / 124 / 53 ms (rwkv7 / gated_deltanet / mamba2_ssd) with 64×64 state and 140 / 119 / 59 ms with 128×128.
 
+## Gated DeltaNet: dense sequences on PyTorch
+
+`ops.gated_deltanet` as matmuls and a triangular solve (the default for dense sequences) against the recompute kernels (`checkpoint_policy=CheckpointPolicy()`). bf16, batch 1, in-kernel q/k normalization; forward / forward+backward, and the memory held between the two:
+
+| Heads (q/k, v), size, tokens | M5 Max, matmuls | M5 Max, kernels | M1 Pro, matmuls | M1 Pro, kernels | Memory, matmuls / kernels |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 16, 32, 128, 256 | 1.5 / 5.1 ms | 4.4 / 14.7 ms | 6.1 / 24 ms | 25 / 179 ms | 69 / 12 MB |
+| 16, 32, 128, 2048 | 9.3 / 37 ms | 29 / 117 ms | 45 / 185 ms | 201 / 1473 ms | 554 / 100 MB |
+| 16, 32, 128, 8192 | 38 / 147 ms | 92 / 450 ms | 175 / 742 ms | 815 / 5830 ms | 2219 / 403 MB |
+| 8, 8, 64, 2048 | 4.1 / 13 ms | 13 / 25 ms | 14 / 38 ms | 35 / 99 ms | 90 / 16 MB |
+
+In a whole model (`Qwen3Next`, `d_model` 2048, 3 Gated DeltaNet layers and 1 attention layer, dense MLPs, random weights) on M5 Max, unpatched / patched:
+
+| dtype, tokens | Prefill, 4.57.6 | Training step, 4.57.6 | Prefill, 5.27.1 | Training step, 5.27.1 |
+| :--- | ---: | ---: | ---: | ---: |
+| fp32, 256 | 23.2 / 17.1 ms | 76 / 52 ms | 17.5 / 17.0 ms | 60 / 52 ms |
+| fp32, 2048 | 132 / 113 ms | 624 / 399 ms | 116 / 106 ms | 545 / 389 ms |
+| bf16, 256 | 16.7 / 10.0 ms | 68 / 30 ms | 10.1 / 10.0 ms | 43 / 30 ms |
+| bf16, 2048 | 83 / 64 ms | 454 / 221 ms | 60 / 58 ms | 361 / 210 ms |
+
+`transformers` 5 has a triangular solve of its own, so its prefill is about as fast unpatched; the gain there is in training.
+
 ## Gated DeltaNet: tensor-op path vs recompute kernels (MLX)
 
 16 value heads, K = V = 128.

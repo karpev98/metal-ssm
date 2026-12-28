@@ -3946,6 +3946,75 @@ _gated_deltanet_fwd_op.register_autograd(
 )
 
 
+def _gated_deltanet_matmul(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    eff_scale: float,
+    l2norm: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dense Gated DeltaNet from matmuls and a triangular solve, in fp32.
+
+    Each chunk of 64 tokens solves ``(I + L) W = [beta * v, beta * decayed k]`` with
+    ``L_ij = beta_i <k_i, k_j> decay_ij`` (``i > j``), for all chunks at once; only the state
+    then goes from chunk to chunk.  Autograd differentiates the ops themselves.
+    """
+    f32 = torch.float32
+    batch, seq_len, h_k, k_dim = (int(d) for d in q.shape)
+    h_v, v_dim = int(v.shape[2]), int(v.shape[3])
+    groups = h_v // h_k
+    pad = -seq_len % 64
+
+    def chunked(t: torch.Tensor) -> torch.Tensor:
+        """(B, L, H, D) -> (B, H, chunks, 64, D)"""
+        t = F.pad(t.to(f32), (0, 0, 0, 0, 0, pad))
+        return t.reshape(batch, -1, 64, t.shape[2], t.shape[3]).permute(0, 3, 1, 2, 4)
+
+    def per_value_head(t: torch.Tensor) -> torch.Tensor:
+        return t.repeat_interleave(groups, dim=1) if groups > 1 else t
+
+    qc, kc, vc = chunked(q), chunked(k), chunked(v)
+    if l2norm:
+        qc = qc * torch.rsqrt(qc.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+        kc = kc * torch.rsqrt(kc.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+    qc = qc * eff_scale
+    bc = chunked(beta.unsqueeze(-1))
+    cum = chunked(g.unsqueeze(-1)).cumsum(dim=3)
+
+    upper = torch.ones((64, 64), dtype=torch.bool, device=q.device).triu(1)
+    decay = (cum - cum.transpose(-1, -2)).masked_fill(upper, float("-inf")).exp()
+    kt = kc.transpose(-1, -2)
+    system = per_value_head(kc @ kt) * decay * bc
+    intra = per_value_head(qc @ kt) * decay
+    qc, kc = per_value_head(qc), per_value_head(kc)
+    cum_exp = cum.exp()
+    solved = torch.linalg.solve_triangular(
+        system, torch.cat((vc * bc, kc * (bc * cum_exp)), dim=-1), upper=False, unitriangular=True
+    )
+    w_v, w_k = solved.split((v_dim, k_dim), dim=-1)
+
+    q_in = (qc * cum_exp).unbind(2)
+    k_out = (kc * (cum[..., -1:, :] - cum).exp()).transpose(-1, -2).unbind(2)
+    carry = cum_exp[..., -1:, :].unbind(2)
+    state = (
+        torch.zeros((batch, h_v, k_dim, v_dim), dtype=f32, device=q.device)
+        if initial_state is None
+        else initial_state.to(f32)
+    )
+    outs = []
+    for wv, wk, qi, ko, att, c in zip(
+        w_v.unbind(2), w_k.unbind(2), q_in, k_out, intra.unbind(2), carry, strict=True
+    ):
+        new = wv - wk @ state
+        outs.append(qi @ state + att @ new)
+        state = state * c + ko @ new
+    out = torch.cat(outs, dim=2)[:, :, :seq_len].transpose(1, 2)
+    return out.to(v.dtype, memory_format=torch.contiguous_format), state.to(v.dtype)
+
+
 def torch_gated_deltanet(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -3979,6 +4048,32 @@ def torch_gated_deltanet(
     orig_dtype = v.dtype
     batch, seq_len, _hk, k_dim = (int(d) for d in q.shape)
     eff_scale = (k_dim**-0.5) if scale is None else float(scale)
+
+    # Dense sequences are faster as matmuls.  The kernels take packed ones, and calls that
+    # set how training checkpoints the state.
+    if (
+        cu_seqlens is None
+        and checkpoint_policy is None
+        and not cfg.disable_fused_tiles
+        and batch > 0
+        and seq_len > 0
+    ):
+        record_dispatch(
+            op_name="gated_deltanet",
+            pass_kind="fwd",
+            framework="torch",
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="matmul",
+            cache_hit=True,
+        )
+        with torch.autograd.profiler.record_function("metal_ssm::gated_deltanet_matmul"):
+            y, final = _gated_deltanet_matmul(
+                q, k, v, g, beta, initial_state, eff_scale, use_qk_l2norm_in_kernel
+            )
+        if cfg.check_faults:
+            _check_torch_finite((y, final), "gated_deltanet")
+        return (y, final) if return_final_state else y
 
     if use_qk_l2norm_in_kernel:
         qf = q.to(torch.float32)
