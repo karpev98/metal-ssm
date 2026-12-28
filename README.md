@@ -136,6 +136,7 @@ Per-family notes, the remote-code details and the checks on the xLSTM-7B, Granit
 | `gated_deltanet_block_step` | Gated DeltaNet block decode: conv update, decay and beta activations, delta-rule step, gate and per-head RMSNorm in one call | — | yes | — |
 | `rwkv4` | RWKV-4 WKV (`transformers` `Rwkv` state format) | yes | single-token calls | — |
 | `rwkv7` | RWKV-7 generalized delta rule | yes | — | yes |
+| `rwkv7_block_step` | RWKV-7 time-mixing decode: decay, learning-rate and value-mix activations, key normalization, state update, per-head GroupNorm, output correction and gate in one call | — | yes | — |
 | `selective_scan`, `selective_scan_step` | Mamba-1 selective scan (S6), `d_state <= 16` | yes | `selective_scan_step` | — |
 | `rwkv6`, `rwkv5` | RWKV-6 / RWKV-5 linear attention with bonus (runs on the `rwkv7` kernels) | yes | — | yes |
 | `mlstm` | xLSTM mLSTM (matrix memory with exponential gating) | yes | single-token calls | — |

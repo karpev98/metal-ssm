@@ -14,6 +14,7 @@ from metal_ssm.exceptions import (
     UnsupportedConfigurationError,
 )
 from metal_ssm.reference.pure_ops import (
+    RWKV7_W_SCALE,
     ref_causal_conv1d,
     ref_causal_conv1d_update,
     ref_gated_deltanet,
@@ -28,6 +29,7 @@ from metal_ssm.reference.pure_ops import (
     ref_rmsnorm_gated,
     ref_rwkv4,
     ref_rwkv7,
+    ref_rwkv7_block_step,
     ref_selective_scan,
     ref_selective_scan_step,
     ref_slstm,
@@ -2618,6 +2620,175 @@ def rwkv7(
     )
 
 
+_RWKV7_BLOCK_STEP_MAX_V = 1024  # 2 * V floats of threadgroup memory for the head's y and v
+
+
+def rwkv7_block_step(
+    r: Any,
+    w: Any,
+    k: Any,
+    v: Any,
+    a: Any,
+    state: Any,
+    k_k: Any,
+    k_a: Any,
+    r_k: Any,
+    gate: Any | None = None,
+    *,
+    v_first: Any | None = None,
+    v_gate: Any | None = None,
+    w_scale: float = RWKV7_W_SCALE,
+    groupnorm: bool = True,
+    norm_weight: Any | None = None,
+    norm_bias: Any | None = None,
+    norm_eps: float = 1e-5,
+) -> tuple[Any, Any]:
+    """Fused ``T = 1`` RWKV-7 time-mixing decode step.
+
+    Everything between the projections and ``o_proj`` of an RWKV-7 attention block for one
+    token in one kernel: the decay and learning-rate sigmoids, the value mix with the first
+    layer's value, the key normalization and correction, the generalized delta-rule state
+    update with its readout, the per-head GroupNorm, the output correction and the gate::
+
+        w   = w_scale * sigmoid(w)             a = sigmoid(a)
+        v   = v + (v_first - v) * sigmoid(v_gate)
+        kk  = normalize(k * k_k)               k = k * (1 + (a - 1) * k_a)
+        S   = diag(exp(w)) S - (kk * a) (kk^T S) + k v^T
+        out = (GroupNorm(r^T S) + sum(r * k * r_k) * v) * gate
+
+    Args:
+        r, k: ``(B, H * K)`` receptance and key projections.
+        w, a: ``(B, H * K)`` decay and learning-rate LoRA outputs, before their sigmoids.
+        v: ``(B, H * V)`` value projection.
+        state: ``(B, H, K, V)``, ``K`` in {32, 64, 128}; fp32 is passed through as is.
+        k_k, k_a: ``(H * K,)``; r_k: ``(H, K)`` or ``(H * K,)``. These and the norm
+            parameters are in the dtype of ``r`` or fp32; fp32 ones are read unrounded.
+        gate: ``(B, H * V)`` or ``None``; multiplies the output.
+        v_first, v_gate: ``(B, H * V)``, both or neither: the first layer's value and the
+            value LoRA output before its sigmoid.
+        groupnorm: normalize every head's ``V`` outputs (``nn.GroupNorm`` with ``H`` groups);
+            ``norm_weight`` and ``norm_bias`` are ``(H * V,)`` and ``norm_eps`` is the eps
+            given to the GroupNorm (the RWKV-7 model uses ``head_dim * 1e-5``).
+
+    Returns:
+        ``(out, next_state)``: ``out`` is ``(B, H * V)`` in the dtype of ``r`` and the state
+        is fp32 ``(B, H, K, V)``.
+
+    Decode only: no gradients flow through this op.
+    """
+    op = "rwkv7_block_step"
+    fw = _detect_framework(r, name="r")
+    io_dt = r.dtype
+
+    if state is None or len(state.shape) != 4:
+        raise _block_step_layout_error("state", state, "(B, H, K, V)", op)
+    batch, heads, k_dim, v_dim = state.shape
+    if heads < 1 or k_dim < 1 or v_dim < 1:
+        raise _block_step_layout_error("state", state, "(B, H >= 1, K >= 1, V >= 1)", op)
+    key_dim, val_dim = heads * k_dim, heads * v_dim
+    for name, t in (("r", r), ("w", w), ("k", k), ("a", a)):
+        if t is None or tuple(t.shape) != (batch, key_dim):
+            raise _block_step_layout_error(name, t, f"({batch}, {key_dim})", op)
+    if v is None or tuple(v.shape) != (batch, val_dim):
+        raise _block_step_layout_error("v", v, f"({batch}, {val_dim})", op)
+    if (v_first is None) != (v_gate is None):
+        raise InvalidInputLayoutError(
+            f"{op}: v_first and v_gate must be given together.",
+            name="v_first" if v_first is None else "v_gate",
+        )
+    for name, t in (("gate", gate), ("v_first", v_first), ("v_gate", v_gate)):
+        if t is not None and tuple(t.shape) != (batch, val_dim):
+            raise _block_step_layout_error(name, t, f"({batch}, {val_dim})", op)
+    for name, t in (("k_k", k_k), ("k_a", k_a)):
+        if t is None or tuple(t.shape) != (key_dim,):
+            raise _block_step_layout_error(name, t, f"({key_dim},)", op)
+    if r_k is None or tuple(r_k.shape) not in ((heads, k_dim), (key_dim,)):
+        raise _block_step_layout_error("r_k", r_k, f"({heads}, {k_dim}) or ({key_dim},)", op)
+    for name, t in (("norm_weight", norm_weight), ("norm_bias", norm_bias)):
+        if t is not None and tuple(t.shape) != (val_dim,):
+            raise _block_step_layout_error(name, t, f"({val_dim},)", op)
+
+    # Dtype equality also rejects tensors from the other framework. The slow validator runs
+    # only to produce the error.
+    if (
+        w.dtype != io_dt
+        or k.dtype != io_dt
+        or v.dtype != io_dt
+        or a.dtype != io_dt
+        or (gate is not None and gate.dtype != io_dt)
+        or (v_first is not None and v_first.dtype != io_dt)
+        or (v_gate is not None and v_gate.dtype != io_dt)
+    ):
+        for name, t in (
+            ("w", w),
+            ("k", k),
+            ("v", v),
+            ("a", a),
+            ("gate", gate),
+            ("v_first", v_first),
+            ("v_gate", v_gate),
+        ):
+            if t is not None:
+                _validate_io_tensor(t, name=name, framework=fw, op_name=op, expected_dtype=io_dt)
+    for name, t in (
+        ("state", state),
+        ("k_k", k_k),
+        ("k_a", k_a),
+        ("r_k", r_k),
+        ("norm_weight", norm_weight),
+        ("norm_bias", norm_bias),
+    ):
+        if t is not None and t.dtype != io_dt:
+            _validate_io_tensor(
+                t,
+                name=name,
+                framework=fw,
+                op_name=op,
+                expected_dtype=io_dt,
+                allow_fp32_param=True,
+            )
+
+    cfg = get_config()
+    kwargs: dict[str, Any] = {
+        "v_first": v_first,
+        "v_gate": v_gate,
+        "w_scale": w_scale,
+        "groupnorm": groupnorm,
+        "norm_weight": norm_weight,
+        "norm_bias": norm_bias,
+        "norm_eps": norm_eps,
+    }
+    if (
+        k_dim not in _RWKV7_HEAD_DIMS
+        or v_dim > _RWKV7_BLOCK_STEP_MAX_V
+        or (cfg.disabled_ops and is_op_disabled(op, cfg))
+    ):
+        _validate_io_tensor(r, name="r", framework=fw, op_name=op)
+        requested_tier, effective_tier = resolve_tier(fw, cfg)
+        record_dispatch(
+            op_name=op,
+            pass_kind="block_step",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        res = ref_rwkv7_block_step(r, w, k, v, a, state, k_k, k_a, r_k, gate, **kwargs)
+        if cfg.check_faults:
+            _check_ref_faults(res, framework=fw, op_name=op)
+        return res
+
+    key = f"rwkv7_{fw}"
+    backend = _block_step_backends.get(key)
+    if backend is None:
+        mod = importlib.import_module(f"metal_ssm.{fw}_backend")
+        backend = getattr(mod, f"{fw}_rwkv7_block_step")
+        _block_step_backends[key] = backend
+    out, next_state = backend(r, w, k, v, a, state, k_k, k_a, r_k, gate, cfg=cfg, **kwargs)
+    return out, next_state
+
+
 # Mamba-1 selective scan: the Metal kernels hold the state in registers and stage
 # B / C per chunk in threadgroup memory, which bounds d_state.
 _SELECTIVE_SCAN_MAX_D_STATE = 16
@@ -3469,6 +3640,7 @@ __all__ = [
     "rwkv5",
     "rwkv6",
     "rwkv7",
+    "rwkv7_block_step",
     "selective_scan",
     "selective_scan_step",
     "slstm",

@@ -5334,6 +5334,188 @@ def torch_rwkv7(
     return (y, final_state) if return_final_state else y
 
 
+# Simdgroups per (batch, head) threadgroup of the fused block step: simdgroup s owns the
+# state columns s, s + nsg, ...
+_RWKV7_BLOCK_STEP_MAX_SG = 16
+
+
+def torch_rwkv7_block_step(
+    r: torch.Tensor,
+    w: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    state: torch.Tensor,
+    k_k: torch.Tensor,
+    k_a: torch.Tensor,
+    r_k: torch.Tensor,
+    gate: torch.Tensor | None = None,
+    *,
+    v_first: torch.Tensor | None = None,
+    v_gate: torch.Tensor | None = None,
+    w_scale: float = -0.6065306597126334,
+    groupnorm: bool = True,
+    norm_weight: torch.Tensor | None = None,
+    norm_bias: torch.Tensor | None = None,
+    norm_eps: float = 1e-5,
+    cfg: RuntimeConfig | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dispatch the fused RWKV-7 time-mixing decode step on PyTorch MPS.
+
+    One kernel replaces the decay / learning-rate / value-mix activations, the key
+    normalization, ``rwkv7`` with ``T = 1``, the per-head GroupNorm, the output correction
+    and the gate.
+    """
+    for name, t in (
+        ("r", r),
+        ("w", w),
+        ("k", k),
+        ("v", v),
+        ("a", a),
+        ("state", state),
+        ("k_k", k_k),
+        ("k_a", k_a),
+        ("r_k", r_k),
+        ("gate", gate),
+        ("v_first", v_first),
+        ("v_gate", v_gate),
+        ("norm_weight", norm_weight),
+        ("norm_bias", norm_bias),
+    ):
+        if t is not None and t.device.type != "mps":
+            _ensure_mps_tensor(t, name)
+
+    if cfg is None:
+        cfg = get_config()
+    orig_dtype = r.dtype
+    device = r.device
+    io_dtype = _torch_dtype_to_io_name(orig_dtype, "rwkv7_block_step")
+    requested_tier, effective_tier = resolve_tier("torch", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+
+    batch, heads, k_dim, v_dim = (int(d) for d in state.shape)
+    val_dim = heads * v_dim
+
+    lib, cache_hit = _get_torch_shader(
+        "rwkv7",
+        "block_step",
+        "rwkv7.metal",
+        "rwkv7_block_decode_step",
+        effective_tier=effective_tier,
+        io_dtype=io_dtype,
+        head_dim=k_dim,
+    )
+    if cfg.profile_dispatch:
+        record_dispatch(
+            op_name="rwkv7_block_step",
+            pass_kind="block_step",
+            framework="torch",
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="metal",
+            cache_hit=cache_hit,
+        )
+
+    f32 = torch.float32
+    if batch == 0:
+        return (
+            torch.empty((0, val_dim), dtype=orig_dtype, device=device),
+            torch.empty(state.shape, dtype=f32, device=device),
+        )
+
+    has_vmix = v_first is not None and v_gate is not None
+    use_norm_w = groupnorm and norm_weight is not None
+    use_norm_b = groupnorm and norm_bias is not None
+    # Parameters kept in fp32 under half-precision IO are read as fp32 by the kernel.
+    f32_mask = 0
+    if orig_dtype != f32:
+        for bit, t in enumerate((k_k, k_a, r_k, norm_weight, norm_bias)):
+            if t is not None and t.dtype == f32:
+                f32_mask |= 1 << bit
+    params_key = (
+        "rwkv7",
+        device,
+        batch,
+        heads,
+        v_dim,
+        w_scale,
+        has_vmix,
+        groupnorm,
+        use_norm_w,
+        use_norm_b,
+        norm_eps,
+        gate is not None,
+        f32_mask,
+    )
+    params = _TORCH_BLOCK_STEP_PARAMS.get(params_key)
+    if params is None:
+        params = _make_params_tensor(
+            [
+                batch,
+                heads,
+                v_dim,
+                _f32_to_u32_bits(w_scale),
+                1 if has_vmix else 0,
+                1 if groupnorm else 0,
+                1 if use_norm_w else 0,
+                1 if use_norm_b else 0,
+                _f32_to_u32_bits(norm_eps),
+                1 if gate is not None else 0,
+                f32_mask,
+            ],
+            device=device,
+        )
+        if len(_TORCH_BLOCK_STEP_PARAMS) >= 64:
+            _TORCH_BLOCK_STEP_PARAMS.clear()
+        _TORCH_BLOCK_STEP_PARAMS[params_key] = params
+
+    with torch.no_grad():
+        dummy: torch.Tensor | None = None
+
+        def _io(t: torch.Tensor | None) -> torch.Tensor:
+            nonlocal dummy
+            if t is None:
+                if dummy is None:
+                    dummy = _alloc_kernel_io(
+                        (1,), orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16, device=device
+                    )
+                return dummy
+            if t.dtype != orig_dtype:
+                return t.contiguous()
+            return _to_kernel_io(t, bitcast_bf16=bitcast_bf16, force_contiguous=True)
+
+        out_k = _alloc_kernel_io(
+            (batch, val_dim), orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16, device=device
+        )
+        next_state = torch.empty((batch, heads, k_dim, v_dim), dtype=f32, device=device)
+        nsg = max(1, min(_RWKV7_BLOCK_STEP_MAX_SG, v_dim))
+        lib.rwkv7_block_decode_step(
+            _io(r),
+            _io(w),
+            _io(k),
+            _io(v),
+            _io(a),
+            _io(gate),
+            _io(v_first if has_vmix else None),
+            _io(v_gate if has_vmix else None),
+            (state if state.dtype == f32 else state.to(f32)).contiguous(),
+            _io(k_k),
+            _io(k_a),
+            _io(r_k),
+            _io(norm_weight if use_norm_w else None),
+            _io(norm_bias if use_norm_b else None),
+            params,
+            out_k,
+            next_state,
+            threads=(32 * nsg, heads, batch),
+            group_size=(32 * nsg, 1, 1),
+        )
+        out = _from_kernel_io(out_k, orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16)
+    if cfg.check_faults:
+        _check_torch_finite((out, next_state), "rwkv7_block_step")
+    return out, next_state
+
+
 # -----------------------------------------------------------------------------
 # Mamba-1 selective scan (selective_scan.metal)
 # -----------------------------------------------------------------------------
@@ -6966,6 +7148,7 @@ __all__ = [
     "torch_rmsnorm_gated",
     "torch_rwkv4",
     "torch_rwkv7",
+    "torch_rwkv7_block_step",
     "torch_selective_scan",
     "torch_selective_scan_step",
     "torch_slstm",

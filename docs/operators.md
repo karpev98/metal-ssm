@@ -71,6 +71,28 @@ y_t = scale * r_t^T S_t
 y, final_state = ops.rwkv7(r, w, k, v, a, b, scale=K**-0.5, return_final_state=True)
 ```
 
+`rwkv7_block_step` is the fused decode path for an RWKV-7 time-mixing block: it takes the outputs of the projections and LoRAs for one token and does everything up to `o_proj` in one kernel:
+
+```text
+w   = w_scale * sigmoid(w)                 a = sigmoid(a)
+v   = v + (v_first - v) * sigmoid(v_gate)  (layers after the first)
+kk  = normalize(k * k_k)                   k = k * (1 + (a - 1) * k_a)
+S   = diag(exp(w)) S - (kk * a) (kk^T S) + k v^T
+out = (GroupNorm(r^T S) + sum(r * k * r_k) * v) * gate
+```
+
+`r, w, k, a` are `(B, H * K)` and `v, gate, v_first, v_gate` are `(B, H * V)`; `w` and `a` are the LoRA outputs before their sigmoids, the state is fp32 `(B, H, K, V)`, and `k_k`, `k_a`, `r_k` and the GroupNorm weight and bias are the module's parameters (in the IO dtype or fp32). It replaces single-token `rwkv7`, `nn.GroupNorm` and the framework ops around them, keeps intermediate values in fp32, and returns a new state. The token shift, its six mixes and the projections stay in the framework. K in {32, 64, 128}, V up to 1024 (other shapes run the reference), decode only (no gradients).
+
+```python
+out, state = ops.rwkv7_block_step(
+    r_proj(xr), w_lora(xw), k_proj(xk), v_proj(xv), a_lora(xa), state,
+    k_k, k_a, r_k, g_lora(xg),
+    v_first=v_first, v_gate=v_lora(xv),  # omit both in the first layer
+    norm_weight=g_norm.weight, norm_bias=g_norm.bias, norm_eps=g_norm.eps,
+)
+h = h + o_proj(out)
+```
+
 ## `selective_scan` / `selective_scan_step`
 
 Mamba-1 selective scan with a per-channel fp32 state of `N` entries:

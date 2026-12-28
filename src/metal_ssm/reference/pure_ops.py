@@ -2702,6 +2702,120 @@ def ref_rwkv7(
     return y_cat, fin_cat
 
 
+# ``w = RWKV7_W_SCALE * sigmoid(w_lora(x))``: the log decay stays in ``(-exp(-0.5), 0)``.
+RWKV7_W_SCALE = -0.6065306597126334
+
+
+def ref_rwkv7_block_step(
+    r: Any,
+    w: Any,
+    k: Any,
+    v: Any,
+    a: Any,
+    state: Any,
+    k_k: Any,
+    k_a: Any,
+    r_k: Any,
+    gate: Any | None = None,
+    *,
+    v_first: Any | None = None,
+    v_gate: Any | None = None,
+    w_scale: float = RWKV7_W_SCALE,
+    groupnorm: bool = True,
+    norm_weight: Any | None = None,
+    norm_bias: Any | None = None,
+    norm_eps: float = 1e-5,
+) -> tuple[Any, Any]:
+    """Reference RWKV-7 time-mixing decode step between the projections and ``o_proj``.
+
+    ``r, w, k, a`` are ``(B, H * K)`` and ``v, gate, v_first, v_gate`` ``(B, H * V)``; ``w``
+    and ``a`` are the LoRA outputs before their sigmoids. Returns ``(out, next_state)`` with
+    ``out`` of shape ``(B, H * V)`` and the fp32 state ``(B, H, K, V)``. Intermediates stay
+    in fp32, as they do in the fused kernel.
+    """
+    fw = _detect_framework(r)
+    batch = int(r.shape[0])
+    heads, k_dim, v_dim = (int(d) for d in state.shape[1:])
+
+    if fw == "torch":
+        import torch
+
+        def f32(t: Any) -> Any:
+            return t.to(torch.float32)
+
+        def sigmoid(t: Any) -> Any:
+            return torch.sigmoid(t)
+
+        def rsum(t: Any) -> Any:
+            return t.sum(dim=-1, keepdim=True)
+
+        def sqrt(t: Any) -> Any:
+            return torch.sqrt(t)
+
+        def floor(t: Any, lo: float) -> Any:
+            return t.clamp(min=lo)
+
+    else:
+        import mlx.core as mx
+
+        def f32(t: Any) -> Any:
+            return t.astype(mx.float32)
+
+        def sigmoid(t: Any) -> Any:
+            return mx.sigmoid(t)
+
+        def rsum(t: Any) -> Any:
+            return t.sum(axis=-1, keepdims=True)
+
+        def sqrt(t: Any) -> Any:
+            return mx.sqrt(t)
+
+        def floor(t: Any, lo: float) -> Any:
+            return mx.maximum(t, lo)
+
+    def heads_k(t: Any) -> Any:
+        return f32(t).reshape(batch, heads, k_dim)
+
+    def heads_v(t: Any) -> Any:
+        return f32(t).reshape(batch, heads, v_dim)
+
+    r32, k32 = heads_k(r), heads_k(k)
+    w32 = w_scale * sigmoid(heads_k(w))
+    a32 = sigmoid(heads_k(a))
+    v32 = heads_v(v)
+    if v_first is not None and v_gate is not None:
+        v32 = v32 + (heads_v(v_first) - v32) * sigmoid(heads_v(v_gate))
+    kk = k32 * f32(k_k).reshape(1, heads, k_dim)
+    kk = kk / floor(sqrt(rsum(kk * kk)), 1e-12)
+    k32 = k32 * (1.0 + (a32 - 1.0) * f32(k_a).reshape(1, heads, k_dim))
+
+    y, next_state = _rwkv7_dense(
+        fw,
+        r32[:, None],
+        w32[:, None],
+        k32[:, None],
+        v32[:, None],
+        -kk[:, None],
+        (kk * a32)[:, None],
+        f32(state),
+        1.0,
+    )
+    y = y[:, 0]
+    if groupnorm:
+        mean = rsum(y) / v_dim
+        dev = y - mean
+        y = dev / sqrt(rsum(dev * dev) / v_dim + norm_eps)
+        if norm_weight is not None:
+            y = y * f32(norm_weight).reshape(1, heads, v_dim)
+        if norm_bias is not None:
+            y = y + f32(norm_bias).reshape(1, heads, v_dim)
+    out = y + rsum(r32 * k32 * f32(r_k).reshape(1, heads, k_dim)) * v32
+    if gate is not None:
+        out = out * heads_v(gate)
+    out = out.reshape(batch, heads * v_dim)
+    return (out.to(r.dtype) if fw == "torch" else out.astype(r.dtype)), next_state
+
+
 def _selective_scan_prep(
     fw: Literal["torch", "mlx"],
     x: Any,

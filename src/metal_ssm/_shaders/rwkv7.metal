@@ -36,6 +36,9 @@
 //   blocks (CB > 1) they are atomically added into a zeroed buffer.  `dv` is
 //   (B*T, H, V) fp32.
 //
+// Block decode step (rwkv7_block_decode_step): one dispatch for a time-mixing block's
+//   single-token step between its projections and o_proj (section 3).
+//
 // Checkpoint slots: dense  slot = z * ceil(T/L) + m
 //                   varlen slot = cu[z] / L + z + m   (fits in T/L + N + 1)
 // =============================================================================
@@ -524,6 +527,207 @@ inline void rwkv7_bwd_impl(
 }
 
 // -----------------------------------------------------------------------------
+// 3. Fused Block Decode Step (rwkv7_block_decode_step_impl, T = 1)
+//   One dispatch for everything between the projections and o_proj of an RWKV-7
+//   time-mixing block for one token, per (batch, head):
+//     w   = w_scale * sigmoid(w_in)                  log decay
+//     a   = sigmoid(a_in)                            in-context learning rate
+//     v   = v + (v_first - v) * sigmoid(v_gate)      (has_vmix)
+//     kk  = normalize(k * k_k)                       (L2 over K, eps 1e-12)
+//     k   = k * (1 + (a - 1) * k_a)
+//     S_t = diag(exp(w)) S_{t-1} - (kk * a) (kk^T S_{t-1}) + k v^T
+//     y   = r^T S_t
+//     y   = GroupNorm(y) over the head's V values     (has_norm; weight / bias optional)
+//     out = (y + (sum_j r_j k_j r_k_j) * v) * g      (g: has_gate)
+//   r, w_in, k, a_in: (B, H * K); v, v_first, v_gate, g, out: (B, H * V);
+//   k_k, k_a, r_k: (H * K); norm_weight, norm_bias: (H * V); state: fp32 (B, H, K, V).
+//   Launch: one threadgroup of nsg simdgroups per (batch, head), grid (32 * nsg, H, B).
+//   Simdgroup 0 prepares the head's K-vectors in threadgroup memory; then simdgroup s
+//   owns the state columns s, s + nsg, ... (lane l holds rows l, l + 32, ...), so both
+//   reductions over K are simd_sums; y and v pass through threadgroup memory for the
+//   norm, which every simdgroup reduces for itself.
+//   The five parameter vectors are read in the IO dtype or, per vector, as fp32 (a model
+//   that keeps its parameters in fp32 under half-precision IO passes them unrounded).
+//   params: [0] B, [1] H, [2] V, [3] w_scale bits, [4] has_vmix, [5] has_norm,
+//           [6] has_norm_weight, [7] has_norm_bias, [8] norm_eps bits, [9] has_gate,
+//           [10] fp32 parameter mask: bit 0 k_k, 1 k_a, 2 r_k, 3 norm_weight, 4 norm_bias
+// -----------------------------------------------------------------------------
+
+constant constexpr uint RWKV7_BLK_MAX_V = 1024u;
+// Threadgroup K-vectors: r, exp(w), k, kk, kk * a, then the output-correction scalar.
+constant constexpr uint RWKV7_BLK_VEC = 5u * RWKV7_K + 1u;
+
+template <typename ParPtr>
+inline float rwkv7_blk_param(ParPtr p, uint idx, bool is_f32)
+{
+    return is_f32 ? MA_CONST_PTR(float, p)[idx] : io_to_float(p[idx]);
+}
+
+template <
+    typename InPtr,
+    typename GPtr,
+    typename VfPtr,
+    typename VgPtr,
+    typename StPtr,
+    typename ParPtr,
+    typename NwPtr,
+    typename NbPtr,
+    typename ParamsPtr>
+inline void rwkv7_block_decode_step_impl(
+    InPtr r,
+    InPtr w_in,
+    InPtr k,
+    InPtr v,
+    InPtr a_in,
+    GPtr g,
+    VfPtr v_first,
+    VgPtr v_gate,
+    StPtr state_in,
+    ParPtr k_k,
+    ParPtr k_a,
+    ParPtr r_k,
+    NwPtr norm_weight,
+    NbPtr norm_bias,
+    ParamsPtr params,
+    device IOStorageT* out,
+    device float* next_state,
+    uint3 tgid,
+    uint lane,
+    uint sg,
+    uint nsg,
+    threadgroup float* s_vec,
+    threadgroup float* s_y,
+    threadgroup float* s_v)
+{
+    const uint batch = params[0];
+    const uint H = params[1];
+    const uint V = params[2];
+    const float w_scale = as_type<float>(params[3]);
+    const bool has_vmix = params[4] != 0u;
+    const bool has_norm = params[5] != 0u;
+    const bool has_norm_weight = params[6] != 0u;
+    const bool has_norm_bias = params[7] != 0u;
+    const float norm_eps = as_type<float>(params[8]);
+    const bool has_gate = params[9] != 0u;
+    const uint f32_mask = params[10];
+    const bool kk_f32 = (f32_mask & 1u) != 0u;
+    const bool ka_f32 = (f32_mask & 2u) != 0u;
+    const bool rk_f32 = (f32_mask & 4u) != 0u;
+    const bool nw_f32 = (f32_mask & 8u) != 0u;
+    const bool nb_f32 = (f32_mask & 16u) != 0u;
+
+    const uint h = tgid.y;
+    const uint b = tgid.z;
+    if (b >= batch || h >= H) {
+        return;
+    }
+    const ulong bh = ulong(b) * H + h;
+    const ulong k_base = bh * RWKV7_K;
+    const ulong v_base = bh * V;
+    const uint pk_base = h * RWKV7_K;
+    const uint pv_base = h * V;
+
+    if (sg == 0u) {
+        float kk_sq = 0.0f;
+        float corr = 0.0f;
+        for (uint m = lane; m < RWKV7_K; m += 32u) {
+            const float r_m = io_to_float(r[k_base + m]);
+            const float k_m = io_to_float(k[k_base + m]);
+            const float a_m = sigmoid_f32(io_to_float(a_in[k_base + m]));
+            const float kk_m = k_m * rwkv7_blk_param(k_k, pk_base + m, kk_f32);
+            const float k2_m =
+                k_m * fma(a_m - 1.0f, rwkv7_blk_param(k_a, pk_base + m, ka_f32), 1.0f);
+            s_vec[m] = r_m;
+            s_vec[RWKV7_K + m] = safe_exp(w_scale * sigmoid_f32(io_to_float(w_in[k_base + m])));
+            s_vec[2u * RWKV7_K + m] = k2_m;
+            s_vec[3u * RWKV7_K + m] = kk_m;
+            s_vec[4u * RWKV7_K + m] = a_m;
+            kk_sq = fma(kk_m, kk_m, kk_sq);
+            corr = fma(r_m * k2_m, rwkv7_blk_param(r_k, pk_base + m, rk_f32), corr);
+        }
+        const float kk_sc = 1.0f / metal::max(metal::sqrt(simd_sum(kk_sq)), 1.0e-12f);
+        corr = simd_sum(corr);
+        for (uint m = lane; m < RWKV7_K; m += 32u) {
+            const float kk_m = s_vec[3u * RWKV7_K + m] * kk_sc;
+            s_vec[3u * RWKV7_K + m] = kk_m;
+            s_vec[4u * RWKV7_K + m] *= kk_m;
+        }
+        if (lane == 0u) {
+            s_vec[5u * RWKV7_K] = corr;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong st_base = bh * RWKV7_K * V;
+    for (uint c = sg; c < V; c += nsg) {
+        float vv = 0.0f;
+        if (lane == 0u) {
+            vv = io_to_float(v[v_base + c]);
+            if (has_vmix) {
+                const float vf = io_to_float(v_first[v_base + c]);
+                vv = fma(vf - vv, sigmoid_f32(io_to_float(v_gate[v_base + c])), vv);
+            }
+            s_v[c] = vv;
+        }
+        vv = simd_broadcast_first(vv);
+
+        float s[RWKV7_R];
+        float sa = 0.0f;
+        for (uint e = 0u; e < RWKV7_R; ++e) {
+            const uint m = e * 32u + lane;
+            s[e] = state_in[st_base + ulong(m) * V + c];
+            sa = fma(s_vec[3u * RWKV7_K + m], s[e], sa);
+        }
+        sa = -simd_sum(sa);
+        float yv = 0.0f;
+        for (uint e = 0u; e < RWKV7_R; ++e) {
+            const uint m = e * 32u + lane;
+            const float s_new = fma(
+                s[e], s_vec[RWKV7_K + m],
+                fma(s_vec[4u * RWKV7_K + m], sa, s_vec[2u * RWKV7_K + m] * vv));
+            next_state[st_base + ulong(m) * V + c] = s_new;
+            yv = fma(s_vec[m], s_new, yv);
+        }
+        yv = simd_sum(yv);
+        if (lane == 0u) {
+            s_y[c] = yv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float mean = 0.0f;
+    float rstd = 1.0f;
+    if (has_norm) {
+        float acc = 0.0f;
+        for (uint c = lane; c < V; c += 32u) {
+            acc += s_y[c];
+        }
+        mean = simd_sum(acc) / float(V);
+        acc = 0.0f;
+        for (uint c = lane; c < V; c += 32u) {
+            const float d = s_y[c] - mean;
+            acc = fma(d, d, acc);
+        }
+        rstd = metal::rsqrt(simd_sum(acc) / float(V) + norm_eps);
+    }
+    const float corr = s_vec[5u * RWKV7_K];
+    for (uint c = sg * 32u + lane; c < V; c += nsg * 32u) {
+        float o = (s_y[c] - mean) * rstd;
+        if (has_norm_weight) {
+            o *= rwkv7_blk_param(norm_weight, pv_base + c, nw_f32);
+        }
+        if (has_norm_bias) {
+            o += rwkv7_blk_param(norm_bias, pv_base + c, nb_f32);
+        }
+        o = fma(corr, s_v[c], o);
+        if (has_gate) {
+            o *= io_to_float(g[v_base + c]);
+        }
+        out[v_base + c] = float_to_io(o);
+    }
+}
+
+// -----------------------------------------------------------------------------
 // PyTorch MPS Kernel Entry Wrappers (METAL_SSM_TORCH_KERNEL == 1)
 // -----------------------------------------------------------------------------
 
@@ -582,6 +786,37 @@ kernel void rwkv7_bwd(
     rwkv7_bwd_impl(
         r, w, k, v, a, b, dy, dfinal, cu_seqlens, ckpt, params,
         dparts, dv, dinit, scratch, tgid, lane, sg, nsg, red);
+}
+
+kernel void rwkv7_block_decode_step(
+    const device IOStorageT* r [[buffer(0)]],
+    const device IOStorageT* w_in [[buffer(1)]],
+    const device IOStorageT* k [[buffer(2)]],
+    const device IOStorageT* v [[buffer(3)]],
+    const device IOStorageT* a_in [[buffer(4)]],
+    const device IOStorageT* g [[buffer(5)]],
+    const device IOStorageT* v_first [[buffer(6)]],
+    const device IOStorageT* v_gate [[buffer(7)]],
+    const device float* state_in [[buffer(8)]],
+    const device IOStorageT* k_k [[buffer(9)]],
+    const device IOStorageT* k_a [[buffer(10)]],
+    const device IOStorageT* r_k [[buffer(11)]],
+    const device IOStorageT* norm_weight [[buffer(12)]],
+    const device IOStorageT* norm_bias [[buffer(13)]],
+    const device uint* params [[buffer(14)]],
+    device IOStorageT* out [[buffer(15)]],
+    device float* next_state [[buffer(16)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float s_vec[RWKV7_BLK_VEC];
+    threadgroup float s_y[RWKV7_BLK_MAX_V];
+    threadgroup float s_v[RWKV7_BLK_MAX_V];
+    rwkv7_block_decode_step_impl(
+        r, w_in, k, v, a_in, g, v_first, v_gate, state_in, k_k, k_a, r_k, norm_weight,
+        norm_bias, params, out, next_state, tgid, lane, sg, nsg, s_vec, s_y, s_v);
 }
 
 #endif  // METAL_SSM_TORCH_KERNEL

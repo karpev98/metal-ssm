@@ -48,6 +48,7 @@ VALID_DISABLE_OPS: frozenset[str] = frozenset(
         "mlstm",
         "rwkv4",
         "rwkv7",
+        "rwkv7_block_step",
         "selective_scan",
         "selective_scan_step",
         "slstm",
@@ -62,6 +63,7 @@ _STEP_OP_PARENTS: dict[str, str] = {
     "gated_deltanet_step": "gated_deltanet",
     "gated_deltanet_quant_step": "gated_deltanet",
     "gated_deltanet_block_step": "gated_deltanet",
+    "rwkv7_block_step": "rwkv7",
     "selective_scan_step": "selective_scan",
 }
 

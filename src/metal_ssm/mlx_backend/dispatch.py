@@ -5923,6 +5923,36 @@ rwkv7_fwd_impl(
     _ma_s_r, _ma_s_w, _ma_s_k, _ma_s_a, _ma_s_b, _ma_s_v);
 """
 
+_MLX_RWKV7_BLOCK_STEP_BODY = """
+threadgroup float _ma_s_vec[RWKV7_BLK_VEC];
+threadgroup float _ma_s_y[RWKV7_BLK_MAX_V];
+threadgroup float _ma_s_v[RWKV7_BLK_MAX_V];
+rwkv7_block_decode_step_impl(
+    MA_IO_CONST_PTR(r), MA_IO_CONST_PTR(w_in), MA_IO_CONST_PTR(k), MA_IO_CONST_PTR(v),
+    MA_IO_CONST_PTR(a_in), MA_IO_CONST_PTR(g), MA_IO_CONST_PTR(v_first),
+    MA_IO_CONST_PTR(v_gate), MA_CONST_PTR(float, state_in), MA_IO_CONST_PTR(k_k),
+    MA_IO_CONST_PTR(k_a), MA_IO_CONST_PTR(r_k), MA_IO_CONST_PTR(norm_weight),
+    MA_IO_CONST_PTR(norm_bias), MA_CONST_PTR(uint, params),
+    MA_IO_PTR(out), (device float*)(next_state),
+    threadgroup_position_in_grid, thread_index_in_simdgroup,
+    simdgroup_index_in_threadgroup, threads_per_threadgroup.x / 32u,
+    _ma_s_vec, _ma_s_y, _ma_s_v);
+"""
+
+_MLX_RWKV7_BLOCK_STEP_INPUTS = [
+    "r", "w_in", "k", "v", "a_in", "g", "v_first", "v_gate", "state_in",
+    "k_k", "k_a", "r_k", "norm_weight", "norm_bias", "params",
+]  # fmt: skip
+
+# Simdgroups per (batch, head) threadgroup of the fused block step: simdgroup s owns the
+# state columns s, s + nsg, ...
+_RWKV7_BLOCK_STEP_MAX_SG = 16
+
+
+def _rwkv7_block_step_sgs(v_dim: int) -> int:
+    return max(1, min(_RWKV7_BLOCK_STEP_MAX_SG, v_dim))
+
+
 _MLX_RWKV7_BWD_BODY = """
 threadgroup float _ma_red[RWKV7_RED_SIZE];
 rwkv7_bwd_impl(
@@ -5955,7 +5985,7 @@ def _rwkv7_bwd_sgs(v_dim: int, tier: str) -> int:
 
 
 def _get_mlx_rwkv7_kernel(
-    pass_kind: Literal["fwd", "bwd"],
+    pass_kind: Literal["fwd", "bwd", "block_step"],
     effective_tier: str,
     io_dtype: IODtypeName,
     k_dim: int,
@@ -5972,6 +6002,10 @@ def _get_mlx_rwkv7_kernel(
         inputs = ["r", "w", "k", "v", "a", "b", "init_state", "cu_seqlens", "params"]
         outputs = ["y", "y_f32", "final_state", "ckpt"]
         body = _MLX_RWKV7_FWD_BODY
+    elif pass_kind == "block_step":
+        inputs = _MLX_RWKV7_BLOCK_STEP_INPUTS
+        outputs = ["out", "next_state"]
+        body = _MLX_RWKV7_BLOCK_STEP_BODY
     else:
         inputs = ["r", "w", "k", "v", "a", "b", "dy", "dfinal", "cu_seqlens", "ckpt", "params"]
         outputs = ["dparts", "dv", "dinit", "scratch"]
@@ -5991,7 +6025,7 @@ def _get_mlx_rwkv7_kernel(
     return get_or_compile_shader(
         key,
         shader_file="rwkv7.metal",
-        entry_name=f"rwkv7_{pass_kind}",
+        entry_name="rwkv7_block_decode_step" if pass_kind == "block_step" else f"rwkv7_{pass_kind}",
         compiler_fn=_compile,
         mlx_body=body,
     )
@@ -6658,6 +6692,146 @@ def mlx_rwkv7(
     if cfg.check_faults:
         _check_mlx_finite((y, final_state), "rwkv7")
     return (y, final_state) if return_final_state else y
+
+
+def mlx_rwkv7_block_step(
+    r: Any,
+    w: Any,
+    k: Any,
+    v: Any,
+    a: Any,
+    state: Any,
+    k_k: Any,
+    k_a: Any,
+    r_k: Any,
+    gate: Any | None = None,
+    *,
+    v_first: Any | None = None,
+    v_gate: Any | None = None,
+    w_scale: float = -0.6065306597126334,
+    groupnorm: bool = True,
+    norm_weight: Any | None = None,
+    norm_bias: Any | None = None,
+    norm_eps: float = 1e-5,
+    cfg: RuntimeConfig | None = None,
+) -> tuple[Any, Any]:
+    """Dispatch the fused RWKV-7 time-mixing decode step on MLX.
+
+    One kernel replaces the decay / learning-rate / value-mix activations, the key
+    normalization, ``rwkv7`` with ``T = 1``, the per-head GroupNorm, the output correction
+    and the gate.
+    """
+    if cfg is None:
+        cfg = get_config()
+    orig_dtype = r.dtype
+    io_dtype = _mlx_dtype_to_io_name(orig_dtype, "rwkv7_block_step")
+    requested_tier, effective_tier = resolve_tier("mlx", cfg)
+    bitcast_bf16 = _needs_bf16_bitcast(io_dtype, effective_tier)
+    kernel_dtype = mx.uint16 if bitcast_bf16 else orig_dtype
+
+    batch, heads, k_dim, v_dim = (int(d) for d in state.shape)
+    val_dim = heads * v_dim
+
+    kernel, cache_hit = _get_mlx_rwkv7_kernel("block_step", effective_tier, io_dtype, k_dim)
+    if cfg.profile_dispatch:
+        record_dispatch(
+            op_name="rwkv7_block_step",
+            pass_kind="block_step",
+            framework="mlx",
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="metal",
+            cache_hit=cache_hit,
+        )
+
+    f32 = mx.float32
+    if batch == 0:
+        return mx.zeros((0, val_dim), dtype=orig_dtype), mx.zeros(state.shape, dtype=f32)
+
+    has_vmix = v_first is not None and v_gate is not None
+    use_norm_w = groupnorm and norm_weight is not None
+    use_norm_b = groupnorm and norm_bias is not None
+    # Parameters kept in fp32 under half-precision IO are read as fp32 by the kernel.
+    f32_mask = 0
+    if orig_dtype != f32:
+        for bit, t in enumerate((k_k, k_a, r_k, norm_weight, norm_bias)):
+            if t is not None and t.dtype == f32:
+                f32_mask |= 1 << bit
+    params_key = (
+        "rwkv7",
+        batch,
+        heads,
+        v_dim,
+        w_scale,
+        has_vmix,
+        groupnorm,
+        use_norm_w,
+        use_norm_b,
+        norm_eps,
+        gate is not None,
+        f32_mask,
+    )
+    params = _MLX_BLOCK_STEP_PARAMS.get(params_key)
+    if params is None:
+        params = mx.array(
+            [
+                batch,
+                heads,
+                v_dim,
+                _f32_to_u32_bits(w_scale),
+                1 if has_vmix else 0,
+                1 if groupnorm else 0,
+                1 if use_norm_w else 0,
+                1 if use_norm_b else 0,
+                _f32_to_u32_bits(norm_eps),
+                1 if gate is not None else 0,
+                f32_mask,
+            ],
+            dtype=mx.uint32,
+        )
+        mx.eval(params)
+        if len(_MLX_BLOCK_STEP_PARAMS) >= 64:
+            _MLX_BLOCK_STEP_PARAMS.clear()
+        _MLX_BLOCK_STEP_PARAMS[params_key] = params
+
+    dummy_io = mx.zeros((1,), dtype=kernel_dtype)
+
+    def _io(t: Any | None) -> Any:
+        # The kernel is built with ensure_row_contiguous, so views are compacted by MLX.
+        if t is None:
+            return dummy_io
+        if bitcast_bf16 and t.dtype == orig_dtype:
+            return _to_kernel_io(t, bitcast_bf16=True, force_contiguous=True)
+        return t
+
+    nsg = _rwkv7_block_step_sgs(v_dim)
+    raw_out, next_state = kernel(
+        inputs=[
+            _io(r),
+            _io(w),
+            _io(k),
+            _io(v),
+            _io(a),
+            _io(gate),
+            _io(v_first if has_vmix else None),
+            _io(v_gate if has_vmix else None),
+            state if state.dtype == f32 else state.astype(f32),
+            _io(k_k),
+            _io(k_a),
+            _io(r_k),
+            _io(norm_weight if use_norm_w else None),
+            _io(norm_bias if use_norm_b else None),
+            params,
+        ],
+        grid=(32 * nsg, heads, batch),
+        threadgroup=(32 * nsg, 1, 1),
+        output_shapes=[(batch, val_dim), (batch, heads, k_dim, v_dim)],
+        output_dtypes=[kernel_dtype, f32],
+    )
+    out = _from_kernel_io(raw_out, orig_dtype=orig_dtype, bitcast_bf16=bitcast_bf16)
+    if cfg.check_faults:
+        _check_mlx_finite((out, next_state), "rwkv7_block_step")
+    return out, next_state
 
 
 # -----------------------------------------------------------------------------
@@ -8181,6 +8355,7 @@ __all__ = [
     "mlx_rmsnorm_gated",
     "mlx_rwkv4",
     "mlx_rwkv7",
+    "mlx_rwkv7_block_step",
     "mlx_selective_scan",
     "mlx_selective_scan_step",
     "mlx_slstm",

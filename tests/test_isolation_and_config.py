@@ -624,6 +624,11 @@ class TestShaderCacheInvarianceAndFreeze:
         with metal_ssm.override_config(disabled_ops=["causal_conv1d"]):
             assert ma_config.is_op_disabled("causal_conv1d_update") is True
             assert ma_config.is_op_disabled("rmsnorm_gated") is False
+        with metal_ssm.override_config(disabled_ops=["rwkv7"]):
+            assert ma_config.is_op_disabled("rwkv7_block_step") is True
+        with metal_ssm.override_config(disabled_ops=["rwkv7_block_step"]):
+            assert ma_config.is_op_disabled("rwkv7_block_step") is True
+            assert ma_config.is_op_disabled("rwkv7") is False
         with metal_ssm.override_config(force_pure_reference=True):
             assert ma_config.is_op_disabled("mamba2_ssd") is True
         with metal_ssm.override_config(force_pure_reference=False):

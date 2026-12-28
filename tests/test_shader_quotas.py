@@ -532,6 +532,28 @@ def _ssm_and_deltanet_permutations() -> list[tuple[SpecializationKey, str, str, 
                                 )
                             )
 
+    if _shader_exists("rwkv7.metal"):
+        for framework in ("mlx", "torch"):
+            for tier in ("TIER_M1", "TIER_M2_M4", "TIER_M5"):
+                for io_dtype in ("fp16", "bf16", "fp32"):
+                    for head_dim in (32, 64, 128):
+                        key = SpecializationKey(
+                            framework=framework,  # type: ignore[arg-type]
+                            op_name="rwkv7",
+                            pass_kind="block_step",
+                            effective_tier=tier,
+                            io_dtype=io_dtype,  # type: ignore[arg-type]
+                            head_dim=head_dim,
+                        )
+                        items.append(
+                            (
+                                key,
+                                "rwkv7.metal",
+                                "rwkv7_block_decode_step",
+                                FUSED_SHADER_LIMIT_BYTES,
+                            )
+                        )
+
     if _shader_exists("rwkv4.metal"):
         for framework in ("mlx", "torch"):
             for tier in ("TIER_M1", "TIER_M2_M4", "TIER_M5"):
