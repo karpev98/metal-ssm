@@ -134,7 +134,8 @@ _M_STATE = ["c0", "n0", "m0"]
 
 # (batch, seq_len, heads, K, V, with initial state): K of one sub-head (32, 64, 128),
 # several sub-heads (96, 256), zero-padded (16, 40), V != K, a single token, and
-# sequences of several 128-token chunks (a whole number of them and not).
+# sequences of several 128-token chunks (a whole number of them and not), and the three
+# tile widths of the tensor-op kernels (K <= 96, <= 352, larger).
 _M_CASES = [
     (2, 50, 3, 32, 48, False),
     (1, 37, 2, 96, 40, True),
@@ -147,19 +148,33 @@ _M_CASES = [
     (1, 300, 2, 96, 40, True),
     (2, 256, 1, 64, 64, False),
     (1, 140, 2, 32, 32, True),
+    (2, 200, 2, 64, 96, True),
+    (1, 130, 2, 384, 64, False),
 ]
 
-# Per-head state limits that send every sequence to one of the two matrix-memory routes.
-_M_ROUTES = {"kernels": 10**9, "matmul": 0}
+# The matrix-memory routes a test can force: the RWKV-7 kernels, chunked matmuls, and the
+# Metal 4 tensor-op kernels (skipped on tiers without them).
+_M_ROUTES = ("kernels", "matmul", "tensor_ops")
+
+
+def _mlstm_dispatch(framework: str) -> Any:
+    import importlib
+
+    return importlib.import_module(f"metal_ssm.{framework}_backend.dispatch")
 
 
 def _force_mlstm_route(monkeypatch: Any, framework: str, route: str) -> None:
-    import importlib
-
-    module = importlib.import_module(f"metal_ssm.{framework}_backend.dispatch")
-    monkeypatch.setattr(module, "_MLSTM_KERNEL_MAX_STATE", _M_ROUTES[route])
+    module = _mlstm_dispatch(framework)
+    if route == "tensor_ops":
+        if not module._mlstm_tc_available():
+            pytest.skip("no Metal 4 tensor ops on this tier")
+        monkeypatch.setattr(module, "_MLSTM_TC_MIN_STATE", 0)
+        return
+    limit = 10**9 if route == "kernels" else 0
+    monkeypatch.setattr(module, "_MLSTM_TC_ENABLED", False)
+    monkeypatch.setattr(module, "_MLSTM_KERNEL_MAX_STATE", limit)
     if framework == "torch":
-        monkeypatch.setattr(module, "_MLSTM_KERNEL_MAX_STATE_GRAD", _M_ROUTES[route])
+        monkeypatch.setattr(module, "_MLSTM_KERNEL_MAX_STATE_GRAD", limit)
 
 
 def _mlstm_paths() -> set[tuple[str, str]]:
@@ -297,13 +312,20 @@ class TestMLSTMTorch:
                 metal_ssm.ops.mlstm(*(d[n] for n in _M_NAMES))
             return _mlstm_paths()
 
-        assert {op for op, _ in paths(64, 64, 40, False)} == {"mlstm", "rwkv7"}
-        assert paths(64, 64, 40, True) == {("mlstm", "metal"), ("mlstm", "hybrid_matmul")}
+        matmul = {("mlstm", "metal"), ("mlstm", "hybrid_matmul")}
+        if _mlstm_dispatch("torch")._mlstm_tc_available():
+            # Without a gradient, large heads run on the tensor-op kernels alone.
+            assert paths(64, 64, 40, False) == {("mlstm", "tensor_ops")}
+            assert paths(128, 128, 40, False) == {("mlstm", "tensor_ops")}
+        else:
+            assert {op for op, _ in paths(64, 64, 40, False)} == {"mlstm", "rwkv7"}
+            assert paths(128, 128, 40, False) == matmul
+        assert {op for op, _ in paths(32, 32, 40, False)} == {"mlstm", "rwkv7"}
+        assert paths(64, 64, 40, True) == matmul
         assert {op for op, _ in paths(32, 32, 40, True)} == {"mlstm", "rwkv7"}
-        assert paths(128, 128, 40, False) == {("mlstm", "metal"), ("mlstm", "hybrid_matmul")}
         assert paths(128, 128, 1, False) == {("mlstm", "framework")}
 
-    @pytest.mark.parametrize("route", sorted(_M_ROUTES))
+    @pytest.mark.parametrize("route", ["kernels", "matmul"])
     def test_extreme_gates_stay_finite(self, monkeypatch: pytest.MonkeyPatch, route: str) -> None:
         """Gates far beyond the fp32 exp range: only the stabilized form survives them."""
         import torch
@@ -323,6 +345,60 @@ class TestMLSTMTorch:
             assert g is not None and g_ref is not None
             assert bool(torch.isfinite(g).all()), n
             assert _grad_close(g.cpu().numpy(), g_ref.numpy(), 5e-4), n
+
+    @pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
+    @pytest.mark.parametrize(
+        ("batch", "seq_len", "heads", "k_dim", "v_dim", "with_state"), _M_CASES
+    )
+    def test_tensor_op_forward_matches_float64(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        batch: int,
+        seq_len: int,
+        heads: int,
+        k_dim: int,
+        v_dim: int,
+        with_state: bool,
+        dtype_name: str,
+    ) -> None:
+        """The forward without a gradient, on the tensor-op kernels where the head fits."""
+        import torch
+
+        _force_mlstm_route(monkeypatch, "torch", "tensor_ops")
+        dtype = getattr(torch, dtype_name)
+        p = _make_mlstm(batch, seq_len, heads, k_dim, v_dim)
+        d = {n: torch.tensor(p[n], device="mps").to(dtype) for n in _M_NAMES}
+        state = tuple(torch.tensor(p[n], device="mps") for n in _M_STATE) if with_state else None
+        with torch.no_grad():
+            h, fin = metal_ssm.ops.mlstm(
+                *(d[n] for n in _M_NAMES), initial_state=state, return_final_state=True
+            )
+        assert h.dtype == dtype
+        h_ref, fin_ref = _f64_mlstm(
+            *(_t64(d[n].float().cpu().numpy()) for n in _M_NAMES),
+            tuple(_t64(p[n]) for n in _M_STATE) if with_state else None,
+        )
+        tol = 1e-4 if dtype == torch.float32 else 1e-2
+        assert _rel(h.float().cpu().numpy(), h_ref.numpy()) < tol
+        for f, f_ref in zip(fin, fin_ref, strict=True):
+            assert f.dtype == torch.float32
+            assert _rel(f.cpu().numpy(), f_ref.numpy()) < tol
+
+    def test_tensor_op_forward_extreme_gates(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import torch
+
+        _force_mlstm_route(monkeypatch, "torch", "tensor_ops")
+        p = _extreme_mlstm()
+        d = {n: torch.tensor(p[n], device="mps") for n in _M_NAMES}
+        with torch.no_grad():
+            h, fin = metal_ssm.ops.mlstm(*(d[n] for n in _M_NAMES), return_final_state=True)
+            h_ref, fin_ref = ref_mlstm(
+                *(torch.tensor(p[n]) for n in _M_NAMES), return_final_state=True
+            )
+        assert bool(torch.isfinite(h).all())
+        assert _rel(h.cpu().numpy(), h_ref.numpy()) < 2e-4
+        for f, f_ref in zip(fin, fin_ref, strict=True):
+            assert _rel(f.cpu().numpy(), f_ref.numpy()) < 2e-4
 
     def test_chunked_calls_carry_state(self) -> None:
         import torch
@@ -408,7 +484,7 @@ class TestMLSTMTorch:
 
 @pytest.mark.requires_mlx
 class TestMLSTMMLX:
-    @pytest.mark.parametrize("route", ["default", "kernels", "matmul"])
+    @pytest.mark.parametrize("route", ["default", *_M_ROUTES])
     @pytest.mark.parametrize(
         ("batch", "seq_len", "heads", "k_dim", "v_dim", "with_state"), _M_CASES
     )
@@ -484,10 +560,13 @@ class TestMLSTMMLX:
             return _mlstm_paths()
 
         assert {op for op, _ in paths(32, 32, 40)} == {"mlstm", "rwkv7"}
-        assert paths(64, 64, 40) == {("mlstm", "metal"), ("mlstm", "hybrid_matmul")}
+        if _mlstm_dispatch("mlx")._mlstm_tc_available():
+            assert paths(64, 64, 40) == {("mlstm", "tensor_ops")}
+        else:
+            assert paths(64, 64, 40) == {("mlstm", "metal"), ("mlstm", "hybrid_matmul")}
         assert paths(64, 64, 1) == {("mlstm", "framework")}
 
-    @pytest.mark.parametrize("route", sorted(_M_ROUTES))
+    @pytest.mark.parametrize("route", _M_ROUTES)
     def test_extreme_gates_stay_finite(self, monkeypatch: pytest.MonkeyPatch, route: str) -> None:
         """Gates far beyond the fp32 exp range: only the stabilized form survives them."""
         import mlx.core as mx

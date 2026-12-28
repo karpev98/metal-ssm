@@ -5683,6 +5683,154 @@ def _torch_mlstm_chunked(
     return (y[:, :seq_len] if pad else y), state
 
 
+# Chunk-parallel forward for large heads on Metal 4 tensor ops (mlstm_tc.metal), as on
+# MLX: one kernel builds the 64 x 64 chunk maps for all chunks at once, one walks the
+# chunks per tile of value columns with the state tile in threadgroup memory.  It has no
+# backward, so it serves the calls that need no gradient.
+_TORCH_MLSTM_TC_TIERS: frozenset[str] = frozenset({"TIER_M5"})
+_MLSTM_TC_ENABLED = True
+_MLSTM_TC_MAX_K = 832
+_MLSTM_TC_MIN_STATE = 2048
+
+
+def _mlstm_tc_vt(k_dim: int) -> int:
+    """Value columns per scan threadgroup (``SCAN_VT`` in ``mlstm_tc.metal``)."""
+    return 32 if k_dim <= 96 else (16 if k_dim <= 352 else 8)
+
+
+def _mlstm_tc_available() -> bool:
+    _, tier = resolve_tier("torch", get_config())
+    return _MLSTM_TC_ENABLED and tier in _TORCH_MLSTM_TC_TIERS
+
+
+def _torch_mlstm_use_tc(k_dim: int, v_dim: int) -> bool:
+    return (
+        k_dim * (v_dim + 1) > _MLSTM_TC_MIN_STATE
+        and k_dim % 8 == 0
+        and k_dim <= _MLSTM_TC_MAX_K
+        and v_dim % _mlstm_tc_vt(k_dim) == 0
+        and _mlstm_tc_available()
+    )
+
+
+def _torch_mlstm_tc_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    i32: torch.Tensor,
+    lf: torch.Tensor,
+    state: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    *,
+    eps: float,
+    relaxed: bool,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Large-head forward on the tensor-op kernels (fp32 inputs, no gradient)."""
+    f32 = torch.float32
+    device = q.device
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_dim = int(v.shape[-1])
+    cfg = get_config()
+    requested_tier, tier = resolve_tier("torch", cfg)
+    suf = "r1" if relaxed else "r0"
+    lib, cache_hit = _get_torch_shader(
+        "mlstm",
+        "tc",
+        "mlstm_tc.metal",
+        "mlstm_tc_prep_r0",
+        effective_tier=tier,
+        io_dtype="fp32",
+        head_dim=v_dim,
+        d_state=k_dim,
+    )
+    record_dispatch(
+        op_name="mlstm",
+        pass_kind="fwd",
+        framework="torch",
+        requested_tier=requested_tier,
+        executed_tier=tier,
+        execution_path="tensor_ops",
+        cache_hit=cache_hit,
+    )
+    vt = _mlstm_tc_vt(k_dim)
+    n_chunks = _ceil_div(seq_len, 64)
+    rem = seq_len % 64
+    with torch.no_grad(), torch.autograd.profiler.record_function("metal_ssm::mlstm_tc"):
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        lf, i32 = lf.contiguous(), i32.contiguous()
+        if rem:
+            start = seq_len - rem
+
+            def _tail(t: torch.Tensor, fill: float = 0.0) -> torch.Tensor:
+                widths = [0, 0] * (t.dim() - 2) + [0, 64 - rem]
+                return F.pad(t[:, start:], widths, value=fill).contiguous()
+
+            q_t, k_t, v_t = _tail(q), _tail(k), _tail(v)
+            lf_t, ig_t = _tail(lf), _tail(i32, -1e30)
+        else:
+            q_t, k_t, v_t, lf_t, ig_t = q, k, v, lf, i32
+        params = _make_params_tensor(
+            [
+                batch,
+                seq_len,
+                heads,
+                1 if state is not None else 0,
+                _f32_to_u32_bits(k_dim**-0.5),
+                _f32_to_u32_bits(eps),
+                n_chunks,
+                0,
+            ],
+            device=device,
+        )
+
+        def empty(*shape: int) -> torch.Tensor:
+            return torch.empty(shape, dtype=f32, device=device)
+
+        p_maps, gv = empty(batch, n_chunks, heads, 64, 64), empty(batch, n_chunks, heads, 4, 64)
+        getattr(lib, f"mlstm_tc_prep_{suf}")(
+            q,
+            k,
+            lf,
+            i32,
+            q_t,
+            k_t,
+            lf_t,
+            ig_t,
+            params,
+            p_maps,
+            gv,
+            threads=(n_chunks * 128, heads, batch),
+            group_size=(128, 1, 1),
+        )
+        zero = torch.zeros((1,), dtype=f32, device=device)
+        c0, n0, m0 = (t.contiguous() for t in state) if state is not None else (zero, zero, zero)
+        y, rden = empty(batch, seq_len, heads, v_dim), empty(batch, seq_len, heads)
+        c_fin, n_fin = empty(batch, heads, k_dim, v_dim), empty(batch, heads, k_dim)
+        m_fin = empty(batch, heads)
+        getattr(lib, f"mlstm_tc_scan_{suf}")(
+            q,
+            k,
+            v,
+            q_t,
+            k_t,
+            v_t,
+            p_maps,
+            gv,
+            c0,
+            n0,
+            m0,
+            params,
+            y,
+            rden,
+            c_fin,
+            n_fin,
+            m_fin,
+            threads=((v_dim // vt + 1) * 128, heads, batch),
+            group_size=(128, 1, 1),
+        )
+        y.mul_(rden[..., None])
+    return y, (c_fin, n_fin, m_fin)
+
+
 def torch_mlstm(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -5699,7 +5847,9 @@ def torch_mlstm(
     The stabilizer ``m`` is scanned by ``mlstm.metal`` (exact, sequential, fp32).  The
     matrix memory, with one extra value column of ones that carries the normalizer ``n``,
     then runs on the RWKV-7 kernels for small heads and on chunked batched matmuls for
-    large ones; a single token is computed directly.
+    large ones; a single token is computed directly.  On tiers with Metal 4 tensor ops,
+    a large-head forward that needs no gradient runs on the chunk-parallel kernels of
+    ``mlstm_tc.metal`` instead.
     """
     for name, t in (("q", q), ("k", k), ("v", v), ("igate", igate), ("fgate", fgate)):
         _ensure_mps_tensor(t, name)
@@ -5732,13 +5882,24 @@ def torch_mlstm(
             _check_torch_finite((h,), "mlstm")
         return (h, fin_state) if return_final_state else h
 
+    needs_grad = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (q, k, v, igate, fgate, c0, n0, m0)
+    )
+    if not needs_grad and _torch_mlstm_use_tc(k_dim, v_dim):
+        tc_state = (c0, n0, m0) if c0 is not None and n0 is not None and m0 is not None else None
+        relaxed = not (v.dtype == torch.float32 and get_config().fp32_matmul_precision == "highest")
+        h, fin_state = _torch_mlstm_tc_fwd(
+            q32, k32, v.to(f32), i32, lf, tc_state, eps=eps, relaxed=relaxed
+        )
+        h = h.to(v.dtype)
+        if get_config().check_faults:
+            _check_torch_finite((h,), "mlstm")
+        return (h, fin_state) if return_final_state else h
+
     v_aug = torch.cat(
         [v.to(f32), torch.ones((batch, seq_len, heads, 1), dtype=f32, device=device)], dim=-1
     )
     state = torch.cat([c0, n0[..., None]], dim=-1) if c0 is not None and n0 is not None else None
-    needs_grad = torch.is_grad_enabled() and any(
-        t is not None and t.requires_grad for t in (q, k, v, igate, fgate, c0, n0, m0)
-    )
     limit = _MLSTM_KERNEL_MAX_STATE_GRAD if needs_grad else _MLSTM_KERNEL_MAX_STATE
     m = cast(torch.Tensor, _mlstm_scan_op(lf, i32, m0))
     if k_dim * (v_dim + 1) <= limit:

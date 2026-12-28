@@ -7098,6 +7098,290 @@ def _mlx_mlstm_chunked(
     return (y[:, :seq_len] if pad else y), state
 
 
+# Chunk-parallel forward for large heads on Metal 4 tensor ops (mlstm_tc.metal): one
+# kernel builds the 64 x 64 chunk maps for all chunks at once, one walks the chunks per
+# tile of value columns with the state tile in threadgroup memory.
+_MLX_MLSTM_TC_TIERS: frozenset[str] = frozenset({"TIER_M5"})
+_MLSTM_TC_ENABLED = True
+_MLSTM_TC_MIN_STATE = 2048
+_MLSTM_TC_MAX_K = 832
+
+_MLX_MLSTM_TC_IO = {
+    "prep": (
+        ["q", "k", "lf", "ig", "q_tail", "k_tail", "lf_tail", "ig_tail", "params"],
+        ["P", "gv"],
+        """
+threadgroup float _tc_d[64 * 64];
+threadgroup float _tc_v[2 * 64];
+ma_mlstm_tc::prep_impl<{relaxed}>(
+    MA_IO_CONST_PTR(q), MA_IO_CONST_PTR(k), MA_CONST_PTR(float, lf), MA_CONST_PTR(float, ig),
+    MA_IO_CONST_PTR(q_tail), MA_IO_CONST_PTR(k_tail), MA_CONST_PTR(float, lf_tail),
+    MA_CONST_PTR(float, ig_tail), MA_CONST_PTR(uint, params),
+    (device float*)(P), (device float*)(gv),
+    threadgroup_position_in_grid, thread_index_in_threadgroup, _tc_d, _tc_v);
+""",
+    ),
+    "scan": (
+        ["q", "k", "v", "q_tail", "k_tail", "v_tail", "P", "gv", "c0", "n0", "m0", "params"],
+        ["y", "rden", "cfin", "nfin", "mfin"],
+        """
+threadgroup float _tc_s[D_STATE * {vt}];
+threadgroup float _tc_vd[64 * {vt}];
+threadgroup float _tc_o[64 * {vt}];
+threadgroup float _tc_ar[3 * 64];
+ma_mlstm_tc::scan_impl<{relaxed}, {vt}, 4>(
+    MA_IO_CONST_PTR(q), MA_IO_CONST_PTR(k), MA_IO_CONST_PTR(v),
+    MA_IO_CONST_PTR(q_tail), MA_IO_CONST_PTR(k_tail), MA_IO_CONST_PTR(v_tail),
+    MA_CONST_PTR(float, P), MA_CONST_PTR(float, gv), MA_CONST_PTR(float, c0),
+    MA_CONST_PTR(float, n0), MA_CONST_PTR(float, m0), MA_CONST_PTR(uint, params),
+    (device float*)(y), (device float*)(rden), (device float*)(cfin),
+    (device float*)(nfin), (device float*)(mfin),
+    threadgroup_position_in_grid, thread_index_in_threadgroup, _tc_s, _tc_vd, _tc_o, _tc_ar);
+""",
+    ),
+}
+
+
+def _mlstm_tc_vt(k_dim: int) -> int:
+    """Value columns per scan threadgroup (``SCAN_VT`` in ``mlstm_tc.metal``)."""
+    return 32 if k_dim <= 96 else (16 if k_dim <= 352 else 8)
+
+
+def _mlx_mlstm_tc_kernel(pass_kind: str, k_dim: int, v_dim: int, relaxed: bool) -> Any:
+    cfg = get_config()
+    requested_tier, effective_tier = resolve_tier("mlx", cfg)
+    vt = _mlstm_tc_vt(k_dim)
+    key = SpecializationKey(
+        framework="mlx",
+        op_name="mlstm",
+        pass_kind=f"tc_{pass_kind}_r{int(relaxed)}",
+        effective_tier=effective_tier,
+        io_dtype="fp32",
+        head_dim=v_dim,
+        d_state=k_dim,
+    )
+    inputs, outputs, body = _MLX_MLSTM_TC_IO[pass_kind]
+
+    def _compile(header_src: str, body_src: str) -> Any:
+        return mx.fast.metal_kernel(
+            name=(
+                f"ma_mlstm_tc_{pass_kind}_r{int(relaxed)}_{effective_tier.lower()}"
+                f"_v{v_dim}_k{k_dim}"
+            ),
+            input_names=inputs,
+            output_names=outputs,
+            source=body_src,
+            header=header_src,
+            ensure_row_contiguous=True,
+        )
+
+    kernel, cache_hit = get_or_compile_shader(
+        key,
+        shader_file="mlstm_tc.metal",
+        entry_name=f"mlstm_tc_{pass_kind}_r{int(relaxed)}",
+        compiler_fn=_compile,
+        mlx_body=body.format(relaxed="true" if relaxed else "false", vt=vt),
+    )
+    record_dispatch(
+        op_name="mlstm",
+        pass_kind="fwd",
+        framework="mlx",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path="tensor_ops",
+        cache_hit=cache_hit,
+    )
+    return kernel
+
+
+def _mlx_mlstm_tc_fwd(
+    q: Any,
+    k: Any,
+    v: Any,
+    i32: Any,
+    lf: Any,
+    state: tuple[Any, Any, Any] | None,
+    *,
+    eps: float,
+    relaxed: bool,
+) -> tuple[Any, Any, Any, Any]:
+    """Large-head forward on the tensor-op kernels (fp32 inputs).
+
+    Returns ``h`` ``(B, T, H, V)`` in fp32 and the final ``(C, n, m)``.
+    """
+    f32 = mx.float32
+    batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
+    v_dim = int(v.shape[-1])
+    vt = _mlstm_tc_vt(k_dim)
+    n_chunks = _ceil_div(seq_len, 64)
+    rem = seq_len % 64
+    q, k, v = mx.contiguous(q), mx.contiguous(k), mx.contiguous(v)
+    lf_k, ig_k = _mlx_f32_or_dummy(lf), _mlx_f32_or_dummy(i32)
+    if rem:
+        start = seq_len - rem
+
+        def _tail(t: Any, fill: float = 0.0) -> Any:
+            widths = [(0, 0), (0, 64 - rem)] + [(0, 0)] * (t.ndim - 2)
+            return mx.pad(t[:, start:], widths, constant_values=fill)
+
+        q_t, k_t, v_t = _tail(q), _tail(k), _tail(v)
+        lf_t, ig_t = _tail(lf), _tail(i32, -1e30)
+    else:
+        q_t, k_t, v_t, lf_t, ig_t = q, k, v, lf_k, ig_k
+    has_state = state is not None
+    params = mx.array(
+        [
+            batch,
+            seq_len,
+            heads,
+            1 if has_state else 0,
+            _f32_to_u32_bits(k_dim**-0.5),
+            _f32_to_u32_bits(eps),
+            n_chunks,
+            0,
+        ],
+        dtype=mx.uint32,
+    )
+    group = (128, 1, 1)
+    p_maps, gv = _mlx_mlstm_tc_kernel("prep", k_dim, v_dim, relaxed)(
+        inputs=[q, k, lf_k, ig_k, q_t, k_t, lf_t, ig_t, params],
+        grid=(n_chunks * 128, heads, batch),
+        threadgroup=group,
+        output_shapes=[(batch, n_chunks, heads, 64, 64), (batch, n_chunks, heads, 4, 64)],
+        output_dtypes=[f32, f32],
+    )
+    c0, n0, m0 = state if state is not None else (None, None, None)
+    y, rden, c_fin, n_fin, m_fin = _mlx_mlstm_tc_kernel("scan", k_dim, v_dim, relaxed)(
+        inputs=[
+            q,
+            k,
+            v,
+            q_t,
+            k_t,
+            v_t,
+            p_maps,
+            gv,
+            _mlx_f32_or_dummy(c0),
+            _mlx_f32_or_dummy(n0),
+            _mlx_f32_or_dummy(m0),
+            params,
+        ],
+        grid=((v_dim // vt + 1) * 128, heads, batch),
+        threadgroup=group,
+        output_shapes=[
+            (batch, seq_len, heads, v_dim),
+            (batch, seq_len, heads),
+            (batch, heads, k_dim, v_dim),
+            (batch, heads, k_dim),
+            (batch, heads),
+        ],
+        output_dtypes=[f32] * 5,
+    )
+    return y * rden[..., None], c_fin, n_fin, m_fin
+
+
+def _mlx_mlstm_seq(
+    q32: Any,
+    k32: Any,
+    v32: Any,
+    i32: Any,
+    lf: Any,
+    c0: Any | None,
+    n0: Any | None,
+    m0: Any | None,
+    *,
+    eps: float,
+    exact_fp32: bool,
+    record: bool = True,
+) -> tuple[Any, Any, Any, Any]:
+    """``(h, C, n, m)`` in fp32 on the differentiable routes: the stabilizer scan, then
+    the RWKV-7 kernels (small heads) or chunked batched matmuls (large heads)."""
+    f32 = mx.float32
+    batch, seq_len, heads, k_dim = (int(s) for s in q32.shape)
+    v_dim = int(v32.shape[-1])
+    v_aug = mx.concatenate([v32, mx.ones((batch, seq_len, heads, 1), dtype=f32)], axis=-1)
+    state = None
+    if c0 is not None and n0 is not None:
+        state = mx.concatenate([c0, n0[..., None]], axis=-1)
+    m = _mlx_mlstm_scan(lf, i32, m0)
+    if k_dim * (v_dim + 1) <= _MLSTM_KERNEL_MAX_STATE:
+        y, fin = _mlx_mlstm_kernels(q32, k32, v_aug, i32, lf, m, state, m0)
+    else:
+        if record:
+            _mlstm_record("fwd", "hybrid_matmul")
+        y, fin = _mlx_mlstm_chunked(q32, k32, v_aug, i32, lf, m, state, m0, exact_fp32=exact_fp32)
+    denom = mx.maximum(mx.abs(y[..., v_dim]), mx.exp(-m)) + eps
+    return y[..., :v_dim] / denom[..., None], fin[..., :v_dim], fin[..., v_dim], m[:, -1]
+
+
+def _mlstm_tc_available() -> bool:
+    _, effective_tier = resolve_tier("mlx", get_config())
+    return _MLSTM_TC_ENABLED and effective_tier in _MLX_MLSTM_TC_TIERS
+
+
+def _mlx_mlstm_use_tc(k_dim: int, v_dim: int) -> bool:
+    """Large heads go to the tensor-op kernels where the tier has them."""
+    return (
+        k_dim * (v_dim + 1) > _MLSTM_TC_MIN_STATE
+        and k_dim % 8 == 0
+        and k_dim <= _MLSTM_TC_MAX_K
+        and v_dim % _mlstm_tc_vt(k_dim) == 0
+        and _mlstm_tc_available()
+    )
+
+
+def _mlx_mlstm_tc(
+    q32: Any,
+    k32: Any,
+    v32: Any,
+    i32: Any,
+    lf: Any,
+    state: tuple[Any, Any, Any] | None,
+    *,
+    eps: float,
+    relaxed: bool,
+    exact_fp32: bool,
+) -> tuple[Any, Any, Any, Any]:
+    """The tensor-op forward.  A gradient, if one is taken, is that of the chunked-matmul
+    route evaluated on the same inputs (the two agree to rounding), so the forward stays
+    on the fast kernels whether or not a gradient follows."""
+    has_state = state is not None
+
+    def _fn_impl(*primals: Any) -> Any:
+        q_p, k_p, v_p, i_p, lf_p = primals[:5]
+        st = (primals[5], primals[6], primals[7]) if has_state else None
+        return _mlx_mlstm_tc_fwd(q_p, k_p, v_p, i_p, lf_p, st, eps=eps, relaxed=relaxed)
+
+    def _fn_vjp(primals: Any, cotangents: Any, outputs: Any) -> Any:
+        def _ref(*p: Any) -> list[Any]:
+            q_p, k_p, v_p, i_p, lf_p = p[:5]
+            c0, n0, m0 = (p[5], p[6], p[7]) if has_state else (None, None, None)
+            return list(
+                _mlx_mlstm_seq(
+                    q_p,
+                    k_p,
+                    v_p,
+                    i_p,
+                    lf_p,
+                    c0,
+                    n0,
+                    m0,
+                    eps=eps,
+                    exact_fp32=exact_fp32,
+                    record=False,
+                )
+            )
+
+        _, grads = mx.vjp(_ref, list(primals), list(cotangents))
+        return tuple(grads)
+
+    fn: Any = mx.custom_function(_fn_impl)
+    fn.vjp(_fn_vjp)
+    args = [q32, k32, v32, i32, lf, *(state if state is not None else ())]
+    h, c_fin, n_fin, m_fin = fn(*args)
+    return h, c_fin, n_fin, m_fin
+
+
 def mlx_mlstm(
     q: Any,
     k: Any,
@@ -7114,7 +7398,8 @@ def mlx_mlstm(
     The stabilizer ``m`` is scanned by ``mlstm.metal`` (exact, sequential, fp32).  The
     matrix memory, with one extra value column of ones that carries the normalizer ``n``,
     then runs on the RWKV-7 kernels for small heads and on chunked batched matmuls for
-    large ones; a single token is computed directly.
+    large ones; a single token is computed directly.  On tiers with Metal 4 tensor ops,
+    large heads run on the chunk-parallel kernels of ``mlstm_tc.metal`` instead.
     """
     f32 = mx.float32
     batch, seq_len, heads, k_dim = (int(s) for s in q.shape)
@@ -7144,25 +7429,31 @@ def mlx_mlstm(
             _check_mlx_finite((h,), "mlstm")
         return (h, fin_state) if return_final_state else h
 
-    v_aug = mx.concatenate([v.astype(f32), mx.ones((batch, seq_len, heads, 1), dtype=f32)], axis=-1)
-    state = None
-    if c0 is not None and n0 is not None:
-        state = mx.concatenate([c0, n0[..., None]], axis=-1)
-    m = _mlx_mlstm_scan(lf, i32, m0)
-    if k_dim * (v_dim + 1) <= _MLSTM_KERNEL_MAX_STATE:
-        y, fin = _mlx_mlstm_kernels(q32, k32, v_aug, i32, lf, m, state, m0)
-    else:
-        _mlstm_record("fwd", "hybrid_matmul")
-        y, fin = _mlx_mlstm_chunked(
-            q32, k32, v_aug, i32, lf, m, state, m0, exact_fp32=_use_exact_fp32_matmul(v.dtype)
+    v32 = v.astype(f32)
+    exact = _use_exact_fp32_matmul(v.dtype)
+    if _mlx_mlstm_use_tc(k_dim, v_dim):
+        tc_state = (c0, n0, m0) if c0 is not None and n0 is not None and m0 is not None else None
+        h32, c_fin, n_fin, m_fin = _mlx_mlstm_tc(
+            q32,
+            k32,
+            v32,
+            i32,
+            lf,
+            tc_state,
+            eps=eps,
+            relaxed=not _use_full_fp32_tensor_ops(v.dtype),
+            exact_fp32=exact,
         )
-    denom = mx.maximum(mx.abs(y[..., v_dim]), mx.exp(-m)) + eps
-    h = (y[..., :v_dim] / denom[..., None]).astype(v.dtype)
+    else:
+        h32, c_fin, n_fin, m_fin = _mlx_mlstm_seq(
+            q32, k32, v32, i32, lf, c0, n0, m0, eps=eps, exact_fp32=exact
+        )
+    h = h32.astype(v.dtype)
     if get_config().check_faults:
         _check_mlx_finite((h,), "mlstm")
     if not return_final_state:
         return h
-    return h, (fin[..., :v_dim], fin[..., v_dim], m[:, -1])
+    return h, (c_fin, n_fin, m_fin)
 
 
 # =============================================================================
