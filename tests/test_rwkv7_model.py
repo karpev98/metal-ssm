@@ -360,6 +360,19 @@ def test_generate_matches_greedy_loop_and_cpu() -> None:
     assert len(out.logits) == 8
 
 
+def test_cache_argument_of_transformers_5() -> None:
+    """``cache`` is ``past_key_values`` under its new name, not an ignored argument."""
+    model = _model().to("mps").eval()
+    ids = torch.randint(0, _VOCAB, (2, 20), device="mps")
+    with torch.no_grad():
+        for m, field in ((model, "logits"), (model.model, "last_hidden_state")):
+            got = []
+            for name in ("past_key_values", "cache"):
+                state = m(ids[:, :-1], use_cache=True).past_key_values
+                got.append(m(ids[:, -1:], use_cache=True, **{name: state})[field])
+            assert torch.equal(got[0], got[1])
+
+
 def test_training_gradients_match_reference_ops() -> None:
     model = _model().to("mps").train()
     ids = torch.randint(0, _VOCAB, (2, 96), device="mps")
@@ -473,6 +486,18 @@ def test_save_and_load_through_remote_code(tmp_path: Path) -> None:
         gen = loaded.generate(ids.to("mps"), max_new_tokens=3, do_sample=False, pad_token_id=0)
     assert _rel(got.cpu(), want) < 1e-4
     assert gen.shape == (2, 43)
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_save_and_load_keeps_tied_weights(tmp_path: Path, tied: bool) -> None:
+    model = _model(tie_word_embeddings=tied).eval()
+    assert (model.lm_head.weight is model.model.embeddings.weight) == tied
+    model.save_pretrained(tmp_path)
+    loaded = RWKV7ForCausalLM.from_pretrained(tmp_path).eval()
+    assert (loaded.lm_head.weight is loaded.model.embeddings.weight) == tied
+    ids = torch.randint(0, _VOCAB, (2, 12))
+    with torch.no_grad():
+        assert torch.equal(loaded(ids).logits, model(ids).logits)
 
 
 def test_patch_hf_models_provides_fla_models() -> None:

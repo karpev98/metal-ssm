@@ -25,6 +25,7 @@ from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
+import transformers
 from torch import nn
 from transformers import GenerationMixin, PretrainedConfig, PreTrainedModel
 from transformers.cache_utils import Cache as _HFCache
@@ -36,6 +37,13 @@ try:
     from transformers.modeling_layers import GradientCheckpointingLayer as _BlockBase
 except ImportError:  # pragma: no cover - transformers < 4.52
     _BlockBase = nn.Module  # type: ignore[misc,assignment]
+
+# ``transformers`` 5 maps each tied weight to its source, 4 only lists them.
+_TIED_WEIGHTS: Any = (
+    {"lm_head.weight": "model.embeddings.weight"}
+    if int(transformers.__version__.split(".")[0]) >= 5
+    else ["lm_head.weight"]
+)
 
 __all__ = [
     "Cache",
@@ -165,6 +173,8 @@ class Cache(_HFCache):
     """
 
     is_compileable = False
+    # ``transformers`` 5 may run ``generate`` one token ahead and then crop a cache it returns.
+    is_croppable = False
 
     def __init__(self, seen_tokens: int = 0) -> None:
         super().__init__(layers=[])
@@ -988,6 +998,9 @@ class RWKV7Model(RWKV7PreTrainedModel):  # type: ignore[no-untyped-call]
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         hidden_states = self.embeddings(input_ids) if inputs_embeds is None else inputs_embeds
 
+        cache = kwargs.pop("cache", None)  # its name in ``transformers`` 5
+        if cache is not None:
+            past_key_values = cache
         if use_cache and not isinstance(past_key_values, Cache):
             past_key_values = Cache.from_legacy_cache(past_key_values)
 
@@ -1022,7 +1035,7 @@ class RWKV7Model(RWKV7PreTrainedModel):  # type: ignore[no-untyped-call]
 
 
 class RWKV7ForCausalLM(RWKV7PreTrainedModel, GenerationMixin):  # type: ignore[no-untyped-call,misc]
-    _tied_weights_keys = ["lm_head.weight"]  # type: ignore[assignment]  # noqa: RUF012
+    _tied_weights_keys: Any = _TIED_WEIGHTS
 
     def __init__(self, config: RWKV7Config) -> None:
         super().__init__(config)
@@ -1066,6 +1079,10 @@ class RWKV7ForCausalLM(RWKV7PreTrainedModel, GenerationMixin):  # type: ignore[n
         num_items_in_batch: int | torch.Tensor | None = None,
         **kwargs: Any,
     ) -> tuple[Any, ...] | CausalLMOutputWithPast:
+        # The name ``generate`` of ``transformers`` 5 gives ``past_key_values``.
+        cache = kwargs.pop("cache", None)
+        if cache is not None:
+            past_key_values = cache
         kwargs.pop("cache_position", None)
         kwargs.pop("position_ids", None)
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
