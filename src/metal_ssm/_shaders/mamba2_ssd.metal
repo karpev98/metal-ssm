@@ -1874,7 +1874,6 @@ inline void mamba2_recompute_bwd_impl(
     (void)return_final_state;
     (void)state_batch;
     (void)per_batch_state;
-    const bool is_bndry = false;
 #endif
 
     const uint t_chunk = c * 64u;
