@@ -195,6 +195,7 @@ The RWKV-7 chunked backward can be switched off with the module flags `metal_ssm
 
 - `benchmarks/bench_state_space.py`: compares `mamba2_ssd`, `gated_deltanet` and `rwkv7` (MLX or PyTorch, dense or packed; `--rwkv7-both` times both RWKV-7 backwards).
 - `benchmarks/profile_rwkv7.py`: splits an RWKV-7 training step into stages.
+- `benchmarks/bench_block_decode.py`: per-token Mamba-2, Gated DeltaNet or RWKV-7 block decode, separate ops vs the fused block step.
 - `benchmarks/check_xlstm_7b.py`: compares the patched xLSTM-7B checkpoint with unpatched `transformers` (logits, generation, cache, gradients, prefill speed; 27.5 GB download); `--matmul-precision high` checks the TF32 dense path.
 - `benchmarks/check_hf_dense.py`: times the prefill and greedy decoding of any supported `transformers` checkpoint unpatched, patched and patched with `fp32_matmul_precision="high"`, and compares the logits (`--model`, `--dtype`, `--tokens`; `--profile` splits the time into dense layers, attention product and the Metal ops).
 - `benchmarks/run_benchmarks.py`: performance, unified-memory and release-gate benchmarks.

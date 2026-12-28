@@ -42,6 +42,49 @@ The chunk-parallel backward on M5 tensor ops is about 1.5× faster than the reco
 | 8 sequences in 8K | ≈580 ms, 0.4 GB | 36 ms, 1.5 GB |
 | 16 sequences in 32K | ≈740 ms, 1.6 GB | ≈130 ms, 3.7 GB |
 
+## Block decode: fused steps
+
+Per-token decode of a stack of blocks (batch 1, one synchronization per token), with the block body as separate ops or as one fused block step. Both figures include the projection matmuls and the input RMSNorm, which are not fused. Best of 540 tokens, in ms: separate ops / fused step (speedup).
+
+Mamba-2 (`d_model` 1024, 32 heads of 64, `d_state` 64, conv width 4), `mamba2_block_step`:
+
+| Framework, dtype, layers | M5 Max | M1 Pro |
+| :--- | ---: | ---: |
+| MLX, fp32, 4 | 0.78 / 0.57 (1.4×) | 1.72 / 1.32 (1.3×) |
+| MLX, bf16, 4 | 0.71 / 0.46 (1.5×) | 1.40 / 1.05 (1.3×) |
+| MLX, fp32, 12 | 1.92 / 1.33 (1.4×) | 4.43 / 3.41 (1.3×) |
+| PyTorch, fp32, 4 | 0.82 / 0.55 (1.5×) | 1.87 / 1.37 (1.4×) |
+| PyTorch, bf16, 4 | 0.79 / 0.50 (1.6×) | 1.65 / 1.23 (1.3×) |
+| PyTorch, fp32, 12 | 2.20 / 1.42 (1.5×) | 5.16 / 3.74 (1.4×) |
+
+Gated DeltaNet (Qwen3-Next-like: `d_model` 2048, 32 value heads and 16 key heads of 128, conv width 4, 4 layers), `gated_deltanet_block_step`:
+
+| Framework, dtype | M5 Max | M1 Pro |
+| :--- | ---: | ---: |
+| MLX, fp32 | 1.55 / 1.36 (1.1×) | 4.49 / 4.25 (1.06×) |
+| MLX, bf16 | 1.11 / 0.89 (1.3×) | 2.88 / 2.61 (1.1×) |
+| PyTorch, fp32 | 1.64 / 1.44 (1.1×) | 4.90 / 4.61 (1.06×) |
+| PyTorch, bf16 | 1.26 / 1.04 (1.2×) | 3.37 / 3.07 (1.1×) |
+
+RWKV-7 time mixing (heads of 64, default LoRA ranks, 4 layers; no channel mixing), `rwkv7_block_step`:
+
+| Framework, dtype, `d_model` | M5 Max | M1 Pro |
+| :--- | ---: | ---: |
+| MLX, fp32, 768 | 0.76 / 0.44 (1.7×) | 1.55 / 1.02 (1.5×) |
+| MLX, bf16, 768 | 0.78 / 0.45 (1.7×) | 1.46 / 0.95 (1.5×) |
+| MLX, fp32, 2048 | 1.19 / 0.92 (1.3×) | 3.19 / 2.66 (1.2×) |
+| MLX, bf16, 2048 | 0.94 / 0.68 (1.4×) | 2.45 / 1.88 (1.3×) |
+| PyTorch, fp32, 768 | 0.98 / 0.64 (1.5×) | 2.09 / 1.36 (1.5×) |
+| PyTorch, bf16, 768 | 0.96 / 0.60 (1.6×) | 2.01 / 1.28 (1.6×) |
+| PyTorch, fp32, 2048 | 1.52 / 1.11 (1.4×) | 3.76 / 3.01 (1.2×) |
+| PyTorch, bf16, 2048 | 1.22 / 0.87 (1.4×) | 2.83 / 2.11 (1.3×) |
+
+The RWKV-7 block gains the most because its separate form is single-token `rwkv7` and a GroupNorm surrounded by framework activations, the key normalization and the output correction; `metal_ssm.models.rwkv7` does not call the fused step yet. Patched into that model's attention forward as an experiment, it cuts whole-model PyTorch decode (channel mixing and LayerNorms included) from 1.40 to 1.01 ms per token in fp32 and 1.31 to 0.89 ms in bf16 at `d_model` 768 with 4 layers on M5 Max, and from 2.64 to 2.26 ms and 1.99 to 1.53 ms at 2048.
+
+The gain is CPU-side dispatch overhead; the kernels themselves were already cheap. What remains is mostly the projections: the same loop with the block body removed takes 1.16 ms (M5 Max) and 3.56 ms (M1 Pro) for Gated DeltaNet in MLX fp32, and 0.44 and 1.02 ms for Mamba-2, so the Gated DeltaNet block has little left to fuse. Not measured on M2–M4. Reproduce with `benchmarks/bench_block_decode.py` (`--arch mamba2`, `--arch gated_deltanet` or `--arch rwkv7`).
+
+On PyTorch the separate decode ops (`causal_conv1d_update`, `mamba2_step`, `gated_deltanet_step`, `selective_scan_step`, single-token `rwkv7`, ...) reuse their kernel parameter buffers between calls: uploading a fresh one from the host costs about 0.2 ms per call on MPS, several times the kernel itself. With the buffers cached, the three-op PyTorch Mamba-2 rows above went from 4.83 / 4.76 / 14.65 ms to the figures shown on M1 Pro and from 2.16 / 2.16 / 6.40 ms on M5 Max, and a Mamba-1 block step (`d_model` 768, M1 Pro) from 0.85 to 0.38 ms per layer.
+
 ## RWKV-7: chunked vs recurrent backward
 
 Forward+backward, chunked / recurrent backward:
