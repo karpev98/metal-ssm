@@ -6,7 +6,7 @@ Part of the [metal-ssm](https://github.com/karpev98/metal-ssm) documentation: [H
 
 ## What goes through the kernels
 
-Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path, using small random-weight configs (`tests/test_transformers_models.py`, `transformers` 4.57). For Falcon-Mamba training, the patch follows the model's own forward, which RMS-normalizes `time_step` before `dt_proj`. The upstream fused CUDA training kernel normalizes `delta` after `dt_proj` instead, so a patched training step matches the model's PyTorch path but not a CUDA one.
+Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path, using small random-weight configs (`tests/test_transformers_models.py`, `transformers` 4.57). `transformers` 5 gives these models another kernel and cache interface, and the patch does not support it yet: install `transformers>=4.48,<5`. For Falcon-Mamba training, the patch follows the model's own forward, which RMS-normalizes `time_step` before `dt_proj`. The upstream fused CUDA training kernel normalizes `delta` after `dt_proj` instead, so a patched training step matches the model's PyTorch path but not a CUDA one.
 
 ## Cached decoding
 

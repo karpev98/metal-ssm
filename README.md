@@ -117,7 +117,7 @@ print(tokenizer.decode(out[0]))
 | `Qwen3Next` | Qwen3-Next | conv, Gated DeltaNet, fused decode step |
 | `xLSTM` | xLSTM-7B (`NX-AI/xLSTM-7b`) | mLSTM recurrence, decode step |
 
-- Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path on small random-weight configs (`transformers` 4.57).
+- Prefill, cached decoding and training (backward) all go through the kernels. The tests compare each architecture with the unpatched PyTorch path on small random-weight configs (`transformers` 4.57). `transformers` 5 is not supported yet: install `transformers>=4.48,<5`.
 - With `metal_ssm.override_config(fp32_matmul_precision="high")` on M5, the fp32 `nn.Linear` layers of these models also run on a Metal 4 tensor-op kernel when no gradient is needed, at TF32 accuracy (logits within 1e-3 to 8e-3 of the fp32 ones in the checkpoints measured). A long fp32 prefill gets 1.2 to 2.5 times faster. This covers the architectures `transformers` itself provides, not the Hub remote-code RWKV models.
 - The Hub remote-code RWKV-5, RWKV-6 and RWKV-7 checkpoints need `trust_remote_code=True` and should be loaded while the patch is active: the patch works around what stops their modeling files from loading on current `transformers` and on a Mac, and supplies a PyTorch port of the `fla` RWKV-7 model.
 - `install_import_shims()` alone registers drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules for other code that imports those packages.
