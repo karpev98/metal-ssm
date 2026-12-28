@@ -140,9 +140,12 @@ The recurrence runs on `ops.rwkv7` on `mps` (the fp32 reference elsewhere) for p
 
 For xLSTM, the patch replaces the forward of the mLSTM backend: the one built into `transformers`, and the one of the `xlstm` package (`mlstm_kernels`) that `transformers` prefers when it is installed. It applies on `mps` whatever kernels the config names, and leaves `train_with_padding` and the `siging` kernels alone. The result is the exact recurrence, whatever `chunk_size` says. The xLSTM-7B config names Triton kernels: the built-in backend ignores the names, while the `xlstm` package cannot build the model on a Mac until you pass its `native` kernel names, as the model card shows. In `transformers` 4.57 the built-in backend fails on sequences of `chunk_size` (64) or more tokens, with a `TypeError` or a reshape error depending on the length and mode, on CPU as well as on `mps`; the patched model runs them.
 
+The recurrence is a small part of an xLSTM forward next to the projections around it, so the patch also sends the model's `nn.Linear` layers through [`ops.linear`](https://github.com/karpev98/metal-ssm#linear). By default that is PyTorch's own product and nothing changes. With `fp32_matmul_precision="high"` on M5, fp32 layers run on a Metal 4 tensor-op kernel when no gradient is needed, which makes a long fp32 prefill about 2.5 times faster at TF32 accuracy. The layers are switched to an `nn.Linear` subclass with the same parameters on the model's first patched forward and switched back by `unpatch()`.
+
 The tests cover a small random-weight model. `benchmarks/check_xlstm_7b.py` checks the xLSTM-7B checkpoint itself (`NX-AI/xLSTM-7b`, 6.87 B parameters); on M5 Max with `transformers` 4.57.6:
 
 - **fp32:** on a 319-token prompt the patched logits agree to 3e-6 (largest difference over largest logit) with unpatched token-by-token decoding and to 7e-6 with the full forward of the `xlstm` package; the next-token loss is 1.8666 nats in all three. 64 greedy tokens are identical, a prompt fed in two halves through the cache matches one call to 3e-6, and the gradients of a 48-token training step (first and last block) agree to 2e-6 with the built-in backend and 4e-6 with the `xlstm` package.
+- **fp32 with `fp32_matmul_precision="high"`** (`--matmul-precision high`): the dense layers and the recurrence use TF32 products. On the 319-token prompt the logits differ from the fp32 ones by 2.7e-3 (0.011 mean absolute logit difference, every argmax the same), the next-token loss is still 1.8666 nats and 64 greedy tokens are identical.
 - **bf16:** greedy generation is still identical, but logits are only comparable up to bf16 rounding of the whole model. Measured against the fp32 logits, the patched full forward differs by 3.0% (0.08 mean absolute logit difference, 99.4% same argmax), unpatched token-by-token decoding by 4.2% (0.12, 98.4%) and the full forward of the `xlstm` package by 9.7% (0.12, 99.1%); the next-token losses are 1.870, 1.867 and 1.867 nats. The recurrence keeps its state and sums in fp32; on M5 the products of bf16 inputs are TF32. The `xlstm` package's native chunkwise kernel fails on bf16 inputs on `mps` when it starts without a state (prefill with `use_cache=False`, training); the patched model runs those.
 
 `install_import_shims()` alone registers drop-in `causal_conv1d`, `mamba_ssm` and `fla` modules for other code that imports those packages.
@@ -161,6 +164,7 @@ The tests cover a small random-weight model. `benchmarks/check_xlstm_7b.py` chec
 | `rwkv6`, `rwkv5` | RWKV-6 / RWKV-5 linear attention with bonus (runs on the `rwkv7` kernels) | yes | — | yes |
 | `mlstm` | xLSTM mLSTM (matrix memory with exponential gating) | yes | single-token calls | — |
 | `slstm` | xLSTM sLSTM (scalar memory with recurrent memory mixing), `D <= 1024` | yes | single-token calls | — |
+| `linear` | Dense layer; fp32 on Metal 4 tensor ops on M5 (PyTorch, opt-in) | framework's | — | — |
 | `mamba2_quant_step`, `gated_deltanet_quant_step` | Decode step fused with a group-64 `uint4` GEMV (opt-in) | — | yes | — |
 
 ### `causal_conv1d` / `causal_conv1d_update`
@@ -289,6 +293,19 @@ y, final_state = ops.slstm(x, r, bias, return_final_state=True)
 
 The recurrence is nonlinear in the state, so it cannot be chunked: one threadgroup runs one `(batch, head)` pair token by token, with one thread per hidden unit computing its row of `R y`. The forward saves the state every 32 tokens; the backward replays each segment from its checkpoint.
 
+### `linear`
+
+`ops.linear(x, weight, bias=None)` is `x @ weight.T + bias` for `x (..., I)` and `weight (O, I)`. It exists because PyTorch's fp32 matmul on `mps` does not use the Metal 4 tensor ops of the M5 GPU, while its half-precision matmul and MLX's do: an fp32 model spends most of its time in dense layers that run about 3 times slower than they could.
+
+```python
+with metal_ssm.override_config(fp32_matmul_precision="high"), torch.no_grad():
+    y = ops.linear(x, weight, bias)
+```
+
+With the default `fp32_matmul_precision="highest"` the op is `torch.nn.functional.linear`, bit for bit. With `"high"` on M5, fp32 layers run on `linear_tc.metal`: each simdgroup keeps a 48×32 tile of the output in tensor-op registers and accumulates 16×32×16 products over the input width, 16 simdgroups to a threadgroup sharing the rows of `x` and `weight` they read. The products are TF32 (about 5e-4 relative error per layer) and the sums fp32. The kernel has no backward and needs enough work to pay off, so these stay on PyTorch's product whatever the setting: calls that need a gradient, bf16 / fp16, fewer than 16 rows (a decode step), fewer than 64 outputs, an input width that is not a multiple of 16, and lower tiers. The kernel reads the tensor-op registers in a layout Metal does not document, so the first use checks it against PyTorch and turns it off with a warning if they disagree.
+
+On MLX the op is MLX's matmul, which is TF32 on M5 by itself; `"highest"` gives the fp32-accurate product there.
+
 ## Performance
 
 Unless noted: Apple M5, bf16 inputs, one sequence, forward+backward timed as a training step (`value_and_grad` on MLX). "Peak" is peak GPU memory during the step.
@@ -381,9 +398,23 @@ mLSTM on PyTorch at the xLSTM-7B head size (8 heads, 256×512), `mlstm` / chunkw
 
 On M5 a forward without a gradient runs on the tensor-op kernels (the matmul route takes 2.6, 4.7 and 8.2 ms). Everywhere else both sides are batched matmuls, and the gain comes from forming fewer intermediates. A decode step costs the same as the unpatched one (0.21 ms on M5 Max, 0.7 ms on M1 Pro). Small heads run on the Metal kernels: 16 heads of 32×32 at 2K tokens take 2.2 ms forward on the kernels and 2.6 ms on the matmul route on M5 Max (6.4 and 10.7 ms on M1 Pro).
 
-In the whole xLSTM-7B checkpoint (`benchmarks/check_xlstm_7b.py`, M5 Max) the dense layers dominate. In fp32 the recurrence is about 3% of a patched prefill, which takes 0.37 s for 319 tokens and 2.1 s for 1.9K tokens (890 tokens/s), against 0.40 s and 2.1 s on the `xlstm` package's native kernels; greedy decoding runs at 16 tokens/s either way. In bf16 a prefill takes 0.11 s and 0.57 s (3400 tokens/s), about a tenth of it in the recurrence, and decoding runs at 24 tokens/s. The built-in `transformers` backend has no prefill to compare with: it fails from 64 tokens on.
+In the whole xLSTM-7B checkpoint (`benchmarks/check_xlstm_7b.py`, M5 Max) the dense layers dominate. In fp32 the recurrence is about 3% of a patched prefill, which takes 0.37 s for 319 tokens and 2.1 s for 1.9K tokens (890 tokens/s), against 0.40 s and 2.1 s on the `xlstm` package's native kernels; greedy decoding runs at 16 tokens/s either way. With `fp32_matmul_precision="high"` the dense layers run on the tensor-op kernel and the fp32 prefill takes 0.25 s and 0.84 s (2300 tokens/s), with logits within 3e-3 of the fp32 ones; decoding stays at 16 tokens/s, since a single token gains nothing from the kernel. In bf16 a prefill takes 0.11 s and 0.57 s (3400 tokens/s), about a tenth of it in the recurrence, and decoding runs at 24 tokens/s. The built-in `transformers` backend has no prefill to compare with: it fails from 64 tokens on.
 
 On MLX on M5 at the 7B head size, a forward on the tensor-op kernels takes 0.5 ms for 512 tokens, 1.6 ms for 2K and 2.8 ms for 4×1K in full fp32, and bf16 inputs take about the same. That is within 20% either way of the kernels of [xLSTM-Metal](https://github.com/MLXPorts/xLSTM-metal) 0.4.0 in its own layout (0.5–0.7, 1.6 and 2.8 ms; it is slower on lengths that are not a multiple of 64, 2.2 against 1.7 ms at 1909 tokens), and the two agree to 4e-6. The matmul route, which a gradient goes through, follows `METAL_SSM_FP32_MATMUL_PRECISION`: at 2K tokens `highest` takes 8.1 ms forward and 30 ms forward+backward, `high` (TF32, 2e-3 relative difference) 3.0 and 15 ms, the same as bf16 inputs.
+
+`ops.linear` on PyTorch, fp32, M5 Max, 1909 rows unless noted (ms):
+
+| Layer | PyTorch fp32 | `high` (tensor ops) | Speedup |
+| :--- | ---: | ---: | ---: |
+| 4096 → 10944 | 11.7 | 4.0 | 2.9x |
+| 10944 → 4096 | 12.3 | 4.6 | 2.7x |
+| 4096 → 4096 | 4.5 | 1.8 | 2.6x |
+| 4096 → 2048 | 2.4 | 1.1 | 2.2x |
+| 4096 → 50304 (LM head) | 56.9 | 16.6 | 3.4x |
+| 4096 → 10944, 319 rows | 2.1 | 1.3 | 1.6x |
+| 4096 → 10944, 8192 rows | 51.1 | 17.0 | 3.0x |
+
+The relative error against float64 is 5e-4 to 8e-4, against 1e-6 for PyTorch's fp32 product. For comparison, the same 4096 → 10944 layer takes 2.7 ms in bf16 on PyTorch and 4.8 ms in fp32 on MLX.
 
 sLSTM, 4 heads, forward / forward+backward (PyTorch; MLX is equal on M5 Max and 5–20% faster on M1 Pro). "PyTorch loop" is the fp32 reference:
 
@@ -440,9 +471,9 @@ with metal_ssm.override_config(fp32_matmul_precision="high", chunk_block_mb=1024
 
 | Variable | Values | Effect |
 | :--- | :--- | :--- |
-| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv4`, `rwkv7`, `selective_scan`, `mlstm`, `slstm` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
+| `METAL_SSM_DISABLE_OPS` | comma list: `all`, `causal_conv1d`, `rmsnorm_gated`, `mamba2_ssd`, `gated_deltanet`, `rwkv4`, `rwkv7`, `selective_scan`, `mlstm`, `slstm`, `linear` | Route the listed ops to the pure-PyTorch / pure-MLX fp32 reference implementations. |
 | `METAL_SSM_FORCE_TIER` | `TIER_M1` (`M1`), `TIER_M2_M4` (`M2_M4`), `TIER_M5` (`M5`) | Use an equal or lower hardware tier; raises `UnsupportedConfigurationError` above the host GPU. |
-| `METAL_SSM_FP32_MATMUL_PRECISION` | `highest` (default), `high` | MLX, fp32 inputs on GPUs with TF32 (M5): `highest` keeps full fp32 accuracy (3×TF32 matmuls, full-fp32 tensor ops); `high` uses one TF32 pass (~1e-3 relative error, faster). bf16 / fp16 inputs always use TF32. The reference fallback honors it too. |
+| `METAL_SSM_FP32_MATMUL_PRECISION` | `highest` (default), `high` | MLX, fp32 inputs on GPUs with TF32 (M5): `highest` keeps full fp32 accuracy (3×TF32 matmuls, full-fp32 tensor ops); `high` uses one TF32 pass (~1e-3 relative error, faster). bf16 / fp16 inputs always use TF32. The reference fallback honors it too. PyTorch on M5: `high` also runs the `mlstm` tensor-op kernels in TF32 and moves fp32 `ops.linear` (the dense layers of a patched xLSTM model) from PyTorch's matmul to a TF32 tensor-op kernel, about 3x faster. |
 | `METAL_SSM_CHUNK_BLOCK_MB` | unset / `0` (default), MiB | MLX: cap the fp32 intermediates of the chunk-parallel `mamba2_ssd` and `gated_deltanet` paths (see [the table above](https://github.com/karpev98/metal-ssm#capping-memory-with-metal_ssm_chunk_block_mb)). |
 | `METAL_SSM_DISABLE_FUSED_TILES` | `1` / `0` | Use the native-`matmul` intra-chunk baseline instead of fused threadgroup-tile kernels. For MLX `mamba2_ssd` on M5 this only affects `seq_idx` batches and packed batches outside the chunk-parallel limits. |
 | `METAL_SSM_DISABLE_STATE_QUANT` | `1` / `0` | Lossless fp16 / bf16 checkpoints instead of quantized ones. |
@@ -456,7 +487,7 @@ The RWKV-7 chunked backward can be switched off with the module flags `metal_ssm
 
 - `benchmarks/bench_state_space.py`: compares `mamba2_ssd`, `gated_deltanet` and `rwkv7` (MLX or PyTorch, dense or packed; `--rwkv7-both` times both RWKV-7 backwards).
 - `benchmarks/profile_rwkv7.py`: splits an RWKV-7 training step into stages.
-- `benchmarks/check_xlstm_7b.py`: compares the patched xLSTM-7B checkpoint with unpatched `transformers` (logits, generation, cache, gradients, prefill speed; 27.5 GB download).
+- `benchmarks/check_xlstm_7b.py`: compares the patched xLSTM-7B checkpoint with unpatched `transformers` (logits, generation, cache, gradients, prefill speed; 27.5 GB download); `--matmul-precision high` checks the TF32 dense path.
 - `benchmarks/run_benchmarks.py`: performance, unified-memory and release-gate benchmarks.
 
 ```bash

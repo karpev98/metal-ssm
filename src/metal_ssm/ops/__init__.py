@@ -2984,6 +2984,62 @@ def slstm(
     return impl(x, r, bias, initial_state=initial_state, return_final_state=return_final_state)
 
 
+def linear(x: Any, weight: Any, bias: Any | None = None) -> Any:
+    """Dense layer ``x @ weight.T + bias``: ``x (..., I)``, ``weight (O, I)``, ``bias (O)``.
+
+    The recurrences above are a small part of a model's forward pass next to its
+    projections, and PyTorch's fp32 matmul on MPS does not use the Metal 4 tensor ops of
+    recent GPUs (M5), while its half-precision one and MLX's do.  With
+    ``fp32_matmul_precision="high"``, large fp32 PyTorch layers that need no gradient run
+    on a tensor-op kernel instead: TF32 products (about 5e-4 relative error) accumulated
+    in fp32, about 3x faster.  With the default ``"highest"`` the result is fp32-accurate
+    on both frameworks; other dtypes, training and small inputs always use the
+    framework's own matmul.
+    """
+    op = "linear"
+    if x is None or weight is None:
+        raise UnsupportedConfigurationError(
+            "linear requires valid tensor arguments.", op=op, reason="none_input"
+        )
+    fw = _detect_framework(x, name="x")
+    io_dt = _validate_io_tensor(x, name="x", framework=fw, op_name=op)
+    _validate_io_tensor(weight, name="weight", framework=fw, op_name=op, expected_dtype=io_dt)
+    if int(weight.ndim) != 2 or int(x.ndim) < 1 or _shape(x)[-1] != _shape(weight)[1]:
+        raise InvalidInputLayoutError(
+            f"linear expects x (..., I) and weight (O, I), got {_shape(x)} and {_shape(weight)}.",
+            name="weight",
+            shape=_shape(weight),
+        )
+    if bias is not None:
+        _validate_io_tensor(bias, name="bias", framework=fw, op_name=op, expected_dtype=io_dt)
+        _check_param(bias, name="bias", framework=fw, shape=(_shape(weight)[0],))
+
+    cfg = get_config()
+    if is_op_disabled(op, cfg):
+        requested_tier, effective_tier = resolve_tier(fw, cfg)
+        record_dispatch(
+            op_name=op,
+            pass_kind="fwd",
+            framework=fw,
+            requested_tier=requested_tier,
+            executed_tier=effective_tier,
+            execution_path="reference",
+            cache_hit=False,
+        )
+        if fw == "torch":
+            import torch.nn.functional as F
+
+            return F.linear(x, weight, bias)
+        y = x @ weight.T
+        return y + bias if bias is not None else y
+
+    backend = importlib.import_module(
+        "metal_ssm.mlx_backend" if fw == "mlx" else "metal_ssm.torch_backend"
+    )
+    impl = backend.mlx_linear if fw == "mlx" else backend.torch_linear
+    return impl(x, weight, bias)
+
+
 __all__ = [
     "ActivationMode",
     "causal_conv1d",
@@ -2991,6 +3047,7 @@ __all__ = [
     "gated_deltanet",
     "gated_deltanet_quant_step",
     "gated_deltanet_step",
+    "linear",
     "mamba2_quant_step",
     "mamba2_ssd",
     "mamba2_step",

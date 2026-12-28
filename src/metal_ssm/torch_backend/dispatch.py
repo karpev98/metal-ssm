@@ -7,6 +7,7 @@ import math
 import struct
 import sys
 import threading
+import warnings
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -22,6 +23,7 @@ from metal_ssm.device import ensure_framework_probed, resolve_tier
 from metal_ssm.exceptions import (
     InvalidInputLayoutError,
     NumericalFaultError,
+    ShaderCacheFrozenError,
     UnsupportedConfigurationError,
 )
 from metal_ssm.shader_cache import (
@@ -6160,12 +6162,179 @@ def torch_slstm(
     return (y, final_state) if return_final_state else y
 
 
+# =============================================================================
+# Dense layer: fp32 on Metal 4 tensor ops (linear_tc.metal), else the framework's
+# =============================================================================
+
+_TORCH_LINEAR_TC_TIERS: frozenset[str] = frozenset({"TIER_M5"})
+_LINEAR_TC_ENABLED = True
+# Launch geometry of ``linear_tc.metal``: a threadgroup is 4 x 4 simdgroups of 48 x 32.
+_LINEAR_TC_TILE_ROWS = 192
+_LINEAR_TC_TILE_COLS = 128
+_LINEAR_TC_THREADS = 512
+# Rows per launch: one launch over many more rows loses the kernel's cache sharing.
+_LINEAR_TC_ROW_BLOCK = 1920
+# Below these the framework's matmul is as fast (few rows are bound by reading W).
+_LINEAR_TC_MIN_ROWS = 16
+_LINEAR_TC_MIN_OUT = 64
+_LINEAR_TC_MIN_WORK = 1 << 26
+_linear_tc_verified: bool | None = None
+
+
+def _linear_record(execution_path: str, cache_hit: bool = False) -> None:
+    cfg = get_config()
+    if not cfg.profile_dispatch:
+        return
+    requested_tier, effective_tier = resolve_tier("torch", cfg)
+    record_dispatch(
+        op_name="linear",
+        pass_kind="fwd",
+        framework="torch",
+        requested_tier=requested_tier,
+        executed_tier=effective_tier,
+        execution_path=execution_path,
+        cache_hit=cache_hit,
+    )
+
+
+def _run_torch_linear_tc(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> tuple[torch.Tensor, bool]:
+    """``x (R, I) @ weight (O, I)^T + bias`` on the tensor-op kernel; fp32, contiguous."""
+    rows, in_dim = (int(s) for s in x.shape)
+    out_dim = int(weight.shape[0])
+    device = x.device
+    _, tier = resolve_tier("torch", get_config())
+    lib, cache_hit = _get_torch_shader(
+        "linear",
+        "tc",
+        "linear_tc.metal",
+        "linear_tc_fwd",
+        effective_tier=tier,
+        io_dtype="fp32",
+    )
+    y = torch.empty((rows, out_dim), dtype=torch.float32, device=device)
+    b = bias if bias is not None else torch.zeros((1,), dtype=torch.float32, device=device)
+    n_blocks = _ceil_div(rows, _LINEAR_TC_ROW_BLOCK)
+    block = _ceil_div(_ceil_div(rows, n_blocks), _LINEAR_TC_TILE_ROWS) * _LINEAR_TC_TILE_ROWS
+    groups_x = _ceil_div(out_dim, _LINEAR_TC_TILE_COLS)
+    for first in range(0, rows, block):
+        end = min(rows, first + block)
+        params = _make_params_tensor(
+            [rows, in_dim, out_dim, first, end, 1 if bias is not None else 0, 0, 0],
+            device=device,
+        )
+        lib.linear_tc_fwd(
+            x,
+            weight,
+            b,
+            params,
+            y,
+            threads=(
+                groups_x * _LINEAR_TC_THREADS,
+                _ceil_div(end - first, _LINEAR_TC_TILE_ROWS),
+                1,
+            ),
+            group_size=(_LINEAR_TC_THREADS, 1, 1),
+        )
+    return y, cache_hit
+
+
+def _linear_tc_verify() -> bool:
+    """Check the kernel once against the framework's matmul (see ``linear_tc.metal``).
+
+    The kernel reads its fragments assuming a layout of the tensor-op registers that the
+    Metal API does not promise; if a system lays them out differently the result is far
+    off, and the dense layers stay on the framework's matmul.
+    """
+    global _linear_tc_verified
+    if _linear_tc_verified is None:
+        ok = False
+        try:
+            with torch.no_grad():
+                gen = torch.Generator().manual_seed(0)
+                x = torch.randn((200, 48), generator=gen).to("mps")
+                w = torch.randn((150, 48), generator=gen).to("mps")
+                b = torch.randn((150,), generator=gen).to("mps")
+                got, _ = _run_torch_linear_tc(x, w, b)
+                want = F.linear(x, w, b)
+                err = float((got - want).norm() / want.norm())
+                ok = math.isfinite(err) and err < 1e-2
+        except ShaderCacheFrozenError:  # not a verdict on the kernel
+            raise
+        except (RuntimeError, SyntaxError, OSError):  # compiler or runtime: keep the framework
+            ok = False
+        if not ok:
+            warnings.warn(
+                "metal_ssm: the tensor-op dense kernel failed its self-check on this system; "
+                "fp32 dense layers stay on PyTorch's matmul.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        _linear_tc_verified = ok
+    return _linear_tc_verified
+
+
+def _torch_linear_use_tc(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> bool:
+    if not _LINEAR_TC_ENABLED or x.dtype != torch.float32 or weight.dtype != torch.float32:
+        return False
+    out_dim, in_dim = (int(s) for s in weight.shape)
+    if in_dim == 0 or in_dim % 16 != 0 or out_dim < _LINEAR_TC_MIN_OUT:
+        return False
+    rows = x.numel() // in_dim
+    if rows < _LINEAR_TC_MIN_ROWS or rows * in_dim * out_dim < _LINEAR_TC_MIN_WORK:
+        return False
+    if bias is not None and bias.dtype != torch.float32:
+        return False
+    cfg = get_config()
+    if cfg.fp32_matmul_precision != "high":
+        return False
+    if torch.is_grad_enabled() and (
+        x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
+    ):
+        return False
+    _, tier = resolve_tier("torch", cfg)
+    return tier in _TORCH_LINEAR_TC_TIERS and _linear_tc_verify()
+
+
+def torch_linear(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Dense layer ``x @ weight.T + bias`` on PyTorch MPS.
+
+    PyTorch's own fp32 matmul does not use the Metal 4 tensor ops.  With
+    ``fp32_matmul_precision="high"``, large fp32 layers that need no gradient run on
+    ``linear_tc.metal`` instead: TF32 products (about 5e-4 relative error) accumulated
+    in fp32.  Everything else -- the default precision, other dtypes, training, a few
+    rows -- is ``torch.nn.functional.linear``.
+    """
+    for name, t in (("x", x), ("weight", weight), ("bias", bias)):
+        if t is not None:
+            _ensure_mps_tensor(t, name)
+    if not _torch_linear_use_tc(x, weight, bias):
+        _linear_record("framework")
+        return F.linear(x, weight, bias)
+    out_dim, in_dim = (int(s) for s in weight.shape)
+    with torch.no_grad(), torch.autograd.profiler.record_function("metal_ssm::linear_tc"):
+        y, cache_hit = _run_torch_linear_tc(
+            x.reshape(-1, in_dim).contiguous(),
+            weight.contiguous(),
+            bias.contiguous() if bias is not None else None,
+        )
+        y = y.view(*x.shape[:-1], out_dim)
+    _linear_record("tensor_ops", cache_hit)
+    if get_config().check_faults:
+        _check_torch_finite((y,), "linear")
+    return y
+
+
 __all__ = [
     "torch_causal_conv1d",
     "torch_causal_conv1d_update",
     "torch_gated_deltanet",
     "torch_gated_deltanet_quant_step",
     "torch_gated_deltanet_step",
+    "torch_linear",
     "torch_mamba2_quant_step",
     "torch_mamba2_ssd",
     "torch_mamba2_step",

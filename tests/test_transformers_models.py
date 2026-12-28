@@ -308,6 +308,78 @@ def test_xlstm_default_chunk_size() -> None:
     assert _rel(out, ref) < 1e-4
 
 
+@pytest.mark.skipif(not hasattr(transformers, "xLSTMConfig"), reason="transformers without xLSTM")
+def test_xlstm_dense_layers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The model's ``nn.Linear`` layers run through ``ops.linear`` while patched: the same
+    numbers by default, the tensor-op kernel with ``fp32_matmul_precision="high"`` on M5."""
+    import pickle
+
+    import torch
+
+    from metal_ssm.shims import transformers_patch
+    from metal_ssm.torch_backend import dispatch
+
+    def linears(model: Any) -> list[Any]:
+        return [m for m in model.modules() if isinstance(m, torch.nn.Linear)]
+
+    def paths() -> set[str]:
+        return {k[5] for k in metal_ssm.get_dispatch_telemetry() if k[0] == "linear"}
+
+    torch.manual_seed(0)
+    model = _xlstm().to("mps").eval()
+    ids = torch.randint(0, 512, (2, 96), device="mps")
+    with torch.no_grad():
+        ref = model(ids).logits
+        with metal_ssm.patch_transformers(), override_config(profile_dispatch=True):
+            metal_ssm.reset_dispatch_telemetry()
+            out = model(ids).logits
+            assert paths() == {"framework"}
+            assert all(type(m) is transformers_patch.MetalLinear for m in linears(model))
+            assert pickle.loads(pickle.dumps(linears(model)[0])).weight.shape == (
+                linears(model)[0].weight.shape
+            )
+
+            # every layer of this small model is below the kernel's size threshold
+            monkeypatch.setattr(dispatch, "_LINEAR_TC_MIN_WORK", 0)
+            with override_config(fp32_matmul_precision="high"):
+                metal_ssm.reset_dispatch_telemetry()
+                fast = model(ids).logits
+                on_tensor_ops = "tensor_ops" in paths()
+                # a decode step has too few rows for the kernel
+                metal_ssm.reset_dispatch_telemetry()
+                model(ids[:, :1])
+                assert paths() <= {"framework"}
+            with override_config(fp32_matmul_precision="high", force_tier="TIER_M1"):
+                metal_ssm.reset_dispatch_telemetry()
+                slow = model(ids).logits
+                assert paths() == {"framework"}
+        assert all(type(m) is torch.nn.Linear for m in linears(model))
+        after = model(ids).logits
+
+    assert _rel(out, ref) < 1e-4
+    assert _rel(slow, ref) < 1e-4
+    assert torch.equal(after, ref)
+    with override_config(fp32_matmul_precision="high"):
+        _, tier = dispatch.resolve_tier("torch", metal_ssm.get_config())
+        expect_tc = tier in dispatch._TORCH_LINEAR_TC_TIERS and dispatch._linear_tc_verify()
+    assert on_tensor_ops == expect_tc
+    assert _rel(fast, ref) < (2e-2 if expect_tc else 1e-4)
+    if expect_tc:
+        assert float((fast.argmax(-1) == ref.argmax(-1)).float().mean()) > 0.95
+
+    # training through the adopted layers: gradients as without the patch
+    model.train()
+    model(ids, labels=ids).loss.backward()
+    want = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad()
+    with metal_ssm.patch_transformers(), override_config(fp32_matmul_precision="high"):
+        model(ids, labels=ids).loss.backward()
+    scale = max(float(g.abs().max()) for g in want.values())
+    for n, p in model.named_parameters():
+        if n in want:
+            assert float((p.grad - want[n]).abs().max()) <= 1e-4 * scale, n
+
+
 # Hub RWKV-5 / RWKV-6 models run remote code; pin the reviewed revisions. Only the Python
 # files and config are fetched (no weights); the test skips when the Hub is unreachable.
 _REMOTE_RWKV = {

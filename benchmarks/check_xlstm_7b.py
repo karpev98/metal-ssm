@@ -16,6 +16,9 @@ Examples::
     python benchmarks/check_xlstm_7b.py                      # fp32, every step
     python benchmarks/check_xlstm_7b.py --dtype bf16 --steps short,gen,long
 
+    # fp32 weights with TF32 dense layers (M5): faster prefill, ~1e-3 logit differences
+    python benchmarks/check_xlstm_7b.py --matmul-precision high --steps short,gen,long,speed
+
     # bf16 against fp32 logits rather than against another bf16 computation
     python benchmarks/check_xlstm_7b.py --steps long --save-logits /tmp/xlstm7b_fp32.pt
     python benchmarks/check_xlstm_7b.py --dtype bf16 --steps long \
@@ -25,6 +28,7 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import time
 from collections.abc import Callable
@@ -82,7 +86,7 @@ def _attempt(fn: Callable[[], Any]) -> tuple[Any, str | None]:
 def _paths() -> dict[str, int]:
     out: dict[str, int] = {}
     for key, count in metal_ssm.get_dispatch_telemetry().items():
-        if key[0] in ("mlstm", "rwkv7"):
+        if key[0] in ("mlstm", "rwkv7", "linear"):
             name = f"{key[0]}/{key[1]}/{key[5]}"
             out[name] = out.get(name, 0) + count
     return out
@@ -116,13 +120,21 @@ def main() -> None:
         default=None,
         help="logits saved by an fp32 run; the long step reports every variant against them",
     )
+    parser.add_argument(
+        "--matmul-precision",
+        choices=("highest", "high"),
+        default="highest",
+        help="fp32_matmul_precision of the patched model; 'high' runs its fp32 dense layers "
+        "and recurrence in TF32 on Metal 4 tensor ops (M5)",
+    )
     args = parser.parse_args()
     steps = set(args.steps.split(","))
     revision = args.revision or (REVISION if args.model == MODEL_ID else None)
     dtype = {"fp32": torch.float32, "bf16": torch.bfloat16}[args.dtype]
     external = importlib.util.find_spec("xlstm") is not None
     print(
-        f"dtype {args.dtype}; xlstm package installed: {external}; "
+        f"dtype {args.dtype}; fp32_matmul_precision {args.matmul_precision}; "
+        f"xlstm package installed: {external}; "
         f"transformers {transformers.__version__}; torch {torch.__version__}",
         flush=True,
     )
@@ -161,7 +173,10 @@ def main() -> None:
         return torch.cat(outs, dim=1)
 
     def patched() -> Any:
-        return metal_ssm.patch_transformers()
+        stack = contextlib.ExitStack()
+        stack.enter_context(metal_ssm.override_config(fp32_matmul_precision=args.matmul_precision))
+        stack.enter_context(metal_ssm.patch_transformers())
+        return stack
 
     def profiled() -> Any:
         return metal_ssm.override_config(profile_dispatch=True)

@@ -10,6 +10,7 @@ import inspect
 import re
 import sys
 import types
+import weakref
 from typing import Any, Self
 
 from metal_ssm.shims import causal_conv1d as shim_conv1d
@@ -651,6 +652,63 @@ _TARGET_CLASS_FORWARDS: tuple[tuple[str, str, Any], ...] = (
     ("mlstm_kernels.torch.backend_module", "mLSTMBackend", _make_mlstm_backend_forward),
 )
 
+# Models whose ``nn.Linear`` layers are routed through ``metal_ssm.ops.linear``:
+# (module, classes whose ``forward`` adopts the layers of the instance it runs on).
+_TARGET_LINEAR_OWNERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("transformers.models.xlstm.modeling_xlstm", ("xLSTMModel", "xLSTMForCausalLM")),
+    ("xlstm.xlstm_large.model", ("xLSTMLarge",)),
+)
+
+# Inputs with fewer rows (a decode step) go straight to ``F.linear``.
+_METAL_LINEAR_MIN_ROWS = 16
+_METAL_LINEAR: Any = None
+
+
+def _metal_linear_class() -> Any:
+    """``nn.Linear`` subclass whose large fp32 MPS forwards use ``metal_ssm.ops.linear``."""
+    global _METAL_LINEAR
+    if _METAL_LINEAR is None:
+        import torch
+        import torch.nn.functional as F
+
+        ops = importlib.import_module("metal_ssm.ops")
+
+        class MetalLinear(torch.nn.Linear):
+            """``nn.Linear`` with the dense product on ``metal_ssm.ops.linear`` (same parameters)."""
+
+            def forward(self, input: Any) -> Any:
+                weight = self.weight
+                if (
+                    input.dtype == torch.float32
+                    and weight.dtype == torch.float32
+                    and input.device.type == "mps"
+                    and weight.device.type == "mps"
+                    and input.numel() >= _METAL_LINEAR_MIN_ROWS * self.in_features
+                ):
+                    return ops.linear(input, weight, self.bias)
+                return F.linear(input, weight, self.bias)
+
+        MetalLinear.__module__ = __name__
+        MetalLinear.__qualname__ = "MetalLinear"
+        _METAL_LINEAR = MetalLinear
+    return _METAL_LINEAR
+
+
+def __getattr__(name: str) -> Any:
+    if name == "MetalLinear":  # importable by name, so adopted models still pickle
+        return _metal_linear_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _make_linear_owner_forward(orig_forward: Any, ctx: TransformersPatchContext) -> Any:
+    @functools.wraps(orig_forward)
+    def _forward(self: Any, *args: Any, **kwargs: Any) -> Any:
+        ctx._adopt_linears(self)
+        return orig_forward(self, *args, **kwargs)
+
+    return _forward
+
+
 # Modules whose recurrence is a module-level function: (module, function name, wrapper).
 _TARGET_MODULE_FUNCTIONS: tuple[tuple[str, str, Any], ...] = (
     ("transformers.models.rwkv.modeling_rwkv", "rwkv_linear_attention", _make_rwkv4_attention),
@@ -748,6 +806,8 @@ class TransformersPatchContext:
         self._saved_module_attrs: list[tuple[types.ModuleType, str, Any]] = []
         self._saved_class_forwards: list[tuple[type[Any], Any]] = []
         self._patched_remote: set[int] = set()
+        self._linear_models: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._adopted_linears: weakref.WeakSet[Any] = weakref.WeakSet()
         self._active: bool = False
         self._apply()
 
@@ -839,6 +899,19 @@ class TransformersPatchContext:
 
         self._set_mod_attr(dmu, "check_imports", _check_imports)
 
+    def _adopt_linears(self, model: Any) -> None:
+        """Switch the plain ``nn.Linear`` layers of ``model`` to ``MetalLinear`` (once)."""
+        if not self._active or model in self._linear_models:
+            return
+        import torch
+
+        cls = _metal_linear_class()
+        for module in model.modules():
+            if type(module) is torch.nn.Linear:
+                module.__class__ = cls
+                self._adopted_linears.add(module)
+        self._linear_models.add(model)
+
     def _set_mod_attr(self, mod: types.ModuleType, attr: str, value: Any) -> None:
         prev = getattr(mod, attr, _SENTINEL)
         self._saved_module_attrs.append((mod, attr, prev))
@@ -918,6 +991,19 @@ class TransformersPatchContext:
             self._saved_class_forwards.append((backend_cls, orig_fwd))
             backend_cls.forward = make(orig_fwd)
 
+        for mod_path, cls_names in _TARGET_LINEAR_OWNERS:
+            try:
+                mod = importlib.import_module(mod_path)
+            except ImportError:
+                continue
+            for cls_name in cls_names:
+                owner_cls = getattr(mod, cls_name, None)
+                if owner_cls is None or not hasattr(owner_cls, "forward"):
+                    continue
+                orig_fwd = owner_cls.forward
+                self._saved_class_forwards.append((owner_cls, orig_fwd))
+                owner_cls.forward = _make_linear_owner_forward(orig_fwd, self)
+
         self._active = True
         self._hook_remote_code()
         _ACTIVE_PATCHES.append(self)
@@ -937,6 +1023,14 @@ class TransformersPatchContext:
                 setattr(mod, attr, prev)
         self._saved_module_attrs.clear()
         self._patched_remote.clear()
+        if self._adopted_linears:
+            import torch
+
+            for module in list(self._adopted_linears):
+                if type(module) is _METAL_LINEAR:
+                    module.__class__ = torch.nn.Linear
+        self._adopted_linears = weakref.WeakSet()
+        self._linear_models = weakref.WeakSet()
 
         self._active = False
         if self in _ACTIVE_PATCHES:
@@ -962,7 +1056,9 @@ def patch_transformers() -> TransformersPatchContext:
     Covers RWKV-4, the Hub RWKV-5 (Eagle and World) / RWKV-6 remote-code models (``trust_remote_code``,
     whether loaded before or while the patch is active), the ``fla-hub`` RWKV-7 models
     (their ``fla.models.rwkv7`` import resolves to ``metal_ssm.models.rwkv7``), Mamba, Falcon-Mamba, Jamba, Mamba-2, Falcon-H1, Nemotron-H, Bamba, Zamba2, Granite 4.0 hybrid, Qwen3-Next and
-    xLSTM (the mLSTM backend of ``transformers`` and of the ``xlstm`` package).
+    xLSTM (the mLSTM backend of ``transformers`` and of the ``xlstm`` package; the models'
+    ``nn.Linear`` layers also go through ``metal_ssm.ops.linear``, which is PyTorch's own
+    product unless ``fp32_matmul_precision="high"`` -- see there).
     Only inputs on ``mps`` take the Metal path. ``unpatch()`` restores the modules and mixer
     classes, but Qwen3-Next layers *built* while the patch is active keep the Metal kernels,
     since that model binds its kernels when the layer is constructed.  Falcon-Mamba training

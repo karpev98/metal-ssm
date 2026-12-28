@@ -7675,12 +7675,28 @@ def mlx_slstm(
     return (y, final_state) if return_final_state else y
 
 
+def mlx_linear(x: mx.array, weight: mx.array, bias: mx.array | None = None) -> Any:
+    """Dense layer ``x @ weight.T + bias`` on MLX.
+
+    MLX's fp32 matmul already runs on the Metal 4 tensor ops in TF32 where the GPU has
+    them; this only applies ``fp32_matmul_precision``: the default ``"highest"`` keeps
+    fp32 results fp32-accurate there (three TF32 products), ``"high"`` is a plain matmul.
+    """
+    y = _mlx_matmul(x, mx.swapaxes(weight, -1, -2), exact_fp32=_use_exact_fp32_matmul(x.dtype))
+    if bias is not None:
+        y = y + bias
+    if get_config().check_faults:
+        _check_mlx_finite((y,), "linear")
+    return y
+
+
 __all__ = [
     "mlx_causal_conv1d",
     "mlx_causal_conv1d_update",
     "mlx_gated_deltanet",
     "mlx_gated_deltanet_quant_step",
     "mlx_gated_deltanet_step",
+    "mlx_linear",
     "mlx_mamba2_quant_step",
     "mlx_mamba2_ssd",
     "mlx_mamba2_step",
