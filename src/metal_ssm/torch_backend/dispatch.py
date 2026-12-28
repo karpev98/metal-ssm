@@ -2547,6 +2547,155 @@ def _mamba2_ssd_autograd_bwd(
 _mamba2_ssd_fwd_op.register_autograd(_mamba2_ssd_autograd_bwd, setup_context=_mamba2_ssd_setup_ctx)
 
 
+# Chunk-parallel forward on Metal 4 tensor ops (mamba2_ssd_fwd_tc.metal): one kernel
+# forms C B^T per chunk and group, one the 64 x 64 chunk maps of every head, one walks the
+# chunks per tile of head channels with the state tile in threadgroup memory.  It has no
+# backward and writes no checkpoints, so it serves the calls that need no gradient.
+_TORCH_MAMBA2_TC_TIERS: frozenset[str] = frozenset({"TIER_M5"})
+_MAMBA2_TC_ENABLED = True
+
+
+def _mamba2_tc_vt(d_state: int) -> int:
+    """Head channels per scan threadgroup (``SCAN_VT`` in ``mamba2_ssd_fwd_tc.metal``)."""
+    return 32 if d_state <= 96 else (16 if d_state <= 352 else 8)
+
+
+def _torch_mamba2_use_tc(head_dim: int, d_state: int) -> bool:
+    # The tensor-op matmul wants its contraction length (the state size) in multiples of 16.
+    if not _MAMBA2_TC_ENABLED or d_state % 16 != 0 or head_dim % _mamba2_tc_vt(d_state) != 0:
+        return False
+    _, tier = resolve_tier("torch", get_config())
+    return tier in _TORCH_MAMBA2_TC_TIERS
+
+
+def _torch_mamba2_tc_fwd(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None,
+    z: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    *,
+    dt_softplus: bool,
+    dt_limit: tuple[float, float],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dense forward on the tensor-op kernels (no gradient); returns ``(y, fp32 final state)``."""
+    f32 = torch.float32
+    device = x.device
+    cfg = get_config()
+    requested_tier, tier = resolve_tier("torch", cfg)
+    io_dtype = _torch_dtype_to_io_name(x.dtype, "mamba2_ssd")
+    batch, seq_len, nheads, head_dim = (int(d) for d in x.shape)
+    ngroups, d_state = int(B.shape[2]), int(B.shape[3])
+    # fp32 inputs get full fp32 products unless "high" is set; half inputs are TF32 anyway.
+    suf = "r1" if (io_dtype != "fp32" or cfg.fp32_matmul_precision == "high") else "r0"
+    lib, cache_hit = _get_torch_shader(
+        "mamba2_ssd",
+        "tc_fwd",
+        "mamba2_ssd_fwd_tc.metal",
+        "mamba2_tc_prep",
+        effective_tier=tier,
+        io_dtype=io_dtype,
+        head_dim=head_dim,
+        d_state=d_state,
+    )
+    record_dispatch(
+        op_name="mamba2_ssd",
+        pass_kind="tc_fwd",
+        framework="torch",
+        requested_tier=requested_tier,
+        executed_tier=tier,
+        execution_path="tensor_ops",
+        cache_hit=cache_hit,
+    )
+    vt = _mamba2_tc_vt(d_state)
+    n_chunks = _ceil_div(seq_len, 64)
+    rem = seq_len % 64
+    with torch.no_grad(), torch.autograd.profiler.record_function("metal_ssm::mamba2_ssd_tc"):
+        x, dt, B, C = x.contiguous(), dt.contiguous(), B.contiguous(), C.contiguous()
+        if rem:
+            start = seq_len - rem
+
+            def _tail(t: torch.Tensor) -> torch.Tensor:
+                widths = [0, 0] * (t.dim() - 2) + [0, 64 - rem]
+                return F.pad(t[:, start:], widths).contiguous()
+
+            x_t, dt_t, b_t, c_t = _tail(x), _tail(dt), _tail(B), _tail(C)
+        else:
+            x_t, dt_t, b_t, c_t = x, dt, B, C
+        d_mode = 0 if D is None else (1 if int(D.ndim) == 1 else 2)
+        params = _make_params_tensor(
+            [
+                batch,
+                seq_len,
+                nheads,
+                nheads // ngroups,
+                d_mode,
+                1 if z is not None else 0,
+                1 if dt_bias is not None else 0,
+                1 if dt_softplus else 0,
+                _f32_to_u32_bits(float(dt_limit[0])),
+                _f32_to_u32_bits(float(dt_limit[1])),
+                1 if initial_state is not None else 0,
+                n_chunks,
+            ],
+            device=device,
+        )
+
+        def empty(*shape: int) -> torch.Tensor:
+            return torch.empty(shape, dtype=f32, device=device)
+
+        zero = torch.zeros((1,), dtype=f32, device=device)
+        cb = empty(batch, n_chunks, ngroups, 64, 64)
+        getattr(lib, f"mamba2_tc_cb_{suf}")(
+            B,
+            C,
+            b_t,
+            c_t,
+            params,
+            cb,
+            threads=(n_chunks * 128, ngroups, batch),
+            group_size=(128, 1, 1),
+        )
+        maps, gv = empty(batch, n_chunks, nheads, 64, 64), empty(batch, n_chunks, nheads, 2, 64)
+        lib.mamba2_tc_prep(
+            dt,
+            dt_t,
+            A.to(f32).contiguous(),
+            dt_bias.to(f32).contiguous() if dt_bias is not None else zero,
+            cb,
+            params,
+            maps,
+            gv,
+            threads=(n_chunks * 64, nheads, batch),
+            group_size=(64, 1, 1),
+        )
+        y = torch.empty_like(x)
+        fin = empty(batch, nheads, head_dim, d_state)
+        getattr(lib, f"mamba2_tc_scan_{suf}")(
+            x,
+            B,
+            C,
+            x_t,
+            b_t,
+            c_t,
+            z.contiguous() if z is not None else x,
+            D.to(f32).contiguous() if D is not None else zero,
+            maps,
+            gv,
+            initial_state.to(f32).contiguous() if initial_state is not None else zero,
+            params,
+            y,
+            fin,
+            threads=((head_dim // vt) * 128, nheads, batch),
+            group_size=(128, 1, 1),
+        )
+    return y, fin
+
+
 def torch_mamba2_ssd(
     x: torch.Tensor,
     dt: torch.Tensor,
@@ -2585,6 +2734,38 @@ def torch_mamba2_ssd(
     cfg = get_config()
     requested_tier, effective_tier = resolve_tier("torch", cfg)
     batch, seq_len = int(x.shape[0]), int(x.shape[1])
+
+    needs_grad = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (x, dt, A, B, C, D, z, dt_bias, initial_state)
+    )
+    if (
+        not needs_grad
+        and cu_seqlens is None
+        and seq_idx is None
+        and batch > 0
+        and seq_len > 0
+        and (checkpoint_policy is None or checkpoint_policy.quant_mode == "none")
+        and _torch_mamba2_use_tc(int(x.shape[3]), int(B.shape[3]))
+    ):
+        out, fin = _torch_mamba2_tc_fwd(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z,
+            dt_bias,
+            initial_state,
+            dt_softplus=bool(dt_softplus),
+            dt_limit=dt_limit,
+        )
+        if cfg.check_faults:
+            _check_torch_finite((out, fin) if return_final_state else (out,), "mamba2_ssd")
+        if not return_final_state:
+            return out
+        return out, fin.to(initial_state.dtype if initial_state is not None else x.dtype)
+
     pad_len = (64 - (seq_len % 64)) % 64
     t_pad = seq_len + pad_len
     num_chunks = t_pad // 64

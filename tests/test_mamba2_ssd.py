@@ -291,8 +291,14 @@ class TestMamba2SSDForwardAndStep:
         self,
         dtype_name: str,
         hardware_tier_override: str,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         import torch
+
+        import metal_ssm.torch_backend.dispatch as torch_dispatch
+
+        # The tensor-op forward would serve both calls on M5; this test is about the others.
+        monkeypatch.setattr(torch_dispatch, "_MAMBA2_TC_ENABLED", False)
 
         dtype_map = {
             "fp32": torch.float32,
@@ -1360,3 +1366,231 @@ class TestMamba2SSDReferenceFallbackAndValidation:
             metal_ssm.ops.mamba2_quant_step(
                 u_t, qw_t, sc_t, zp_t, a_qt, st_qt, dt_bias=dtb_qt[:2], ngroups=2
             )
+
+
+def _torch_tc_forward_available() -> bool:
+    import metal_ssm.torch_backend.dispatch as torch_dispatch
+
+    return bool(torch_dispatch._torch_mamba2_use_tc(64, 64))
+
+
+def _mamba2_fwd_paths() -> set[str]:
+    return {
+        str(key[5])
+        for key in metal_ssm.get_dispatch_telemetry()
+        if key[0] == "mamba2_ssd" and key[2] == "torch"
+    }
+
+
+@pytest.mark.requires_torch_mps
+class TestMamba2SSDTensorOpForward:
+    """The no-gradient forward on Metal 4 tensor ops (``mamba2_ssd_fwd_tc.metal``, M5)."""
+
+    @pytest.mark.parametrize(
+        ("nheads", "ngroups", "head_dim", "d_state", "batch", "seq_len", "variant"),
+        [
+            (6, 1, 64, 256, 1, 200, "full"),  # Falcon-H1 head; 16 channels per tile
+            (8, 1, 64, 128, 2, 131, "full"),  # Granite 4.0 hybrid head
+            (8, 2, 64, 64, 2, 128, "full"),  # 32 channels per tile, shared B / C
+            (4, 4, 32, 64, 1, 37, "plain"),  # one partial chunk
+            (2, 1, 24, 384, 1, 65, "d2"),  # 8 channels per tile, D per channel
+            (4, 2, 48, 208, 3, 1, "plain"),  # a single token
+            (3, 1, 64, 128, 1, 64, "limit"),
+        ],
+    )
+    @pytest.mark.parametrize("dtype_name", ["fp32", "bf16", "fp16"])
+    def test_matches_recurrence(
+        self,
+        nheads: int,
+        ngroups: int,
+        head_dim: int,
+        d_state: int,
+        batch: int,
+        seq_len: int,
+        variant: str,
+        dtype_name: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import torch
+
+        import metal_ssm.torch_backend.dispatch as torch_dispatch
+
+        if not _torch_tc_forward_available():
+            pytest.skip("needs the Metal 4 tensor ops (M5)")
+        tdtype = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[dtype_name]
+        rng = np.random.default_rng(4100 + nheads + d_state + seq_len)
+        data = _sample_mamba2_inputs_np(
+            rng,
+            batch=batch,
+            seq_len=seq_len,
+            nheads=nheads,
+            ngroups=ngroups,
+            head_dim=head_dim,
+            d_state=d_state,
+        )
+        if variant == "d2":
+            data["D"] = (rng.standard_normal((nheads, head_dim)) * 0.2).astype(np.float32)
+        if variant == "limit":
+            data["dt"] = rng.uniform(-3.0, 60.0, size=data["dt"].shape).astype(np.float32)
+        if variant == "plain":
+            # No softplus here: a negative step would be clamped to zero and leave y at zero.
+            data["dt"] = rng.uniform(0.05, 0.9, size=data["dt"].shape).astype(np.float32)
+
+        def dev(name: str, dtype: object = tdtype) -> torch.Tensor:
+            return torch.tensor(data[name], device="mps", dtype=dtype)
+
+        args = [dev("x"), dev("dt"), dev("A", torch.float32), dev("B"), dev("C")]
+        kwargs: dict[str, object] = {"return_final_state": True}
+        ref_kwargs: dict[str, object] = {"return_final_state": True}
+        if variant != "plain":
+            kwargs.update(D=dev("D", torch.float32), dt_bias=dev("dt_bias", torch.float32))
+            kwargs.update(dt_softplus=True, initial_state=dev("h0"))
+            ref_kwargs.update(D=data["D"], dt_bias=data["dt_bias"], dt_softplus=True)
+            ref_kwargs.update(initial_state=data["h0"])
+        if variant == "full":
+            kwargs.update(z=dev("z"))
+            ref_kwargs.update(z=data["z"])
+        if variant == "limit":
+            kwargs.update(dt_limit=(0.01, 30.0))
+            ref_kwargs.update(dt_limit=(0.01, 30.0))
+        # The reference reads what the kernel reads: the inputs rounded to the IO dtype.
+        np_in = [_torch_np(t) for t in args]
+        for name in ("z", "initial_state"):
+            if name in kwargs:
+                ref_kwargs[name] = _torch_np(kwargs[name])
+        ref_out, ref_state = _np_mamba2_recurrent_ref(*np_in, **ref_kwargs)  # type: ignore[arg-type]
+
+        with torch.no_grad(), metal_ssm.override_config(profile_dispatch=True):
+            metal_ssm.reset_dispatch_telemetry()
+            out, state = metal_ssm.ops.mamba2_ssd(*args, **kwargs)
+            assert _mamba2_fwd_paths() == {"tensor_ops"}
+            y_only = metal_ssm.ops.mamba2_ssd(*args, **{**kwargs, "return_final_state": False})
+        assert out.dtype == tdtype and state.dtype == tdtype
+        assert tuple(state.shape) == (batch, nheads, head_dim, d_state)
+        assert torch.equal(y_only, out)
+        tag = f"tc[{nheads},{ngroups},{head_dim},{d_state},{seq_len},{variant}]"
+        _assert_ssd_parity(_torch_np(out), ref_out, dtype_name=dtype_name, label=f"{tag}_out")
+        _assert_ssd_parity(_torch_np(state), ref_state, dtype_name=dtype_name, label=f"{tag}_state")
+        scale = float(np.abs(ref_out).max())
+        assert scale > 1e-2
+        if dtype_name == "fp32":
+            assert float(np.abs(_torch_np(out) - ref_out).max()) < 2e-5 * max(scale, 1.0)
+
+        # The kernels the gradient path uses agree with it.
+        monkeypatch.setattr(torch_dispatch, "_MAMBA2_TC_ENABLED", False)
+        with torch.no_grad(), metal_ssm.override_config(profile_dispatch=True):
+            metal_ssm.reset_dispatch_telemetry()
+            out_old, state_old = metal_ssm.ops.mamba2_ssd(*args, **kwargs)
+            assert "tensor_ops" not in _mamba2_fwd_paths()
+        _assert_ssd_parity(
+            _torch_np(out), _torch_np(out_old), dtype_name=dtype_name, label=f"{tag}_vs_old"
+        )
+        _assert_ssd_parity(
+            _torch_np(state),
+            _torch_np(state_old),
+            dtype_name=dtype_name,
+            label=f"{tag}_state_vs_old",
+        )
+
+    def test_relaxed_precision_views_and_split_prefill(self) -> None:
+        import torch
+
+        if not _torch_tc_forward_available():
+            pytest.skip("needs the Metal 4 tensor ops (M5)")
+        rng = np.random.default_rng(4200)
+        data = _sample_mamba2_inputs_np(
+            rng, batch=2, seq_len=300, nheads=6, ngroups=1, head_dim=64, d_state=256
+        )
+        t = {k: torch.tensor(v, device="mps") for k, v in data.items()}
+        kwargs = {"D": t["D"], "dt_bias": t["dt_bias"], "dt_softplus": True}
+        with torch.no_grad():
+            out, state = metal_ssm.ops.mamba2_ssd(
+                t["x"], t["dt"], t["A"], t["B"], t["C"], return_final_state=True, **kwargs
+            )
+            with metal_ssm.override_config(fp32_matmul_precision="high"):
+                out_tf32 = metal_ssm.ops.mamba2_ssd(
+                    t["x"], t["dt"], t["A"], t["B"], t["C"], **kwargs
+                )
+            # Strided views of wider tensors give the same result.
+            wide_x = torch.cat([t["x"], t["x"].flip(-1)], dim=-1)
+            wide_b = torch.stack([t["B"], t["C"]], dim=-1)
+            out_view = metal_ssm.ops.mamba2_ssd(
+                wide_x[..., :64], t["dt"], t["A"], wide_b[..., 0], wide_b[..., 1], **kwargs
+            )
+            # A prefill in two parts through the state.
+            cut = 137
+            first, mid = metal_ssm.ops.mamba2_ssd(
+                t["x"][:, :cut],
+                t["dt"][:, :cut],
+                t["A"],
+                t["B"][:, :cut],
+                t["C"][:, :cut],
+                return_final_state=True,
+                **kwargs,
+            )
+            second, end = metal_ssm.ops.mamba2_ssd(
+                t["x"][:, cut:],
+                t["dt"][:, cut:],
+                t["A"],
+                t["B"][:, cut:],
+                t["C"][:, cut:],
+                initial_state=mid,
+                return_final_state=True,
+                **kwargs,
+            )
+        scale = float(out.abs().max())
+        assert 0.0 < float((out_tf32 - out).abs().max()) < 5e-3 * scale
+        assert torch.equal(out_view, out)
+        assert float((torch.cat([first, second], dim=1) - out).abs().max()) < 2e-5 * scale
+        assert float((end - state).abs().max()) < 2e-5 * float(state.abs().max())
+
+    def test_other_calls_keep_their_paths(self) -> None:
+        import torch
+
+        from metal_ssm.config import CheckpointPolicy
+
+        if not _torch_tc_forward_available():
+            pytest.skip("needs the Metal 4 tensor ops (M5)")
+        rng = np.random.default_rng(4300)
+        data = _sample_mamba2_inputs_np(
+            rng, batch=1, seq_len=96, nheads=4, ngroups=1, head_dim=64, d_state=64
+        )
+        data["dt"] = np.abs(data["dt"])
+        t = {k: torch.tensor(v, device="mps") for k, v in data.items()}
+        args = (t["x"], t["dt"], t["A"], t["B"], t["C"])
+
+        def paths(*a: object, **k: object) -> set[str]:
+            with metal_ssm.override_config(profile_dispatch=True):
+                metal_ssm.reset_dispatch_telemetry()
+                metal_ssm.ops.mamba2_ssd(*a, **k)
+                return _mamba2_fwd_paths()
+
+        with torch.no_grad():
+            assert paths(*args) == {"tensor_ops"}
+            assert "tensor_ops" not in paths(
+                *args, cu_seqlens=torch.tensor([0, 40, 96], device="mps", dtype=torch.int32)
+            )
+            assert "tensor_ops" not in paths(
+                *args, checkpoint_policy=CheckpointPolicy(quant_mode="int8_sym_g64")
+            )
+            with metal_ssm.override_config(force_tier="TIER_M2_M4"):
+                assert "tensor_ops" not in paths(*args)
+            # A head width the tiles do not divide, and a state size off the 16 grid.
+            assert "tensor_ops" not in paths(t["x"][..., :40], t["dt"], t["A"], t["B"], t["C"])
+            assert "tensor_ops" not in paths(
+                t["x"], t["dt"], t["A"], t["B"][..., :40], t["C"][..., :40]
+            )
+        # Enabled gradients without a tensor that needs one still take it.
+        assert paths(*args) == {"tensor_ops"}
+        x_grad = t["x"].clone().requires_grad_(True)
+        with metal_ssm.override_config(profile_dispatch=True):
+            metal_ssm.reset_dispatch_telemetry()
+            out = metal_ssm.ops.mamba2_ssd(x_grad, *args[1:])
+            assert "tensor_ops" not in _mamba2_fwd_paths()
+        out.sum().backward()
+        assert x_grad.grad is not None and bool(torch.isfinite(x_grad.grad).all())
+        with torch.no_grad():
+            ref = metal_ssm.ops.mamba2_ssd(*args)
+        scale = float(ref.abs().max())
+        assert scale > 0.0
+        assert float((out.detach() - ref).abs().max()) < 1e-4 * scale
