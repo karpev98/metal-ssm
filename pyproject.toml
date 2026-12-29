@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "metal-ssm"
 version = "0.2.0"
-description = "Pure-Python and Metal Shading Language (MSL) kernel library for chunked SSM and linear-attention models on Apple Silicon (M1-M5)."
+description = "Metal kernels for state-space and linear-recurrent layers (Mamba, Gated DeltaNet, Kimi Delta Attention, RWKV, xLSTM) on Apple Silicon, for MLX, PyTorch MPS and Keras 3, with experimental JAX support and Hugging Face model support"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -18,8 +18,12 @@ keywords = [
     "pytorch",
     "keras",
     "jax",
+    "mamba",
     "mamba2",
+    "state-space-models",
     "gated-deltanet",
+    "kimi-linear",
+    "rwkv",
     "rwkv7",
     "xlstm",
     "causal-conv1d",

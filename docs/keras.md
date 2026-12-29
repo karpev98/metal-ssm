@@ -91,6 +91,8 @@ It knows the names of the `transformers` Mamba, Mamba-2, Qwen3-Next, Kimi Linear
 
 `Dense` kernels are the transpose of `nn.Linear` weights, and convolution kernels are `(channels, width)` instead of `(channels, 1, width)`. The tests compare outputs and gradients with the PyTorch mixers.
 
+On M5, MLX runs fp32 matrix products in TF32 by default, which is accurate to about 1e-3. This includes the `Dense` projections of these layers. Set `MLX_ENABLE_TF32=0` for full fp32.
+
 ## Operators
 
 `metal_ssm.keras.ops` has every function of [`metal_ssm.ops`](operators.md). They also accept Keras variables, NumPy arrays and the symbolic tensors of functional models.

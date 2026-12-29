@@ -56,6 +56,24 @@ def _np(x: Any) -> np.ndarray:
     return np.asarray(keras.ops.convert_to_numpy(keras.ops.cast(x, "float32")))
 
 
+# On M5 MLX's own fp32 matmul, which the dense projections of the layers use, runs in TF32
+# unless MLX_ENABLE_TF32=0 is set. Its rounding depends on the shapes, so two ways to compute
+# the same thing agree to about 1e-3 of the largest entry there. Gradients can amplify that: the
+# RWKV-7 input gradient of these tests does by about 40. Run with MLX_ENABLE_TF32=0 for the
+# strict tolerances on M5.
+TF32 = (
+    metal_ssm.get_device_info().detected_tier == "TIER_M5"
+    and os.environ.get("MLX_ENABLE_TF32", "1") != "0"
+)
+
+
+def _close(got: Any, want: Any, atol: float, rtol: float = 1e-7) -> None:
+    got, want = np.asarray(got), np.asarray(want)
+    if TF32:
+        atol = max(atol, 5e-3 * float(np.abs(want).max()))
+    np.testing.assert_allclose(got, want, rtol=rtol, atol=atol)
+
+
 def _layer(kind: str, **kw: Any) -> Any:
     """A built layer whose zero-initialized kernels are random, so that every path counts."""
     layer = LAYERS[kind](**kw)
@@ -156,7 +174,7 @@ def _compare(layer: Any, forward: Any, checks: dict[str, Any]) -> None:
     xt = torch.from_numpy(x).requires_grad_()
     want = forward(xt)
     want.square().sum().backward()
-    np.testing.assert_allclose(_np(layer(x)), want.detach().numpy(), rtol=1e-3, atol=2e-4)
+    _close(_np(layer(x)), want.detach().numpy(), rtol=1e-3, atol=2e-4)
 
     def loss(xi: Any, weights: list[Any]) -> Any:
         out, _ = layer.stateless_call(weights, [], xi)
@@ -169,7 +187,7 @@ def _compare(layer: Any, forward: Any, checks: dict[str, Any]) -> None:
     for name, get in {**checks, "input": lambda: xt.grad}.items():
         ref = get().numpy()
         got = grads[name].reshape(ref.shape)
-        assert np.abs(got - ref).max() <= 3e-3 * np.abs(ref).max() + 1e-5, name
+        assert np.abs(got - ref).max() <= (3e-2 if TF32 else 3e-3) * np.abs(ref).max() + 1e-5, name
 
 
 @pytest.mark.parametrize("kind", HF_KINDS)
@@ -263,7 +281,7 @@ def test_rwkv7_later_layer_matches_pytorch() -> None:
     mk.load_hf_weights(layer, module.state_dict())
     x, v = _x(2, 20, D_MODEL), _x(2, 20, D_MODEL, seed=3)
     want = module(torch.from_numpy(x), v_first=torch.from_numpy(v))[0].detach().numpy()
-    np.testing.assert_allclose(_np(layer(x, v_first=v)), want, rtol=1e-3, atol=2e-4)
+    _close(_np(layer(x, v_first=v)), want, rtol=1e-3, atol=2e-4)
 
 
 def test_load_weights_from_files(tmp_path: Any) -> None:
@@ -286,7 +304,7 @@ def test_load_weights_from_files(tmp_path: Any) -> None:
     mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
     for path in (tmp_path, tmp_path / "model.safetensors"):
         layer = mk.load_hf_weights(mk.Mamba(), str(path), prefix="m.0")
-        np.testing.assert_allclose(_np(layer(x)), want, atol=1e-6)
+        _close(_np(layer(x)), want, atol=1e-6)
 
     # Sharded, as large models are saved.
     split = {"a.safetensors": {}, "b.safetensors": {}}
@@ -298,7 +316,7 @@ def test_load_weights_from_files(tmp_path: Any) -> None:
     index = {"weight_map": {k: f for f, part in split.items() for k in part}}
     (tmp_path / "sharded" / "model.safetensors.index.json").write_text(json.dumps(index))
     layer = mk.load_hf_weights(mk.Mamba(), tmp_path / "sharded", prefix="m.0.")
-    np.testing.assert_allclose(_np(layer(x)), want, atol=1e-6)
+    _close(_np(layer(x)), want, atol=1e-6)
 
     # Errors name the weight and change nothing.
     before = _np(layer.D)
@@ -335,7 +353,7 @@ def test_split_sequence_and_step_match_full_sequence(kind: str, dtype: str) -> N
     head, state = layer(x[:, :12], return_state=True)
     tail, _ = layer(x[:, 12:], initial_state=state, return_state=True)
     split = np.concatenate([_np(head), _np(tail)], axis=1)
-    np.testing.assert_allclose(split, _np(full), atol=tol * scale)
+    _close(split, _np(full), atol=tol * scale)
 
     state = layer.get_initial_state(2)
     steps = []
@@ -344,7 +362,7 @@ def test_split_sequence_and_step_match_full_sequence(kind: str, dtype: str) -> N
         y, state = layer.step(x[:, t] if t % 2 else x[:, t : t + 1], state)
         assert len(y.shape) == (2 if t % 2 else 3)
         steps.append(_np(y).reshape(2, 1, -1))
-    np.testing.assert_allclose(np.concatenate(steps, axis=1), _np(full), atol=tol * scale)
+    _close(np.concatenate(steps, axis=1), _np(full), atol=tol * scale)
 
 
 @all_layers
@@ -371,7 +389,7 @@ def test_right_padding_does_not_change_valid_outputs(kind: str) -> None:
     x = _x(2, 16, D_MODEL)
     mask = np.arange(16)[None] < np.array([[16], [9]])
     out = _np(layer(x, mask=mask))
-    np.testing.assert_allclose(out[1, :9], _np(layer(x[1:, :9]))[0], atol=1e-4)
+    _close(out[1, :9], _np(layer(x[1:, :9]))[0], atol=1e-4)
 
 
 @all_layers
@@ -399,10 +417,10 @@ def test_packed_batch_matches_separate_sequences(kind: str) -> None:
     for n in range(3):
         a, s = layer(x[:, cu[n] : cu[n + 1]], return_state=True)
         b, s = layer(x2[:, cu2[n] : cu2[n + 1]], initial_state=s, return_state=True)
-        np.testing.assert_allclose(_np(y)[:, cu[n] : cu[n + 1]], _np(a), atol=1e-4)
-        np.testing.assert_allclose(_np(y2)[:, cu2[n] : cu2[n + 1]], _np(b), atol=1e-4)
+        _close(_np(y)[:, cu[n] : cu[n + 1]], _np(a), atol=1e-4)
+        _close(_np(y2)[:, cu2[n] : cu2[n + 1]], _np(b), atol=1e-4)
         for got, want in zip(keras.tree.flatten(state2), keras.tree.flatten(s)):
-            np.testing.assert_allclose(_np(got)[n], _np(want)[0], atol=1e-4)
+            _close(_np(got)[n], _np(want)[0], atol=1e-4)
 
 
 def test_rwkv7_later_layers_use_the_first_value() -> None:
@@ -417,7 +435,7 @@ def test_rwkv7_later_layers_use_the_first_value() -> None:
     for t in range(10):
         y, s1, v = first.step(x[:, t], s1, return_value=True)
         y, s2 = second.step(y, s2, v_first=v)
-        np.testing.assert_allclose(_np(y), full[:, t], atol=1e-4)
+        _close(_np(y), full[:, t], atol=1e-4)
     with pytest.raises(ValueError, match="v_first"):
         second(h)
 

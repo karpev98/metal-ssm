@@ -1,6 +1,6 @@
 # metal-ssm
 
-Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, Mamba-2, Gated DeltaNet, Kimi Delta Attention, RWKV-4 to RWKV-7, xLSTM (mLSTM and sLSTM) and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`).
+Metal kernels for state-space and linear-recurrent sequence layers — Mamba-1, Mamba-2, Gated DeltaNet, Kimi Delta Attention, RWKV-4 to RWKV-7, xLSTM (mLSTM and sLSTM) and their companion ops — on Apple Silicon (M1–M5), for **MLX** and **PyTorch** (`device="mps"`), with **Keras 3** layers and an experimental **JAX** interface.
 
 - **Training and inference:** forward, backward, and single-token decode steps.
 - **Variable-length batches:** packed sequences via `cu_seqlens`, with per-sequence initial and final states.
