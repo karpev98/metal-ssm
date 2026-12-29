@@ -23,7 +23,7 @@ More detail lives in `docs/`: [Hugging Face models](https://github.com/karpev98/
 
 ## Installation
 
-Requires macOS on Apple Silicon and Python 3.11 or newer. MLX and PyTorch are optional extras; neither pulls in the other. The Keras and JAX extras install MLX.
+Requires macOS on Apple Silicon and Python 3.11 or newer. MLX and PyTorch are optional extras; neither pulls in the other. The Keras and JAX extras install MLX. The minimum versions are MLX 0.32.4 (0.32.5 with Keras) and PyTorch 2.11.
 
 ```bash
 pip install "metal-ssm[mlx]"     # MLX

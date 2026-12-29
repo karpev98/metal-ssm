@@ -50,10 +50,10 @@ Releases = "https://github.com/karpev98/metal-ssm/releases"
 
 [project.optional-dependencies]
 mlx = [
-    "mlx>=0.22.0",
+    "mlx>=0.32.4",
 ]
 torch = [
-    "torch>=2.5.0",
+    "torch>=2.11.0",
 ]
 keras = [
     "keras[mlx]>=3.16",
@@ -61,7 +61,7 @@ keras = [
 # Experimental: JAX arrays through host callbacks into MLX.
 jax = [
     "jax>=0.5.0",
-    "mlx>=0.22.0",
+    "mlx>=0.32.4",
 ]
 dev = [
     "pytest>=8.0",

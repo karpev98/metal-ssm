@@ -183,8 +183,8 @@ class TestRWKV7MLX:
         monkeypatch.setattr(mlx_dispatch, "_MLX_RWKV7_TC", mode == "tc")
         monkeypatch.setattr(
             mlx_dispatch,
-            "_MLX_RWKV7_CHUNK_BWD_TIERS",
-            frozenset({"TIER_M1", "TIER_M2_M4", "TIER_M5"}),
+            "_MLX_RWKV7_CHUNK_BWD_DIMS",
+            dict.fromkeys(("TIER_M1", "TIER_M2_M4", "TIER_M5"), (64, 128)),
         )
         calls: list[str] = []
         tc_launch = mlx_dispatch._mlx_rwkv7_tc_launch
@@ -226,8 +226,8 @@ class TestRWKV7MLX:
         monkeypatch.setattr(mlx_dispatch, "_MLX_RWKV7_CHUNKED", True)
         monkeypatch.setattr(
             mlx_dispatch,
-            "_MLX_RWKV7_CHUNK_BWD_TIERS",
-            frozenset({"TIER_M1", "TIER_M2_M4", "TIER_M5"}),
+            "_MLX_RWKV7_CHUNK_BWD_DIMS",
+            dict.fromkeys(("TIER_M1", "TIER_M2_M4", "TIER_M5"), (64, 128)),
         )
         monkeypatch.setattr(
             mlx_dispatch,
@@ -249,7 +249,7 @@ class TestRWKV7MLX:
         assert use("TIER_M5", 128, 128, 32)
         assert not use("TIER_M5", 64, 64, 0)
         assert use("TIER_M5", 64, 128, 16)
-        assert use("TIER_M1", 64, 64, 1)
+        assert not use("TIER_M1", 64, 64, 1)  # slow to compile, no faster
         assert use("TIER_M1", 128, 128, 1)
         assert not use("TIER_M2_M4", 128, 128, 1)  # unmeasured: recurrent backward
         assert not use("TIER_M5", 32, 32, 1)
@@ -283,8 +283,8 @@ class TestRWKV7MLX:
         monkeypatch.setattr(mlx_dispatch, "_MLX_RWKV7_CHUNKED", True)
         monkeypatch.setattr(
             mlx_dispatch,
-            "_MLX_RWKV7_CHUNK_BWD_TIERS",
-            frozenset({"TIER_M1", "TIER_M2_M4", "TIER_M5"}),
+            "_MLX_RWKV7_CHUNK_BWD_DIMS",
+            dict.fromkeys(("TIER_M1", "TIER_M2_M4", "TIER_M5"), (64, 128)),
         )
         calls: list[int] = []
         tc_launch = mlx_dispatch._mlx_rwkv7_tc_launch
@@ -445,8 +445,8 @@ class TestRWKV7Torch:
         wy = torch.from_numpy(_loss_weights((batch, seq_len, 2, v_dim))).to("mps")
         monkeypatch.setattr(
             torch_dispatch,
-            "_TORCH_RWKV7_CHUNK_BWD_TIERS",
-            frozenset({"TIER_M1", "TIER_M2_M4", "TIER_M5"}),
+            "_TORCH_RWKV7_CHUNK_BWD_DIMS",
+            dict.fromkeys(("TIER_M1", "TIER_M2_M4", "TIER_M5"), (64, 128)),
         )
         calls: list[int] = []
         chunk_bwd = torch_dispatch._run_torch_rwkv7_chunk_bwd
@@ -487,12 +487,13 @@ class TestRWKV7Torch:
         use = torch_dispatch._torch_rwkv7_use_chunk_bwd
         for dt in (torch.float32, torch.float16, torch.bfloat16):
             assert use("TIER_M5", dt, 64, 128, 4)
-            assert use("TIER_M1", dt, 128, 64, 1)
+            assert use("TIER_M1", dt, 128, 128, 1)
+            assert not use("TIER_M1", dt, 64, 64, 1)  # slow to compile, no faster
             assert not use("TIER_M2_M4", dt, 64, 64, 1)  # unmeasured: recurrent backward
         assert not use("TIER_M1", torch.float32, 32, 64, 1)
-        assert not use("TIER_M1", torch.float32, 64, 64, 0)
+        assert not use("TIER_M5", torch.float32, 64, 64, 0)
         monkeypatch.setattr(torch_dispatch, "_TORCH_RWKV7_CHUNKED", False)
-        assert not use("TIER_M1", torch.float32, 64, 64, 1)
+        assert not use("TIER_M1", torch.float32, 128, 128, 1)
 
     @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
     @pytest.mark.parametrize(("k_dim", "cu"), [(64, None), (128, [0, 70, 70, 200])])
@@ -510,8 +511,8 @@ class TestRWKV7Torch:
         wy = torch.from_numpy(_loss_weights((batch, seq_len, 2, 64))).to("mps")
         monkeypatch.setattr(
             torch_dispatch,
-            "_TORCH_RWKV7_CHUNK_BWD_TIERS",
-            frozenset({"TIER_M1", "TIER_M2_M4", "TIER_M5"}),
+            "_TORCH_RWKV7_CHUNK_BWD_DIMS",
+            dict.fromkeys(("TIER_M1", "TIER_M2_M4", "TIER_M5"), (64, 128)),
         )
         calls: list[int] = []
         chunk_bwd = torch_dispatch._run_torch_rwkv7_chunk_bwd
@@ -550,8 +551,8 @@ class TestRWKV7Torch:
         wy = torch.from_numpy(_loss_weights((1, 192, 2, 64))).to("mps")
         monkeypatch.setattr(
             torch_dispatch,
-            "_TORCH_RWKV7_CHUNK_BWD_TIERS",
-            frozenset({"TIER_M1", "TIER_M2_M4", "TIER_M5"}),
+            "_TORCH_RWKV7_CHUNK_BWD_DIMS",
+            dict.fromkeys(("TIER_M1", "TIER_M2_M4", "TIER_M5"), (64, 128)),
         )
         monkeypatch.setattr(
             torch_dispatch,

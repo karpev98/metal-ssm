@@ -5088,16 +5088,20 @@ def _run_torch_rwkv7_bwd(
 # 1.08 GB).  So the chunked backward only pays off in time for 128-wide heads here.
 # M2-M4 are unmeasured and stay on the recurrent backward.
 _TORCH_RWKV7_CHUNKED = True
-_TORCH_RWKV7_CHUNK_BWD_TIERS: frozenset[str] = frozenset({"TIER_M1", "TIER_M5"})
+# On M1 its kernels also take about 50 s to compile the first time (1 s for the recurrent
+# one), so 64-wide heads stay on the recurrent backward there.
+_TORCH_RWKV7_CHUNK_BWD_DIMS: dict[str, tuple[int, ...]] = {
+    "TIER_M1": (128,),
+    "TIER_M5": rwkv7_tc.DIMS,
+}
 
 
 def _torch_rwkv7_use_chunk_bwd(
     tier: str, dtype: torch.dtype, k_dim: int, v_dim: int, num_states: int
 ) -> bool:
     del dtype  # every IO dtype works: bfloat16 is read as its bits where it is not native
-    if not (_TORCH_RWKV7_CHUNKED and tier in _TORCH_RWKV7_CHUNK_BWD_TIERS):
-        return False
-    return k_dim in rwkv7_tc.DIMS and v_dim in rwkv7_tc.DIMS and num_states > 0
+    dims = _TORCH_RWKV7_CHUNK_BWD_DIMS.get(tier, ())
+    return _TORCH_RWKV7_CHUNKED and k_dim in dims and v_dim in dims and num_states > 0
 
 
 def _torch_rwkv7_chunk_layout(

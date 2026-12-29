@@ -6224,14 +6224,20 @@ def _run_mlx_rwkv7_bwd(
 # kernels run on every chunk instead; on M1 Pro that is slower than the recurrent
 # backward (4K tokens, 32 x 64: 106 vs 69 ms, 1.30 vs 0.66 GB), but RWKV-7's own decay
 # (above -0.61 per token) never reaches it.
-_MLX_RWKV7_CHUNK_BWD_TIERS: frozenset[str] = frozenset({"TIER_M1", "TIER_M5"})
+#
+# On M1, which has no hardware tensor ops, the fused gradient kernel also takes 45-90 s to
+# compile the first time, against 0.2 s for the recurrent one.  So 64-wide heads stay on
+# the recurrent backward there, and only 128-wide heads are chunked.
+_MLX_RWKV7_CHUNK_BWD_DIMS: dict[str, tuple[int, ...]] = {
+    "TIER_M1": (128,),
+    "TIER_M5": rwkv7_tc.DIMS,
+}
 _MLX_RWKV7_CHUNKED = True
 
 
 def _mlx_rwkv7_use_chunk_bwd(tier: str, k_dim: int, v_dim: int, num_states: int) -> bool:
-    if not (_MLX_RWKV7_CHUNKED and tier in _MLX_RWKV7_CHUNK_BWD_TIERS):
-        return False
-    return k_dim in rwkv7_tc.DIMS and v_dim in rwkv7_tc.DIMS and num_states > 0
+    dims = _MLX_RWKV7_CHUNK_BWD_DIMS.get(tier, ())
+    return _MLX_RWKV7_CHUNKED and k_dim in dims and v_dim in dims and num_states > 0
 
 
 # State-only forward scan: the backward needs the chunk start states, not the outputs.
